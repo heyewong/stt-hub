@@ -1,0 +1,315 @@
+"""Facade runtime configuration (PRD section 9).
+
+Every value comes from the environment (or a systemd/secret-file injected
+environment); nothing is read at import time and there is no network probe, no
+``.env`` parsing and no second configuration source. Tests call
+:meth:`Settings.from_env` with an explicit mapping, so no test depends on the
+developer's shell.
+
+Design notes:
+
+* ``STT_HUB_SINGLE_PROCESS`` must be *explicitly* ``true``. M1 is deployed as
+  one process with one active dispatcher (PRD section 1.1); a missing value is
+  rejected exactly like ``false`` so a deployment can never acquire the
+  multi-worker assumption by forgetting the variable.
+* ``WEB_CONCURRENCY``/``UVICORN_WORKERS`` greater than 1 are also rejected.
+  Multiple uvicorn workers or replicas are not a supported configuration knob -
+  they are an unsupported topology, and the failure is a start-up refusal rather
+  than a warning (PRD sections 1.1 and 6).
+* ``redacted()`` and ``__repr__`` never expose a token: only a short sha256
+  prefix identifies a configured secret (PRD section 5, A15).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Mapping
+
+__all__ = [
+    "ConfigError",
+    "Settings",
+    "TRUE_VALUES",
+    "FALSE_VALUES",
+    "MULTI_PROCESS_ENV_VARS",
+]
+
+
+class ConfigError(RuntimeError):
+    """Invalid or missing facade configuration: start-up must be refused.
+
+    The message names the variable and the reason and never carries a value, so
+    a token can never leak through a start-up failure.
+    """
+
+
+#: Values accepted for boolean variables. Anything else is a hard error: a
+#: typo like ``STT_HUB_SINGLE_PROCESS=yes`` must not silently become ``False``.
+TRUE_VALUES = frozenset({"true"})
+FALSE_VALUES = frozenset({"false"})
+
+#: Environment variables that ask uvicorn/gunicorn for more than one process.
+#: Any value above 1 is refused (see :func:`Settings.from_env`).
+MULTI_PROCESS_ENV_VARS = ("WEB_CONCURRENCY", "UVICORN_WORKERS")
+
+#: Variable names, exactly as frozen in PRD section 9.
+ENV_CLIENT_TOKEN = "STT_HUB_CLIENT_TOKEN"
+ENV_CLIENT_ID = "STT_HUB_CLIENT_ID"
+ENV_DB = "STT_HUB_DB"
+ENV_STORAGE = "STT_HUB_STORAGE"
+ENV_NYRALEI_BASE_URL = "STT_HUB_NYRALEI_BASE_URL"
+ENV_NYRALEI_TOKEN = "STT_HUB_NYRALEI_TOKEN"
+ENV_NYRALEI_VERSION = "STT_HUB_NYRALEI_VERSION"
+ENV_NYRALEI_TIMEOUT_SECONDS = "STT_HUB_NYRALEI_TIMEOUT_SECONDS"
+ENV_MAX_UPLOAD_BYTES = "STT_HUB_MAX_UPLOAD_BYTES"
+ENV_MAX_URL_BYTES = "STT_HUB_MAX_URL_BYTES"
+ENV_DISPATCH_INTERVAL_SECONDS = "STT_HUB_DISPATCH_INTERVAL_SECONDS"
+ENV_UNCERTAINTY_TTL_SECONDS = "STT_HUB_UNCERTAINTY_TTL_SECONDS"
+ENV_INPUT_RETENTION_DAYS = "STT_HUB_INPUT_RETENTION_DAYS"
+ENV_RESULT_RETENTION_DAYS = "STT_HUB_RESULT_RETENTION_DAYS"
+ENV_ALLOWED_SOURCE_HOSTS = "STT_HUB_ALLOWED_SOURCE_HOSTS"
+ENV_GARAGE_ENDPOINT = "STT_HUB_GARAGE_ENDPOINT"
+ENV_GARAGE_BUCKET = "STT_HUB_GARAGE_BUCKET"
+ENV_SINGLE_PROCESS = "STT_HUB_SINGLE_PROCESS"
+
+#: Secret-bearing fields. ``repr``/``redacted`` replace their value with a
+#: fingerprint; the plaintext is only reachable through the attribute itself.
+SECRET_FIELDS = ("client_token", "nyralei_token")
+
+#: Number of hex characters kept when fingerprinting a secret. Twelve hex
+#: characters identify a rotation without making the fingerprint a secret.
+_FINGERPRINT_CHARS = 12
+
+
+def _require(env: Mapping[str, str], name: str) -> str:
+    """Return a required non-empty variable, or raise :class:`ConfigError`."""
+    raw = env.get(name)
+    if raw is None:
+        raise ConfigError(f"{name} is required but not set")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"{name} must be a non-empty string")
+    return raw.strip()
+
+
+def _optional(env: Mapping[str, str], name: str) -> str | None:
+    raw = env.get(name)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        # An empty value is indistinguishable from "unset" in most deployment
+        # systems, and treating it as unset would silently change behaviour.
+        raise ConfigError(f"{name} must not be empty when it is set")
+    return raw.strip()
+
+
+def _flag(env: Mapping[str, str], name: str, *, default: bool) -> bool:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower() if isinstance(raw, str) else ""
+    if value in TRUE_VALUES:
+        return True
+    if value in FALSE_VALUES:
+        return False
+    raise ConfigError(f"{name} must be 'true' or 'false'")
+
+
+def _positive_int(env: Mapping[str, str], name: str, *, default: int | None) -> int:
+    raw = env.get(name)
+    if raw is None:
+        if default is None:
+            raise ConfigError(f"{name} is required but not set")
+        return default
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"{name} must be a positive integer")
+    text = raw.strip()
+    try:
+        value = int(text, 10)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a positive integer") from exc
+    if value <= 0:
+        raise ConfigError(f"{name} must be a positive integer")
+    return value
+
+
+def _positive_float(env: Mapping[str, str], name: str, *, default: float) -> float:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"{name} must be a positive number")
+    text = raw.strip()
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a positive number") from exc
+    if not (value > 0) or value != value or value in (float("inf"), float("-inf")):
+        raise ConfigError(f"{name} must be a positive number")
+    return value
+
+
+def _secret_fingerprint(value: str) -> str:
+    """Short digest used to identify a configured secret without revealing it."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:_FINGERPRINT_CHARS]
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Immutable facade settings.
+
+    Secrets are held as :class:`str` attributes but are excluded from ``repr``
+    and replaced by a fingerprint in :meth:`redacted`.
+    """
+
+    client_token: str = field(repr=False)
+    db_path: str = field(repr=False)
+    storage_root: str = field(repr=False)
+    nyralei_base_url: str
+    client_id: str = "default"
+    nyralei_token: str | None = field(default=None, repr=False)
+    nyralei_version: str | None = None
+    nyralei_timeout_seconds: float = 30.0
+    max_upload_bytes: int = 262_144_000
+    max_url_bytes: int = 2_147_483_648
+    dispatch_interval_seconds: float = 1.0
+    uncertainty_ttl_seconds: float = 900.0
+    input_retention_days: int = 7
+    result_retention_days: int = 30
+    allowed_source_hosts: tuple[str, ...] = ()
+    garage_endpoint: str | None = None
+    garage_bucket: str | None = None
+    single_process: bool = True
+
+    # -- construction ------------------------------------------------------- #
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "Settings":
+        """Build settings from ``environ`` (defaults to ``os.environ``).
+
+        Raises :class:`ConfigError` for a missing required variable, an
+        illegal value, a non-``true`` ``STT_HUB_SINGLE_PROCESS`` or a
+        multi-process/multi-replica environment. No dependency is probed here:
+        the caller decides what to do about an unreachable database or storage
+        root (``/readyz`` reports it).
+        """
+        env: Mapping[str, str] = os.environ if environ is None else environ
+
+        for name in MULTI_PROCESS_ENV_VARS:
+            raw = env.get(name)
+            if raw is None or not isinstance(raw, str) or not raw.strip():
+                continue
+            try:
+                workers = int(raw.strip(), 10)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"{name} must be an integer; multi-process deployment is not supported"
+                ) from exc
+            if workers > 1:
+                raise ConfigError(
+                    f"{name}={workers} requests multiple workers; M1 requires a single "
+                    "process with one active dispatcher"
+                )
+
+        if not _flag(env, ENV_SINGLE_PROCESS, default=False):
+            raise ConfigError(
+                f"{ENV_SINGLE_PROCESS} must be explicitly 'true'; the facade is not "
+                "supported with multiple processes or replicas"
+            )
+
+        client_token = _require(env, ENV_CLIENT_TOKEN)
+        client_id = _optional(env, ENV_CLIENT_ID) or "default"
+        db_path = _require(env, ENV_DB)
+        storage_root = _require(env, ENV_STORAGE)
+        nyralei_base_url = _require(env, ENV_NYRALEI_BASE_URL)
+        nyralei_token = _optional(env, ENV_NYRALEI_TOKEN)
+        nyralei_version = _optional(env, ENV_NYRALEI_VERSION)
+
+        allowed_hosts_raw = _optional(env, ENV_ALLOWED_SOURCE_HOSTS)
+        allowed_hosts: tuple[str, ...] = ()
+        if allowed_hosts_raw:
+            allowed_hosts = tuple(
+                host.strip().lower()
+                for host in allowed_hosts_raw.split(",")
+                if host.strip()
+            )
+
+        return cls(
+            client_token=client_token,
+            client_id=client_id,
+            db_path=db_path,
+            storage_root=storage_root,
+            nyralei_base_url=nyralei_base_url,
+            nyralei_token=nyralei_token,
+            nyralei_version=nyralei_version,
+            nyralei_timeout_seconds=_positive_float(
+                env, ENV_NYRALEI_TIMEOUT_SECONDS, default=30.0
+            ),
+            max_upload_bytes=_positive_int(env, ENV_MAX_UPLOAD_BYTES, default=262_144_000),
+            max_url_bytes=_positive_int(env, ENV_MAX_URL_BYTES, default=2_147_483_648),
+            dispatch_interval_seconds=_positive_float(
+                env, ENV_DISPATCH_INTERVAL_SECONDS, default=1.0
+            ),
+            uncertainty_ttl_seconds=_positive_float(
+                env, ENV_UNCERTAINTY_TTL_SECONDS, default=900.0
+            ),
+            input_retention_days=_positive_int(env, ENV_INPUT_RETENTION_DAYS, default=7),
+            result_retention_days=_positive_int(env, ENV_RESULT_RETENTION_DAYS, default=30),
+            allowed_source_hosts=allowed_hosts,
+            garage_endpoint=_optional(env, ENV_GARAGE_ENDPOINT),
+            garage_bucket=_optional(env, ENV_GARAGE_BUCKET),
+            single_process=True,
+        )
+
+    # -- derived paths ------------------------------------------------------ #
+
+    @property
+    def db_file(self) -> Path:
+        return Path(self.db_path)
+
+    @property
+    def storage_dir(self) -> Path:
+        return Path(self.storage_root)
+
+    @property
+    def inputs_dir(self) -> Path:
+        """Directory holding facade-managed source inputs (WP3 writes here)."""
+        return self.storage_dir / "inputs"
+
+    @property
+    def results_dir(self) -> Path:
+        """Directory holding canonical result artifacts (WP6 writes here)."""
+        return self.storage_dir / "results"
+
+    # -- redaction ---------------------------------------------------------- #
+
+    def redacted(self) -> dict[str, Any]:
+        """Configuration summary safe for logs, ``/metrics`` or evidence.
+
+        Secret values are replaced by a short fingerprint; presence is reported
+        as a boolean so an operator can still see *whether* a secret is
+        configured. No path is included: paths are not needed to diagnose a
+        configuration problem and are treated as sensitive (A15).
+        """
+        summary: dict[str, Any] = {}
+        for item in fields(self):
+            name = item.name
+            if name in SECRET_FIELDS:
+                value = getattr(self, name)
+                summary[name] = (
+                    None if value is None else f"sha256:{_secret_fingerprint(value)}"
+                )
+            elif name in ("db_path", "storage_root"):
+                summary[name] = "configured" if getattr(self, name) else None
+            else:
+                summary[name] = getattr(self, name)
+        return summary
+
+    def __repr__(self) -> str:  # pragma: no cover - exercised through tests
+        return f"Settings({self.redacted()!r})"
+
+
+def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
+    """Alias kept for call sites that read like a loader (see ``from_env``)."""
+    return Settings.from_env(environ)
