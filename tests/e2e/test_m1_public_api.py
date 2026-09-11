@@ -38,6 +38,7 @@ from starlette.testclient import TestClient
 
 from stt_hub import contracts as c
 from stt_hub.config import ConfigError, Settings
+from stt_hub.nyralei_client import NyraleiClient
 from stt_hub.observability import (
     DURATION_BUCKETS,
     Metrics,
@@ -87,6 +88,10 @@ EXPECTED_PATHS: dict[str, set[str]] = {
 #: from sending it as ``null`` (a rejected value for ``version_id``).
 _UNSET: object = object()
 
+#: The upstream liveness path the WP4 readiness probe calls. Spelled out here
+#: rather than imported so this module would notice a silent route change.
+NYRALEI_HEALTHCHECK_PATH = "/healthcheck"
+
 #: Substrings that must never appear in a public path. A worker protocol in the
 #: facade is the boundary violation M1 exists to prevent (A01).
 FORBIDDEN_PATH_TOKENS = (
@@ -126,10 +131,47 @@ def settings(tmp_path: Path) -> Settings:
     return _make_settings(tmp_path)
 
 
+def _fake_nyralei_transport(*, reachable: bool = True):
+    """An ``httpx`` transport standing in for the upstream, no socket involved.
+
+    ``/readyz`` gained a real reachability probe in WP4, and every app built in
+    this module is configured with ``nyralei.invalid`` - a host that must never
+    be dialled. Injecting a transport-backed client keeps this module's stated
+    "no network access of any kind" property intact while still running the real
+    probe code: the real ``NyraleiClient``, its timeouts and its response
+    handling all execute; only the bytes are fake.
+
+    ``reachable=False`` models a dark upstream (the 503 case).
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not reachable:
+            raise httpx.ConnectError("upstream is deliberately dark in this test")
+        if request.url.path == NYRALEI_HEALTHCHECK_PATH:
+            return httpx.Response(200, text="ok")
+        return httpx.Response(404, json={"detail": "unknown"})
+
+    return httpx.MockTransport(handler)
+
+
+def _nyralei_client(settings: Settings, *, reachable: bool = True):
+    """The injected upstream client used by this module's apps (WP4 seam)."""
+    return NyraleiClient(
+        settings.nyralei_base_url or "http://nyralei.invalid",
+        settings.nyralei_token,
+        settings.nyralei_version,
+        transport=_fake_nyralei_transport(reachable=reachable),
+    )
+
+
 @pytest.fixture()
 def app(settings: Settings):
-    """The facade under test, with its database and storage kept in tmp_path."""
-    application = create_app(settings)
+    """The facade under test, with its database and storage kept in tmp_path.
+
+    The Nyralei client is injected (WP4): ``app.state.deps.nyralei_client`` is
+    the single upstream instance the dispatcher will reuse in WP5.
+    """
+    application = create_app(settings, nyralei_client=_nyralei_client(settings))
     yield application
     application.state.database.close()
 
@@ -1422,7 +1464,7 @@ class _FakePresigner:
 
 def _garage_app(tmp_path: Path, **overrides: object):
     settings = _garage_settings(tmp_path, **overrides)
-    application = create_app(settings)
+    application = create_app(settings, nyralei_client=_nyralei_client(settings))
     application.state.settings = settings
     return application, settings
 
@@ -1753,7 +1795,8 @@ def test_from_object_without_configured_garage_is_503_retryable(
 
 def test_readyz_reports_unconfigured_garage_without_failing(tmp_path: Path) -> None:
     """``/readyz`` stays 200: an optional capability must not gate the facade."""
-    application = create_app(_make_settings(tmp_path))
+    settings = _make_settings(tmp_path)
+    application = create_app(settings, nyralei_client=_nyralei_client(settings))
     try:
         client = TestClient(application, raise_server_exceptions=False)
         response = client.get("/readyz")
@@ -2963,6 +3006,7 @@ def test_readyz_is_200_when_everything_is_configured(app) -> None:
         "database",
         "storage",
         "nyralei_config",
+        "nyralei",
         "garage_config",
     }
     # ``garage_config`` is informational and must not make readiness depend on an
@@ -3026,7 +3070,9 @@ def test_readyz_is_503_when_upstream_configuration_is_missing(
         storage_root=settings.storage_root,
         nyralei_base_url="",
     )
-    application = create_app(settings)
+    # No base URL is configured, so ``create_app`` builds no client at all and
+    # the probe cannot even be attempted: the configuration check is the gate.
+    application = create_app(settings, nyralei_client=None)
     try:
         client = TestClient(application, raise_server_exceptions=False)
         response = client.get("/readyz")
@@ -3035,6 +3081,10 @@ def test_readyz_is_503_when_upstream_configuration_is_missing(
             c for c in response.json()["checks"] if c["check"] == "nyralei_config"
         )
         assert check["ok"] is False
+        reachability = next(
+            c for c in response.json()["checks"] if c["check"] == "nyralei"
+        )
+        assert reachability["ok"] is False
     finally:
         application.state.database.close()
 

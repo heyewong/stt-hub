@@ -446,6 +446,17 @@ class JobViewDeps:
     production, where ``intake`` builds the SigV4 presigner from settings, and a
     fake in tests - which is what lets the whole Garage channel be tested without
     a credential, without a signing implementation and without a network.
+
+    ``nyralei_client`` is the upstream channel's seam (WP4). It is built once
+    here from settings, so a single instance (and therefore a single connection
+    pool) is shared by ``/readyz`` and, in WP5, by the dispatcher - the
+    dispatcher must use *this* object rather than constructing its own, which is
+    what keeps one process talking to the upstream one way. Tests inject a client
+    built on ``httpx.MockTransport`` (or over the fake upstream server, see
+    ``tests/fakes/fake_nyralei.py``) so no test reaches a real upstream.
+    ``None`` means "the upstream is not configured", which ``/readyz`` reports as
+    a failed ``nyralei`` check rather than constructing a client for an empty
+    base URL.
     """
 
     __slots__ = (
@@ -455,6 +466,7 @@ class JobViewDeps:
         "storage_root",
         "source_client",
         "garage_presigner",
+        "nyralei_client",
     )
 
     def __init__(self, settings: Settings, database: store.Database, metrics: Metrics):
@@ -464,6 +476,27 @@ class JobViewDeps:
         self.storage_root = settings.storage_dir
         self.source_client: Any = None
         self.garage_presigner: Any = None
+        self.nyralei_client: Any = None
+
+    def build_nyralei_client(self) -> Any:
+        """Construct the production Nyralei client from settings.
+
+        Called by :func:`create_app` only when the deployment actually
+        configured a base URL; an unconfigured deployment gets ``None`` so
+        ``/readyz`` answers 503 for a missing configuration instead of an
+        unreachable-host reason. The import is local so importing ``app`` does
+        not pull in the upstream client for a process that never calls it.
+        """
+        from stt_hub.nyralei_client import NyraleiClient
+
+        if not self.settings.nyralei_base_url:
+            return None
+        return NyraleiClient(
+            base_url=self.settings.nyralei_base_url,
+            token=self.settings.nyralei_token,
+            version=self.settings.nyralei_version,
+            read_timeout=self.settings.nyralei_timeout_seconds,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -490,13 +523,23 @@ def _jobs_by_status(database: store.Database) -> dict[str, int] | None:
         return None
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(settings: Settings, *, nyralei_client: Any = None) -> FastAPI:
     """Build the facade application from an explicit :class:`Settings`.
 
     The environment is *not* read here: a caller (production entrypoint or a
     test) decides where settings come from. The database is opened and migrated
     eagerly so a broken deployment fails at start-up rather than on the first
     request; ``ConfigError``/``StoreError`` propagate to the caller.
+
+    ``nyralei_client`` is the upstream seam (WP4). When it is omitted the client
+    is built from settings - so production and the default test path share one
+    construction rule - and an injected value replaces it wholesale. WP5's
+    dispatcher must take the dispatcher-facing client from
+    ``app.state.deps.nyralei_client`` rather than building its own, which is why
+    the instance is held in exactly one place. Passing ``nyralei_client`` is the
+    only supported way for a test to reach the upstream channel without a
+    network: a client built over ``httpx.MockTransport`` or over the fake
+    upstream server in ``tests/fakes/fake_nyralei.py``.
     """
     if not isinstance(settings, Settings):  # pragma: no cover - defensive
         raise TypeError("create_app requires a Settings instance")
@@ -507,6 +550,9 @@ def create_app(settings: Settings) -> FastAPI:
 
     metrics = Metrics()
     deps = JobViewDeps(settings, database, metrics)
+    deps.nyralei_client = (
+        nyralei_client if nyralei_client is not None else deps.build_nyralei_client()
+    )
 
     app = FastAPI(
         title="stt-hub facade",
@@ -828,15 +874,27 @@ def _matched_route_template(request: Request) -> str:
 
 
 def _readiness_response(deps: JobViewDeps) -> JSONResponse:
-    """``/readyz``: SQLite migrated+queryable, storage writable, Nyralei configured.
+    """``/readyz``: SQLite migrated+queryable, storage writable, Nyralei usable.
 
-    Nyralei *configuration* only: M1 must not perform a network probe on a
-    readiness endpoint, and the Nyralei client does not exist until WP4. The
-    concrete reachability check is recorded as a known limitation in the WP2
-    evidence.
+    Nyralei is reported in two separate checks, and the split matters:
 
-    The body lists check names and a coarse reason - never a filesystem path,
-    a hostname or a credential.
+    * ``nyralei_config`` is a pure configuration statement (is a base URL set?)
+      and is always cheap;
+    * ``nyralei`` is the **reachability probe** WP4 adds: one short-timeout
+      request through the injected client. It gates readiness, because a facade
+      that cannot reach its execution plane cannot accept work it can never
+      finish - the whole point of a readiness endpoint is to take such an
+      instance out of rotation before a client hands it a job.
+
+    The probe is deliberately bounded and non-fatal: ``check_reachable()`` never
+    raises and uses a short timeout, so a dark upstream costs at most that
+    timeout rather than hanging a probe loop. When no client is configured at
+    all (an empty base URL) the check fails for the configuration reason and no
+    request is attempted.
+
+    The body lists check names, a coarse boolean and a fixed reason vocabulary -
+    never a filesystem path, a hostname, a port, a token or an upstream URL. A
+    readiness document is public.
     """
     checks: list[dict[str, Any]] = []
 
@@ -878,6 +936,8 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
         }
     )
 
+    checks.append(_nyralei_reachability_check(deps, configured=configured))
+
     # Garage is reported but does *not* gate readiness. A facade with no Garage
     # configured is a perfectly healthy deployment that serves uploads and
     # allowlisted URLs and answers 503 for object sources - failing /readyz would
@@ -903,6 +963,42 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
         status_code=200 if ready else 503,
         content={"ready": ready, "checks": checks},
     )
+
+
+def _nyralei_reachability_check(deps: JobViewDeps, *, configured: bool) -> dict[str, Any]:
+    """Probe the upstream through the injected client (WP4).
+
+    A missing client means the deployment has no upstream configured, which is
+    already reported by ``nyralei_config``; repeating it here without a request
+    keeps the check list uniform and avoids asking a client-less facade to dial
+    an empty URL.
+
+    Every failure mode collapses to one safe detail string. The reason is *not*
+    propagated: the client's exception messages are already secret-free, but a
+    readiness body is the wrong place to publish which failure occurred (it would
+    tell an unauthenticated caller whether a name resolves, whether a port is
+    open, and so on).
+    """
+    client = getattr(deps, "nyralei_client", None)
+    if client is None:
+        return {
+            "check": "nyralei",
+            "ok": False,
+            "detail": "upstream configuration missing"
+            if not configured
+            else "upstream client is unavailable",
+        }
+    try:
+        reachable = bool(client.check_reachable())
+    except Exception as exc:  # pragma: no cover - check_reachable never raises
+        # Defence in depth: an injected client that violates the contract must
+        # degrade readiness, never crash the endpoint.
+        return {"check": "nyralei", "ok": False, "detail": type(exc).__name__}
+    return {
+        "check": "nyralei",
+        "ok": reachable,
+        "detail": "upstream is reachable" if reachable else "upstream is not reachable",
+    }
 
 
 def _storage_writable(root: Path) -> bool:
