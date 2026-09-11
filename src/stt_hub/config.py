@@ -118,6 +118,15 @@ ENV_DEFAULT_MODEL = "STT_HUB_DEFAULT_MODEL"
 ENV_SOURCE_CONNECT_TIMEOUT_SECONDS = "STT_HUB_SOURCE_CONNECT_TIMEOUT_SECONDS"
 ENV_SOURCE_TIMEOUT_SECONDS = "STT_HUB_SOURCE_TIMEOUT_SECONDS"
 
+#: PRD section 9 Extended list: the opt-in for standard OpenAI **synchronous**
+#: wire compatibility. M1 does not implement the synchronous path at all (it is
+#: Extended, acceptance matrix E02), so this variable exists only so that a
+#: deployment which turns it on is *refused* explicitly rather than silently
+#: served the asynchronous Job. Default ``false``; ``true`` makes every
+#: ``POST /v1/audio/transcriptions`` answer ``400 unsupported_option``. Recorded
+#: in ``docs/evidence/m1/wp6.md`` (WP6).
+ENV_OPENAI_SYNC_ENABLED = "STT_OPENAI_SYNC_ENABLED"
+
 #: Default ``model`` when a create request omits one. Matches the canonical
 #: example in PRD section 4.1, so the documented Job shape is what an omitting
 #: client actually receives.
@@ -359,6 +368,12 @@ class Settings:
     #: by identity in the dataclass like any other field, and it is excluded from
     #: ``repr``/``redacted`` because a callable is not configuration.
     source_resolver: Any = field(default=None, repr=False, compare=False)
+    #: OpenAI **synchronous** wire compatibility opt-in (PRD section 9 Extended).
+    #: M1 implements the asynchronous OpenAI-compatible Core surface only; this
+    #: flag exists to make the unsupported synchronous mode an explicit refusal
+    #: (``400 unsupported_option``) instead of a silent async fallback. Default
+    #: ``false``. See ``docs/evidence/m1/wp6.md``.
+    openai_sync_enabled: bool = False
 
     # -- construction ------------------------------------------------------- #
 
@@ -469,6 +484,7 @@ class Settings:
             source_timeout_seconds=_positive_float(
                 env, ENV_SOURCE_TIMEOUT_SECONDS, default=DEFAULT_SOURCE_TIMEOUT_SECONDS
             ),
+            openai_sync_enabled=_flag(env, ENV_OPENAI_SYNC_ENABLED, default=False),
         )
 
     # -- derived paths ------------------------------------------------------ #

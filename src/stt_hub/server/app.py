@@ -111,6 +111,12 @@ ROUTE_HEADER = errors_module.ROUTE_HEADER
 
 _ARTIFACT_KEYS = {"json", "txt", "srt"}
 
+#: The one artifact that may legitimately not exist for a completed job. The
+#: canonical JSON and the TXT rendering are produced for every result; the SRT
+#: only exists when at least one segment carries complete timing (WP6), so its
+#: absence is answered with ``404 not_found`` and never with a fabricated body.
+OPTIONAL_ARTIFACT = "srt"
+
 
 # --------------------------------------------------------------------------- #
 # Request-scoped state helpers
@@ -193,15 +199,50 @@ def _relative_locator(raw: str | None, request: Request) -> str | None:
 
 
 def _result_block(request: Request, locator_raw: str | None) -> dict[str, Any]:
-    """``result`` object: facade locators only, never an upstream URL or a path."""
+    """``result`` object: facade locators only, never an upstream URL or a path.
+
+    Only artifacts the locator actually names are advertised. The SRT entry is
+    therefore ``null`` for a result the upstream produced without timing - it was
+    never generated, and a client that follows a locator the facade published
+    must never be sent to a file that does not exist (WP6; PRD section 4.1's
+    three-key shape is preserved, with ``null`` meaning "not available").
+    """
     base = _relative_locator(locator_raw, request)
     if base is None:
         return {"json": None, "txt": None, "srt": None}
-    return {
+    block: dict[str, Any] = {
         "json": base,
         "txt": f"{base}/artifact/txt",
-        "srt": f"{base}/artifact/srt",
+        "srt": None,
     }
+    if _locator_names_artifact(locator_raw, "srt"):
+        block["srt"] = f"{base}/artifact/srt"
+    return block
+
+
+def _locator_names_artifact(locator_raw: str | None, artifact: str) -> bool:
+    """Whether a stored locator actually carries ``artifact``.
+
+    Reads the same ``{"artifacts": {...}}`` shape ``_artifact_relative_path``
+    resolves, so the advertised locators and the served artifacts cannot
+    disagree: an artifact absent from the document is neither published in the
+    Job view nor servable through the artifact route.
+    """
+    if not isinstance(locator_raw, str) or not locator_raw:
+        return False
+    try:
+        import json as _json
+
+        parsed = _json.loads(locator_raw)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    artifacts = parsed.get("artifacts")
+    if not isinstance(artifacts, dict):
+        return False
+    value = artifacts.get(artifact)
+    return isinstance(value, str) and bool(value)
 
 
 def _job_view(row: dict[str, Any], request: Request) -> dict[str, Any]:
@@ -470,6 +511,7 @@ class JobViewDeps:
         "nyralei_client",
         "dispatcher",
         "result_recorder",
+        "result_normalizer",
         "dispatcher_error",
         "dispatcher_enabled",
     )
@@ -488,10 +530,15 @@ class JobViewDeps:
         #: dispatcher check as unavailable rather than claiming a healthy loop
         #: that does not exist.
         self.dispatcher: Any = None
-        #: Result normalization seam (WP6). WP5 does not normalize results, so a
-        #: dispatcher built by this module without an injected recorder refuses to
-        #: mark jobs completed - see ``reconciler._no_recorder``.
+        #: Result normalization recorder (WP6). ``create_app`` wires the real
+        #: ``ResultNormalizer`` here; a caller may inject its own. ``None`` means
+        #: "not wired", and the reconciler then refuses to mark a job completed -
+        #: see ``reconciler._no_recorder``.
         self.result_recorder: Any = None
+        #: The normalizer instance behind ``result_recorder`` when this module
+        #: built it. Kept separately so the model-binding wrapper below can
+        #: attach a per-job model without reaching into an injected object.
+        self.result_normalizer: Any = None
         #: Why the dispatcher is not running, when it was asked to run and could
         #: not. A fixed token; never an exception message.
         self.dispatcher_error: str | None = None
@@ -520,6 +567,80 @@ class JobViewDeps:
             read_timeout=self.settings.nyralei_timeout_seconds,
         )
 
+    def build_result_recorder(self) -> Any:
+        """Build the production result recorder (WP6).
+
+        Returns the callable the reconciler stores results through. It is a thin
+        bound method of :class:`stt_hub.result_normalizer.ResultNormalizer` with
+        the job's ``model`` resolved from the store, because the canonical result
+        must carry **the job's** model (PRD section 4.3) while the pinned upstream
+        result body carries no model field at all.
+
+        Wiring it here rather than inside the reconciler is deliberate: the
+        reconciler owns state transitions and never file I/O (WP5's design), and
+        the normalizer owns file I/O and never state transitions. The two meet at
+        exactly this boolean seam.
+        """
+        from stt_hub.result_normalizer import ResultNormalizer
+
+        normalizer = ResultNormalizer(
+            storage_root=self.storage_root,
+            metrics=self.metrics,
+            default_model=self.settings.default_model,
+        )
+        self.result_normalizer = normalizer
+        database = self.database
+
+        def record(job_id: str, document: Any) -> bool:
+            """Bind the job's model, normalize, persist artifacts, record locator.
+
+            Three steps, and the verdict is only ``True`` when all three stuck:
+
+            1. read the job row (short store call) to learn its ``model``, which
+               the canonical document must carry and the upstream body does not;
+            2. normalize and write the artifacts - **all** file I/O, no store
+               transaction open (the WP5 invariant: the recorder does the I/O
+               *between* the reconciler's short transactions);
+            3. persist the locator and the canonical hash on the job row.
+
+            A failure in step 3 is a failure of the whole call: a job marked
+            ``completed`` whose locator never landed would answer ``500`` on
+            ``GET .../result`` forever. Returning ``False`` keeps it reconciling,
+            and the artifacts already on disk are simply rewritten next pass -
+            the write is idempotent.
+            """
+            try:
+                row = database.get_job(job_id)
+            except Exception:  # pragma: no cover - store failure is not a result
+                return False
+            if row is None:
+                return False
+            model = row.get("model")
+            if isinstance(model, str) and model:
+                normalizer.bind_model(job_id, model)
+
+            if not normalizer(job_id, document):
+                return False
+
+            normalized = normalizer.last
+            if normalized is None:  # pragma: no cover - a True verdict set it
+                return False
+            try:
+                database.record_result(
+                    job_id,
+                    normalized.locator_json(),
+                    normalized.sha256,
+                    normalized.document.get("schema_version", "1"),
+                )
+            except Exception:
+                # The store refused (a cancelled job, a vanished row, a write
+                # failure). The artifacts are real but no job points at them, so
+                # the honest verdict is "not stored".
+                return False
+            return True
+
+        return record
+
     def build_dispatcher(self) -> Any:
         """Construct the process's single dispatcher from the shared seams.
 
@@ -529,21 +650,30 @@ class JobViewDeps:
         second client here is the failure mode this method exists to make
         impossible.
 
-        ``result_recorder`` is the WP6 seam. When it is ``None`` the reconciler
-        refuses to mark a job completed from an upstream document nobody stored,
-        which is the honest behaviour for a facade whose normalizer is not wired
-        yet: a job that keeps reconciling is recoverable, a job that says
-        ``completed`` with a missing artifact is not.
+        When no recorder was injected, the production one is built here (WP6) so
+        that a deployed facade completes jobs with real artifacts. ``None`` is
+        only ever passed through for a caller that explicitly wants the
+        reconciler's honest refusal (``reconciler._no_recorder``): a job that
+        keeps reconciling is recoverable, a job that says ``completed`` with a
+        missing artifact is not.
         """
         from stt_hub.dispatcher import Dispatcher
 
         if self.nyralei_client is None:
             return None
+        recorder = self.result_recorder
+        if recorder is None:
+            try:
+                recorder = self.build_result_recorder()
+            except Exception:  # pragma: no cover - construction is inert
+                recorder = None
+            else:
+                self.result_recorder = recorder
         return Dispatcher(
             database=self.database,
             client=self.nyralei_client,
             settings=self.settings,
-            result_recorder=self.result_recorder,
+            result_recorder=recorder,
             metrics=self.metrics,
             garage_presigner=self.garage_presigner,
         )
@@ -914,12 +1044,26 @@ def create_app(
         key, media_type = ARTIFACT_SPECS[artifact]
         relative = _artifact_relative_path(row, key)
         if not relative:
+            # `json` and `txt` are written for every normalized result, so a
+            # missing locator for them is an internal inconsistency (500).
+            # `srt` is *optional*: WP6 generates it only when at least one
+            # segment carries both timestamps, and a result without timing
+            # legitimately has no SRT at all. That is a 404 - the artifact does
+            # not exist - not a fault, and certainly not fabricated content.
+            if artifact == OPTIONAL_ARTIFACT:
+                raise ApiError("not_found", "artifact was not generated for this result")
             raise ApiError("internal_error", "artifact locator is missing")
         try:
             path = _resolve_artifact_path(settings.storage_dir, relative)
         except _LocatorRejected:
             raise ApiError("internal_error", "artifact locator is not usable") from None
         if not path.is_file():
+            # A locator that names a file which is gone is a fault for the
+            # artifacts that must exist; for the optional one it is the same
+            # "was never generated" answer as above, which keeps a crash
+            # between "generate" and "record" honest instead of a 500.
+            if artifact == OPTIONAL_ARTIFACT:
+                raise ApiError("not_found", "artifact was not generated for this result")
             raise ApiError("internal_error", "artifact is missing")
 
         return FileResponse(path, media_type=media_type)

@@ -49,14 +49,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 
-from stt_hub import source_adapters
+from stt_hub import openai_compat, source_adapters
 from stt_hub.idempotency import (
     IDEMPOTENCY_KEY_MAX_CHARS,
     request_fingerprint,
@@ -437,11 +437,21 @@ def _intake(
     form: Mapping[str, Any],
     job_namespace: str,
     require_model: bool = False,
+    openai: bool = False,
 ) -> JSONResponse:
     """Shared create path for both upload entry points.
 
     Returns the ``202`` response with the canonical Job document. See the module
     docstring for the ordering guarantees.
+
+    ``openai`` selects the OpenAI-compatible field set (WP6): the same upload,
+    fingerprint, idempotency and store call as the canonical route, plus the
+    validation of ``response_format``/``timestamp_granularities[]`` and the
+    recording of the requested artifact preference. It is a *parameter* rather
+    than a second implementation on purpose - a parallel copy of "validate →
+    spool → fingerprint → create job" is how an idempotency rule drifts between
+    two surfaces that are documented to share it (PRD section 4.4: "与 canonical
+    入口共享幂等语义").
     """
     from stt_hub.server.app import _job_view  # local import: app imports this module
 
@@ -451,6 +461,19 @@ def _intake(
         # A file part without a filename is not a file upload. The name itself
         # is only metadata, but its absence means the client sent a field.
         raise _invalid("file must be uploaded as a file part")
+
+    # The OpenAI-specific fields are validated *before* the shared options so a
+    # request the facade cannot serve is refused before any bytes are read or
+    # any source resolved. The sync switch is checked inside, which is what makes
+    # `STT_OPENAI_SYNC_ENABLED=true` a refusal rather than a silent async answer.
+    openai_options = None
+    if openai:
+        try:
+            openai_options = openai_compat.parse_openai_options(
+                form, sync_enabled=bool(deps.settings.openai_sync_enabled)
+            )
+        except openai_compat.OpenAICompatibilityError as exc:
+            raise ApiError(exc.code, exc.message) from exc
 
     options = parse_options(
         form,
@@ -462,8 +485,18 @@ def _intake(
     database = deps.database
 
     filename = upload.filename
+    metadata = options.metadata
+    if openai_options is not None:
+        # The artifact preference is facade-owned and namespaced, so a client
+        # cannot forge it through the ``metadata`` field, and it participates in
+        # the request fingerprint like every other business field: the same
+        # Idempotency-Key with a different ``response_format`` is a different
+        # request and therefore a 409, not a silent 202 for artifacts the client
+        # did not ask for.
+        metadata = openai_compat.job_metadata(metadata, openai_options)
+        options = replace(options, metadata=metadata)
     metadata_json = json.dumps(
-        options.metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
 
     # Step 2: one short read, used only to short-circuit a replay before any
@@ -1064,19 +1097,45 @@ def create_openai_transcription(
     model: str | None = Form(None),
     language: str | None = Form(None),
     diarize: str | None = Form(None),
+    response_format: str | None = Form(None),
     client: dict[str, Any] = Depends(auth_module.require_client),
 ) -> JSONResponse:
     """``POST /v1/audio/transcriptions``: OpenAI-compatible **asynchronous** entry.
 
-    This work package accepts exactly ``file``, ``model``, ``language`` and
-    ``diarize``. ``response_format``, ``timestamp_granularities[]`` and the
-    ``char`` rejection are WP6, together with the ``STT_OPENAI_SYNC_ENABLED``
-    synchronous wait (which is Extended). Until then an unknown field is ignored
-    rather than honoured, which is why no OpenAI-shaped request can change the
-    response: the answer is always a canonical Job with ``status=queued``.
+    Accepts ``file``, ``model``, ``language``, ``diarize``, ``response_format``
+    and ``timestamp_granularities[]`` (PRD section 4.4) and answers ``202`` with
+    the canonical Job. The OpenAI-specific fields are validated by
+    ``stt_hub.openai_compat``; everything else is the *same* intake the canonical
+    route uses, so idempotency, owner scope, payload limits and the Job document
+    cannot drift between the two surfaces.
+
+    ``response_format`` is one of ``json`` (default), ``verbose_json``, ``text``
+    or ``srt``; anything else is ``400 invalid_request``. A
+    ``timestamp_granularities[]`` value other than ``segment``/``word`` - and
+    ``char`` in particular - is ``400 unsupported_option``, because character
+    alignment belongs to M2's ``return_char_alignments`` work and M1 must say so
+    rather than silently ignore the request.
+
+    The accepted ``response_format`` is recorded on the job as an artifact
+    preference (inside the frozen ``metadata_json`` column, under the
+    facade-owned ``openai`` key), so "which artifacts did this client ask for"
+    is answerable from the Job document alone.
+
+    **Synchronous mode is not implemented.** M1 ships the asynchronous
+    OpenAI-compatible Core surface; standard synchronous wire compatibility is
+    Extended (acceptance matrix E02). When ``STT_OPENAI_SYNC_ENABLED`` is
+    explicitly ``true`` every request here is refused with ``400
+    unsupported_option`` - the facade neither pretends to answer synchronously
+    nor quietly falls back to async, because a client that asked for a
+    synchronous transcript and received a queued Job would be reading a
+    different contract than the one it requested.
 
     Errors use the facade envelope (PRD section 4), never an OpenAI-shaped error
     object.
+
+    ``file`` is declared here as well as in ``_intake`` only so FastAPI parses
+    the multipart body; the shared implementation re-reads it from
+    ``request._form`` like the canonical route does.
     """
     deps = request.app.state.deps
     form = request._form  # parsed by FastAPI for the declared Form/File fields
@@ -1086,6 +1145,7 @@ def create_openai_transcription(
         upload=_form_value(form, "file"),
         form=form,
         job_namespace="tr_",
+        openai=True,
     )
 
 
