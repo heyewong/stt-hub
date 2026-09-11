@@ -1,0 +1,117 @@
+# stt-hub facade - M1 Core Alpha (WP8).
+#
+# One service, one process, one active dispatcher. The unit deliberately has:
+#
+#   * no `ExecStart` with `--workers`/`--reload`/`--factory` fan-out and no
+#     `Type=notify` complexity: a single uvicorn worker is what the M1 design
+#     assumes (docs/m1/prd.md section 1.1), and `STT_HUB_SINGLE_PROCESS=true`
+#     plus the refusal of WEB_CONCURRENCY/UVICORN_WORKERS > 1 in
+#     `stt_hub.config.Settings.from_env` make a second process a start-up
+#     failure rather than a silent duplicate dispatcher.
+#   * no second unit, no template unit (`stt-hub@.service`) and no
+#     `PartOf`/`Wants` on a worker unit. The Nyralei API, Kafka and the single
+#     4070 Worker are the execution plane and are owned by their own deployment;
+#     this unit never starts, stops or supervises them.
+#
+# Secrets: two files, both mode 0600, both owned by the service account.
+#
+#   /etc/stt-hub/stt-hub.env      - `EnvironmentFile` with the non-secret
+#                                   configuration and the secret values that
+#                                   systemd cannot express as credentials.
+#   /etc/stt-hub/stt-hub.token    - `LoadCredential` for the client token.
+#
+# `EnvironmentFile` is read by systemd (PID 1) as root and the values are
+# passed in the unit's environment, so the file itself must be 0600 - systemd
+# emits a warning but still reads a world-readable one, which is exactly the
+# mistake this unit must not invite. `LoadCredential` is the stronger mechanism
+# where it applies: the secret is copied into a per-unit, per-boot tmpfs
+# directory readable only by the service user, and its path arrives as
+# `$CREDENTIALS_DIRECTORY`, so it never appears in `systemctl show`, in
+# `ps e` output or in `/proc/<pid>/environ`. The facade entrypoint reads
+# `STT_HUB_CLIENT_TOKEN_FILE` when it is set, so the token can be sourced from
+# the credential directory. Rotation for both files is in
+# docs/m1/runbook.md ("secret injection and rotation").
+
+[Unit]
+Description=stt-hub transcription facade (M1, single process)
+Documentation=file:/usr/share/doc/stt-hub/runbook.md
+Wants=network-online.target
+After=network-online.target
+# A facade with no durable state directory is not a duplicate of this unit;
+# starting one instance is the whole point, so no `Wants=` on a peer unit.
+
+[Service]
+Type=simple
+User=stt-hub
+Group=stt-hub
+WorkingDirectory=/var/lib/stt-hub
+
+# Non-secret configuration plus the values injected as an environment file.
+# Mode 0600, owner stt-hub (see runbook). `-` would make the file optional and
+# is deliberately NOT used: a missing environment file must fail the start,
+# not silently produce a facade with a missing required variable.
+EnvironmentFile=/etc/stt-hub/stt-hub.env
+
+# Client token via a systemd credential rather than an environment value.
+# The entrypoint prefers `STT_HUB_CLIENT_TOKEN` and falls back to
+# `$CREDENTIALS_DIRECTORY/stt_hub_client_token`.
+LoadCredential=stt_hub_client_token:/etc/stt-hub/stt-hub.token
+
+# Explicit, and deliberately not a knob that can be raised per deployment:
+# one uvicorn worker, no reload, bound to loopback behind the TLS terminator.
+ExecStart=/usr/bin/env python3 -m uvicorn stt_hub.asgi:app --host 127.0.0.1 --port 8080 --workers 1 --no-server-header --log-level info
+
+# Restart policy: a facade that exits is restarted, but not forever and not
+# instantly - a crash loop against a broken database or a bad secret file must
+# become visible rather than a tight fork loop.
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=5
+# Long enough for the dispatcher and cleanup threads to finish their current
+# pass and for SQLite to close cleanly (`stop()` joins the loops).
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# -- hardening ------------------------------------------------------------- #
+# The facade needs exactly two writable places: its state directory (SQLite in
+# WAL mode, inputs, results) and a private /tmp for in-progress uploads
+# (`STT_HUB_STORAGE/tmp` is inside the state directory; `PrivateTmp` covers
+# anything a library writes outside it).
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+# The state directory is the only writable path; everything else is read-only.
+# `ProtectSystem=strict` makes the whole filesystem read-only except these.
+ReadWritePaths=/var/lib/stt-hub
+# `UMask=0077`: SQLite and every artifact the facade creates are private to the
+# service account by construction, so a misconfigured storage root cannot leak
+# a recording or a result.
+UMask=0077
+
+# The unit does not need a network namespace of its own (it is one host
+# process reaching Nyralei and Garage); `RestrictAddressFamilies` is limited to
+# what an HTTP client and SQLite require.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

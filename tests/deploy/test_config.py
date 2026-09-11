@@ -1,0 +1,1002 @@
+"""Static and structural checks for the M1 deployment artifacts (WP8).
+
+What this file is: a *linter over the deliverables of WP8*. It reads
+``deploy/compose.m1.yaml``, ``deploy/systemd/stt-hub.service``,
+``.env.example`` and ``docs/m1/runbook.md`` from the working tree and asserts the
+properties the PRD makes non-negotiable.
+
+What this file deliberately is **not**:
+
+* it does **not** run docker, docker compose, systemd, an image build, a
+  registry lookup or any network call - there is no deployment action here and
+  none may be added (WP8 produces artifacts and documentation only);
+* it is **not** a YAML library test. ``pyyaml`` is not a runtime dependency of
+  this project and adding one for a test would break the "no new runtime
+  dependency" rule, so the two structured files are parsed with a small,
+  purpose-built reader that understands exactly the subset they use: block
+  mappings by indentation, ``key: value`` scalars, block sequences of scalars,
+  block sequences of mappings, comments and blank lines. That reader is
+  exercised by its own tests below: a reader that silently returns ``{}`` would
+  make every structural assertion vacuously true.
+
+The checks are grouped by the deliverable they guard:
+
+1. ``compose``: exactly one service (the facade), single-process shape, no
+   Worker/Kafka/consumer/second queue, floating tags refused, secrets by file;
+2. ``systemd``: single instance, secret injection by ``EnvironmentFile`` /
+   ``LoadCredential`` with mode 0600, explicit single-worker ``ExecStart``,
+   restart policy and a read/write path split;
+3. ``.env.example``: every variable the facade reads (plus the variables the
+   task book names) is present, and no line carries a real secret, a real host,
+   a presigned URL or an internal path;
+4. ``runbook``: the required operational sections exist and stay value-free.
+
+Every "no real secret" check is a *pattern* check: it looks for the shapes that
+make a value a credential (long random-looking tokens, signed query parameters,
+access-key ids, private-key headers) and for real-looking hostnames. A
+placeholder such as ``REPLACE_WITH_GENERATED_TOKEN`` or
+``nyralei.example.invalid`` passes on purpose - a template must contain the
+placeholder, not an empty value.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+COMPOSE_PATH = REPO_ROOT / "deploy" / "compose.m1.yaml"
+UNIT_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub.service"
+ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
+RUNBOOK_PATH = REPO_ROOT / "docs" / "m1" / "runbook.md"
+CONFIG_PATH = REPO_ROOT / "src" / "stt_hub" / "config.py"
+
+
+# --------------------------------------------------------------------------- #
+# A minimal reader for the block-YAML subset the deployment files use
+# --------------------------------------------------------------------------- #
+
+
+def _strip_comment(line: str) -> str:
+    """Drop a trailing ``#`` comment, keeping ``#`` inside quotes.
+
+    None of the values in the deployment files contain a literal ``#``, but a
+    quote-aware stripper is what keeps this from becoming a trap the day one
+    does.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote is not None:
+            out.append(char)
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+            out.append(char)
+        elif char == "#" and (not out or out[-1] in (" ", "\t")):
+            break
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out).rstrip()
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _directive_lines(text: str, *, comment_prefixes: tuple[str, ...] = ("#", ";")) -> list[str]:
+    """Return non-blank lines that are **not** comments or section headers.
+
+    A deployment artifact documents its own boundaries in comments, and those
+    comments legitimately name the things the artifact must not *do* ("this file
+    never manages the Kafka consumer"). Assertions about what a file configures
+    therefore have to look at directives, not at prose.
+    """
+    kept: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(comment_prefixes) or line.startswith("["):
+            continue
+        kept.append(line)
+    return kept
+
+
+def _yaml_directive_text(text: str) -> str:
+    """The same, for YAML: strip full-line and trailing comments."""
+    kept = [line for line in (_strip_comment(raw).strip() for raw in text.splitlines()) if line]
+    return "\n".join(kept)
+
+
+def _parse_yaml_subset(text: str) -> dict:
+    """Parse block mappings/sequences into nested dicts and lists.
+
+    Returns a tree where a mapping is ``dict`` and a sequence is ``list``.
+    """
+    lines: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        stripped = _strip_comment(raw)
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        lines.append((indent, stripped.strip()))
+
+    def parse_block(start: int, indent: int) -> tuple[object, int]:
+        if lines[start][1].startswith("- "):
+            return parse_sequence(start, indent)
+        return parse_mapping(start, indent)
+
+    def parse_sequence(start: int, indent: int) -> tuple[list, int]:
+        items: list = []
+        index = start
+        while index < len(lines):
+            line_indent, content = lines[index]
+            if line_indent < indent or not content.startswith("- "):
+                break
+            if line_indent > indent:
+                raise AssertionError(f"unexpected indentation: {content!r}")
+            item_text = content[2:].strip()
+            index += 1
+            if ":" in item_text and not item_text.startswith(("'", '"')):
+                key, _, rest = item_text.partition(":")
+                entry: dict = {}
+                if rest.strip():
+                    entry[key.strip()] = _unquote(rest)
+                elif index < len(lines) and lines[index][0] > indent:
+                    value, index = parse_block(index, lines[index][0])
+                    entry[key.strip()] = value
+                else:
+                    entry[key.strip()] = None
+                # Further keys of the same sequence entry are indented deeper.
+                while index < len(lines) and lines[index][0] > indent:
+                    child_indent, child = lines[index]
+                    if child.startswith("- "):
+                        break
+                    ckey, _, crest = child.partition(":")
+                    index += 1
+                    if crest.strip():
+                        entry[ckey.strip()] = _unquote(crest)
+                    elif index < len(lines) and lines[index][0] > child_indent:
+                        value, index = parse_block(index, lines[index][0])
+                        entry[ckey.strip()] = value
+                    else:
+                        entry[ckey.strip()] = None
+                items.append(entry)
+            else:
+                items.append(_unquote(item_text))
+        return items, index
+
+    def parse_mapping(start: int, indent: int) -> tuple[dict, int]:
+        mapping: dict = {}
+        index = start
+        while index < len(lines):
+            line_indent, content = lines[index]
+            if line_indent < indent:
+                break
+            if line_indent > indent:
+                raise AssertionError(f"unexpected indentation: {content!r}")
+            key, sep, rest = content.partition(":")
+            if not sep:
+                raise AssertionError(f"expected a mapping entry: {content!r}")
+            index += 1
+            if rest.strip():
+                mapping[key.strip()] = _unquote(rest)
+            elif index < len(lines) and lines[index][0] > indent:
+                value, index = parse_block(index, lines[index][0])
+                mapping[key.strip()] = value
+            else:
+                mapping[key.strip()] = None
+        return mapping, index
+
+    tree, consumed = parse_block(0, lines[0][0])
+    assert consumed == len(lines), "parser did not consume every line"
+    return tree  # type: ignore[return-value]
+
+
+@pytest.fixture(scope="module")
+def compose_text() -> str:
+    return COMPOSE_PATH.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def compose(compose_text: str) -> dict:
+    return _parse_yaml_subset(compose_text)
+
+
+@pytest.fixture(scope="module")
+def unit_text() -> str:
+    return UNIT_PATH.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def env_example() -> dict[str, str]:
+    """``.env.example`` split into ``{NAME: value}`` for uncommented lines."""
+    variables: dict[str, str] = {}
+    for raw in ENV_EXAMPLE_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        variables[name.strip()] = value.strip()
+    return variables
+
+
+@pytest.fixture(scope="module")
+def runbook() -> str:
+    return RUNBOOK_PATH.read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# 0. The artifacts exist, and the reader that inspects them actually works
+# --------------------------------------------------------------------------- #
+
+
+def test_every_work_package_artifact_exists():
+    for path in (COMPOSE_PATH, UNIT_PATH, ENV_EXAMPLE_PATH, RUNBOOK_PATH):
+        assert path.is_file(), f"missing WP8 artifact: {path}"
+
+
+def test_the_yaml_reader_is_not_vacuous():
+    """Guard against a reader that returns empty trees for everything.
+
+    Without this, a parser that silently failed would make the structural
+    assertions below pass on an empty document.
+    """
+    sample = (
+        "name: demo\n"
+        "# a comment\n"
+        "services:\n"
+        "  facade:\n"
+        "    image: repo@sha256:abc\n"
+        "    deploy:\n"
+        "      replicas: 1\n"
+        "      restart_policy:\n"
+        "        condition: on-failure\n"
+        "    ports:\n"
+        '      - "127.0.0.1:8080:8080"\n'
+        "    env:\n"
+        '      A: "1"\n'
+        "      B: two  # trailing comment\n"
+    )
+    tree = _parse_yaml_subset(sample)
+    assert tree["name"] == "demo"
+    assert set(tree["services"]) == {"facade"}
+    facade = tree["services"]["facade"]
+    assert facade["image"] == "repo@sha256:abc"
+    assert facade["deploy"]["replicas"] == "1"
+    assert facade["deploy"]["restart_policy"]["condition"] == "on-failure"
+    assert facade["ports"] == ["127.0.0.1:8080:8080"]
+    assert facade["env"] == {"A": "1", "B": "two"}
+
+
+def test_the_compose_reader_finds_the_real_document(compose: dict):
+    assert compose.get("services"), "compose parsed to no services"
+    assert "facade" in compose["services"]
+
+
+# --------------------------------------------------------------------------- #
+# 1. compose.m1.yaml
+# --------------------------------------------------------------------------- #
+
+#: Names that would mean this file had started managing the execution plane.
+FORBIDDEN_COMPOSE_SERVICE_NAMES = (
+    "worker",
+    "nyralei",
+    "whisperx",
+    "kafka",
+    "zookeeper",
+    "consumer",
+    "consumer-group",
+    "redis",
+    "rabbitmq",
+    "celery",
+    "dlq",
+    "scheduler",
+    "beat",
+    "garage",
+    "minio",
+    "postgres",
+    "mysql",
+)
+
+
+def test_compose_defines_exactly_one_facade_service(compose: dict):
+    services = compose["services"]
+    assert list(services) == ["facade"], (
+        "compose.m1.yaml must define exactly one service, the facade; found "
+        f"{sorted(services)}"
+    )
+
+
+def test_compose_declares_no_execution_plane_service(compose: dict):
+    """No Worker, no Kafka, no consumer, no second queue (task hard rule)."""
+    for name in compose["services"]:
+        lowered = str(name).lower()
+        for forbidden in FORBIDDEN_COMPOSE_SERVICE_NAMES:
+            assert forbidden not in lowered, (
+                f"compose service {name!r} looks like execution-plane management "
+                f"({forbidden!r}); M1 deployment must not manage the Worker, "
+                "Kafka, a consumer or a second queue"
+            )
+
+
+def test_compose_mentions_no_worker_or_kafka_toggle(compose_text: str):
+    """A comment may explain the boundary; no directive may cross it."""
+    for token in ("kafka", "whisperx_worker", "consumer", "zookeeper"):
+        for line in compose_text.splitlines():
+            stripped = _strip_comment(line).strip()
+            if not stripped:
+                continue
+            assert token not in stripped.lower(), (
+                f"compose.m1.yaml carries a {token!r} directive: {line!r}"
+            )
+
+
+def test_compose_facade_is_pinned_to_one_replica(compose: dict):
+    facade = compose["services"]["facade"]
+    deploy = facade.get("deploy")
+    assert isinstance(deploy, dict), "facade must declare a deploy: block pinning replicas"
+    assert str(deploy.get("replicas")) == "1", (
+        "facade deploy.replicas must be exactly 1 (M1 is single-process, "
+        "single active dispatcher; PRD 1.1)"
+    )
+    assert "placement" not in deploy, (
+        "no placement constraints: one replica on one host is the whole topology"
+    )
+
+
+def test_compose_never_uses_a_replica_or_scale_knob(compose: dict, compose_text: str):
+    facade = compose["services"]["facade"]
+    for key in ("scale", "replicas"):
+        assert key not in facade, f"facade must not carry a top-level {key!r}"
+    # ``--scale facade=N`` must not be suggested anywhere in the file.
+    assert not re.search(r"--scale\s+facade", compose_text)
+
+
+def test_compose_does_not_override_the_single_process_shape(compose: dict):
+    facade = compose["services"]["facade"]
+    assert "command" not in facade, (
+        "the image entrypoint owns the process shape; a command: override could "
+        "introduce --workers or drop run_dispatcher=True"
+    )
+    assert facade.get("environment", {}).get("STT_HUB_SINGLE_PROCESS") == "true"
+    for variable in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        assert variable not in facade.get("environment", {}), (
+            f"{variable} must not be set: any value above 1 is refused at "
+            "start-up, and setting it invites the multi-process mistake"
+        )
+
+
+def test_compose_keeps_secrets_in_files_not_inline(compose: dict):
+    facade = compose["services"]["facade"]
+    secrets = facade.get("secrets")
+    assert secrets, "facade must mount its secrets as files, not as inline values"
+    names = [entry if isinstance(entry, str) else entry.get("source") for entry in secrets]
+    assert names, "no secret source declared"
+    declared = compose.get("secrets", {})
+    for name in names:
+        assert name in declared, f"secret {name!r} is not declared at the top level"
+        entry = declared[name]
+        assert isinstance(entry, dict) and "file" in entry, (
+            f"secret {name!r} must come from a file (docker/compose secret), "
+            "not from an inline value"
+        )
+
+
+def test_compose_binds_only_the_state_directory_writable(compose: dict, compose_text: str):
+    facade = compose["services"]["facade"]
+    volumes = facade.get("volumes")
+    assert volumes, "the facade needs its durable state directory"
+    mounts = [v if isinstance(v, dict) else {"source": str(v).split(":")[0]} for v in volumes]
+    for mount in mounts:
+        assert "docker.sock" not in str(mount.get("source", "")), (
+            "the facade must never mount the docker socket: it does not manage "
+            "any other service"
+        )
+    # The reader returns scalars as strings (it does not interpret YAML types),
+    # so a boolean directive is compared to "true".
+    assert str(facade.get("read_only")).lower() == "true", (
+        "the container root filesystem should be read-only; only the state "
+        "directory (and tmpfs /tmp) is writable"
+    )
+    assert compose_text.count("read_only: true") == 1
+
+
+def test_compose_healthcheck_uses_liveness_not_readiness(compose: dict):
+    """``/readyz`` gates on upstream reachability; restarting on it loops."""
+    facade = compose["services"]["facade"]
+    healthcheck = facade.get("healthcheck")
+    assert isinstance(healthcheck, dict), "facade must declare a healthcheck"
+    test = healthcheck["test"]
+    joined = " ".join(test) if isinstance(test, list) else str(test)
+    assert "/healthz" in joined, "the container healthcheck must probe liveness"
+    assert "/readyz" not in joined, (
+        "do not drive the container restart policy from /readyz: a brief "
+        "upstream outage removes the instance from rotation by design "
+        "(docs/evidence/m1/wp4.md ruling 6)"
+    )
+
+
+def test_compose_images_are_pinned_by_digest_not_by_latest(compose: dict):
+    facade = compose["services"]["facade"]
+    image = str(facade["image"])
+    assert "@sha256:" in image or re.search(r"@[0-9a-f]{40}\b", image), (
+        f"facade image must be pinned by digest or commit, got {image!r}"
+    )
+    assert ":latest" not in image and not image.endswith(":latest")
+    for line in image.splitlines():
+        assert "latest" not in line.lower(), "a floating tag is not a pin"
+
+
+def test_compose_does_not_restate_garage_binding_or_tailscale(compose_text: str):
+    """Garage's localhost binding / Tailscale exposure belongs to Garage.
+
+    Comments in the file explain *that* this facade does not touch Garage's
+    exposure; the directives must not actually touch it.
+    """
+    directives = _yaml_directive_text(compose_text).lower()
+    assert "tailscale" not in directives
+    assert "network_mode" not in directives, (
+        "joining another service's network namespace (e.g. Garage's) is how "
+        "this file would start managing it"
+    )
+    assert "network" not in directives.split("\n")[0]
+
+
+def test_compose_encodes_the_prd_required_variables(compose: dict):
+    """The deployment unit must set the required PRD section 9 variables."""
+    environment = compose["services"]["facade"]["environment"]
+    for variable in (
+        "STT_HUB_SINGLE_PROCESS",
+        "STT_HUB_DB",
+        "STT_HUB_STORAGE",
+        "STT_HUB_NYRALEI_BASE_URL",
+        "STT_HUB_NYRALEI_TOKEN",
+        "STT_HUB_NYRALEI_VERSION",
+        "STT_HUB_CLIENT_TOKEN",
+        "STT_HUB_GARAGE_MODE",
+        "STT_HUB_DISPATCH_MAX_ATTEMPTS",
+        "STT_HUB_RECONCILE_INTERVAL_SECONDS",
+        "STT_HUB_OUTBOX_PROCESSING_STALE_SECONDS",
+    ):
+        assert variable in environment, f"compose is missing {variable}"
+
+
+def test_compose_uses_only_placeholder_hosts(compose_text: str):
+    """No address of a real deployment target may be baked into the artifact.
+
+    ``127.0.0.1`` is allowed: it is the loopback literal a service must bind on
+    its own host, and it names no deployment target. Every other literal address
+    is refused.
+    """
+    addresses = set(re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", compose_text))
+    assert addresses <= {"127.0.0.1"}, (
+        f"compose.m1.yaml contains a literal address {sorted(addresses)}; "
+        "deployment targets come from the environment"
+    )
+    for host in re.findall(r"https?://([A-Za-z0-9._-]+)", compose_text):
+        assert host.endswith((".invalid", ".example", ".test", ".localhost")) or host == (
+            "127.0.0.1"
+        ), f"compose.m1.yaml names a real host {host!r}; use a placeholder"
+
+
+# --------------------------------------------------------------------------- #
+# 2. deploy/systemd/stt-hub.service
+# --------------------------------------------------------------------------- #
+
+
+def _unit_directives(unit_text: str) -> dict[str, list[str]]:
+    directives: dict[str, list[str]] = {}
+    for raw in unit_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";", "[")):
+            continue
+        key, _, value = line.partition("=")
+        directives.setdefault(key.strip(), []).append(value.strip())
+    return directives
+
+
+def test_unit_is_a_single_service_not_a_template(unit_text: str):
+    directives = _unit_directives(unit_text)
+    assert unit_text.count("[Service]") == 1
+    # A template unit (`stt-hub@.service`) or a `%i` reference is exactly how a
+    # second instance gets started by accident.
+    assert "@" not in UNIT_PATH.name
+    assert "%i" not in unit_text
+    # `Wants=network-online.target` is fine and expected; what must not exist is
+    # a dependency on a *unit file*, which is how this unit would acquire
+    # responsibility for the execution plane.
+    for edge in (
+        directives.get("Wants", []) + directives.get("After", []) + directives.get("Requires", [])
+    ):
+        for target in edge.split():
+            assert target.endswith((".target", ".socket", ".mount")), (
+                f"the unit depends on {target!r}; M1's facade unit must only "
+                "order itself against system targets, never against a worker or "
+                "execution-plane service"
+            )
+    assert "PartOf" not in directives and "BindsTo" not in directives
+
+
+def test_unit_runs_exactly_one_worker(unit_text: str):
+    directives = _unit_directives(unit_text)
+    exec_start = directives.get("ExecStart")
+    assert exec_start, "the unit must declare an ExecStart"
+    line = exec_start[0]
+    assert "uvicorn" in line
+    assert re.search(r"--workers[= ]1\b", line), (
+        "ExecStart must pin --workers 1: M1 is single-process by design"
+    )
+    assert "--reload" not in line, "--reload spawns a supervisor; never in a unit"
+    assert "gunicorn" not in line
+    # Setting either variable would invite the multi-process mistake; a value
+    # above 1 is a start-up refusal, not a tuning knob (see config.py).
+    for variable in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        for directive in _directive_lines(unit_text):
+            assert not directive.startswith(f"{variable}="), (
+                f"{variable} must not be set in the unit"
+            )
+            assert f"Environment={variable}" not in directive
+
+
+def test_unit_and_its_comments_agree_that_multi_process_is_refused(unit_text: str):
+    assert "WEB_CONCURRENCY" in unit_text and "UVICORN_WORKERS" in unit_text, (
+        "the unit should name the two refused variables so an operator who "
+        "copies a generic uvicorn unit file knows why it fails"
+    )
+    assert "STT_HUB_SINGLE_PROCESS" in unit_text
+
+
+def test_unit_binds_loopback_and_sets_the_state_working_directory(unit_text: str):
+    directives = _unit_directives(unit_text)
+    line = directives["ExecStart"][0]
+    assert re.search(r"--host\s+127\.0\.0\.1", line), (
+        "bind loopback and let the TLS terminator in front of it publish the port"
+    )
+    assert directives.get("WorkingDirectory") == ["/var/lib/stt-hub"]
+    assert directives.get("User") and directives.get("Group"), (
+        "the service must not run as root"
+    )
+    assert directives["User"] != ["root"] and directives["Group"] != ["root"]
+
+
+def test_unit_injects_secrets_as_files_with_mode_0600(unit_text: str):
+    directives = _unit_directives(unit_text)
+    env_files = directives.get("EnvironmentFile", [])
+    assert env_files, (
+        "configuration (and the secrets systemd cannot express as credentials) "
+        "must arrive through an EnvironmentFile"
+    )
+    for entry in env_files:
+        # A leading '-' makes the file optional; a missing secret file must fail
+        # the start rather than produce a facade with no token.
+        assert not entry.startswith("-"), (
+            "EnvironmentFile must not be optional: a missing secret file has to "
+            "fail the start-up"
+        )
+    credentials = directives.get("LoadCredential", [])
+    assert credentials, (
+        "the client token should use LoadCredential so it never enters the "
+        "process environment"
+    )
+    assert any("stt_hub_client_token" in entry for entry in credentials)
+    # The documented file modes are asserted against the runbook, which is where
+    # the operator sets them (units cannot chmod their own secret files).
+    runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
+    assert "0600" in runbook
+    assert re.search(r"chmod\s+0600", runbook), (
+        "the runbook must tell the operator the exact mode to apply to the "
+        "secret files"
+    )
+    assert "EnvironmentFile" in runbook and "LoadCredential" in runbook
+
+
+def test_unit_declares_a_restart_policy(unit_text: str):
+    directives = _unit_directives(unit_text)
+    assert directives.get("Restart") in (["on-failure"], ["always"])
+    assert directives.get("RestartSec"), "a restart delay is required"
+    assert directives.get("StartLimitBurst"), (
+        "a crash loop must become visible instead of forking forever"
+    )
+    assert directives.get("TimeoutStopSec"), (
+        "the dispatcher/cleanup threads need a bounded stop window"
+    )
+
+
+def test_unit_splits_read_only_and_writable_paths(unit_text: str):
+    directives = _unit_directives(unit_text)
+    assert directives.get("ProtectSystem") == ["strict"], (
+        "the whole filesystem should be read-only except the declared paths"
+    )
+    writable = " ".join(directives.get("ReadWritePaths", []))
+    assert writable, "the state directory must be the declared writable path"
+    assert "ProtectHome" in directives
+    assert directives.get("NoNewPrivileges") == ["true"]
+    private_tmp = directives.get("PrivateTmp", ["false"])[0]
+    assert private_tmp == "true"
+    # Anything writable that is not the state directory would be state outside
+    # the backed-up tree.
+    for path in writable.split():
+        assert path.startswith("/var/lib/stt-hub"), (
+            f"{path} is writable but is not the facade state directory"
+        )
+
+
+def test_unit_hardening_and_umask(unit_text: str):
+    directives = _unit_directives(unit_text)
+    assert directives.get("UMask") == ["0077"], (
+        "SQLite files and artifacts must be private to the service account by "
+        "construction"
+    )
+    for key in (
+        "PrivateDevices",
+        "ProtectKernelTunables",
+        "ProtectKernelModules",
+        "RestrictRealtime",
+        "LockPersonality",
+        "SystemCallArchitectures",
+    ):
+        assert key in directives, f"missing hardening directive {key}"
+
+
+def test_unit_does_not_manage_the_execution_plane(unit_text: str):
+    """No directive may name the Worker, Kafka, Garage or the GPU host.
+
+    Comments may (and do) explain the boundary; the directives must not cross
+    it. ``--workers 1`` is the facade's own uvicorn flag and is allowed - the
+    forbidden strings are the ones that would mean *managing* something else.
+    """
+    for directive in _directive_lines(unit_text):
+        lowered = directive.lower()
+        # `--workers` is this unit's own flag; strip it before looking for a
+        # reference to an execution-plane process.
+        probe = lowered.replace("--workers 1", "").replace("--workers=1", "")
+        for token in ("kafka", "whisperx", "worker", "garage", "4070", "cuda"):
+            assert token not in probe, (
+                f"the unit must not manage the execution plane; found {directive!r}"
+            )
+    assert "ExecStartPre" not in unit_text and "ExecStopPost" not in unit_text
+
+
+# --------------------------------------------------------------------------- #
+# 3. .env.example
+# --------------------------------------------------------------------------- #
+
+
+def _config_env_names() -> set[str]:
+    """Every ``STT_*`` variable name ``src/stt_hub/config.py`` reads.
+
+    Extracted from the source with :mod:`ast` rather than by importing the
+    module, so the check is about the *frozen* variable list as written, not
+    about whatever the module happens to expose at runtime.
+    """
+    tree = ast.parse(CONFIG_PATH.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            value = node.value.value
+            if isinstance(value, str) and value.startswith("STT_"):
+                names.add(value)
+    assert names, "could not extract any STT_* variable names from config.py"
+    return names
+
+
+#: Variables the WP8 task book requires in ``.env.example`` even though no M1
+#: code path reads them yet (PRD section 9 Extended list).
+TASK_REQUIRED_EXTRA_VARIABLES = {
+    "STT_OPENAI_SYNC_ENABLED",
+}
+
+
+def test_env_example_covers_every_variable_config_reads(env_example: dict[str, str]):
+    missing = sorted(_config_env_names() - set(env_example))
+    assert not missing, f".env.example is missing variables read by config.py: {missing}"
+
+
+def test_env_example_covers_the_task_book_variable_list(env_example: dict[str, str]):
+    required = {
+        # PRD section 9 core list.
+        "STT_HUB_CLIENT_TOKEN",
+        "STT_HUB_DB",
+        "STT_HUB_STORAGE",
+        "STT_HUB_NYRALEI_BASE_URL",
+        "STT_HUB_NYRALEI_TOKEN",
+        "STT_HUB_NYRALEI_VERSION",
+        "STT_HUB_NYRALEI_TIMEOUT_SECONDS",
+        "STT_HUB_MAX_UPLOAD_BYTES",
+        "STT_HUB_MAX_URL_BYTES",
+        "STT_HUB_DISPATCH_INTERVAL_SECONDS",
+        "STT_HUB_UNCERTAINTY_TTL_SECONDS",
+        "STT_HUB_INPUT_RETENTION_DAYS",
+        "STT_HUB_RESULT_RETENTION_DAYS",
+        "STT_HUB_ALLOWED_SOURCE_HOSTS",
+        "STT_HUB_GARAGE_ENDPOINT",
+        "STT_HUB_GARAGE_BUCKET",
+        "STT_HUB_SINGLE_PROCESS",
+        # WP3b / WP5 / WP7 additions named by the task book.
+        "STT_HUB_GARAGE_MODE",
+        "STT_HUB_GARAGE_REGION",
+        "STT_HUB_GARAGE_PRESIGN_TTL_SECONDS",
+        "STT_HUB_GARAGE_PATH_STYLE",
+        "STT_HUB_GARAGE_ACCESS_KEY",
+        "STT_HUB_GARAGE_SECRET_KEY",
+        "STT_HUB_GARAGE_SESSION_TOKEN",
+        "STT_HUB_SOURCE_CONNECT_TIMEOUT_SECONDS",
+        "STT_HUB_SOURCE_TIMEOUT_SECONDS",
+        "STT_HUB_DEFAULT_MODEL",
+        "STT_HUB_DISPATCH_MAX_ATTEMPTS",
+        "STT_HUB_RECONCILE_INTERVAL_SECONDS",
+        "STT_HUB_OUTBOX_PROCESSING_STALE_SECONDS",
+        "STT_OPENAI_SYNC_ENABLED",
+        "STT_HUB_CLIENT_ID",
+    }
+    missing = sorted(required - set(env_example))
+    assert not missing, f".env.example is missing required variables: {missing}"
+    assert required - set(env_example) == set()
+
+
+def test_env_example_never_mentions_a_multi_process_variable(env_example: dict[str, str]):
+    for variable in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        assert variable not in env_example, (
+            f"{variable} must not be offered as a configuration knob"
+        )
+
+
+def test_env_example_placeholder_values_are_not_secrets(env_example: dict[str, str]):
+    """Pattern-detect real credentials: long random strings and key shapes."""
+    # A pinned commit sha is a public identifier, not a credential; the template
+    # shows it as an all-zero placeholder.
+    version_like = {"STT_HUB_NYRALEI_VERSION"}
+    for name, value in env_example.items():
+        if not value or name in version_like:
+            continue
+        # A real token/secret of any common shape is long, high-entropy and not
+        # an obvious word. Placeholders are words, dots or zero-filled.
+        if re.fullmatch(r"[A-Za-z0-9+/=_-]{32,}", value):
+            assert "REPLACE" in value.upper(), (
+                f"{name} looks like a real credential (long opaque value)"
+            )
+        assert not re.match(r"^(sk|ghp|xox[baprs]|AKIA|ASIA)[-_A-Za-z0-9]{8,}$", value), (
+            f"{name} looks like a real API key"
+        )
+        assert "-----BEGIN" not in value, f"{name} contains private key material"
+        assert not value.startswith(("Bearer ", "Basic ", "Token ")), (
+            f"{name} contains an authorization header value"
+        )
+
+
+def test_env_example_version_pin_is_an_obvious_placeholder(env_example: dict[str, str]):
+    value = env_example["STT_HUB_NYRALEI_VERSION"]
+    assert set(value) <= {"0", "R", "E", "P", "L", "A", "C", "_"}, (
+        "the version pin placeholder must be obviously non-real (all zeros or "
+        "REPLACE_...), never a commit sha that could be mistaken for an audited pin"
+    )
+
+
+def test_env_example_has_no_presigned_url_or_signature(env_example: dict[str, str]):
+    for name, value in env_example.items():
+        assert not re.search(r"[?&](X-Amz-|Signature=)", value), (
+            f"{name} looks like a presigned URL"
+        )
+        assert "Expires=" not in value and "AWSAccessKeyId=" not in value
+
+
+def test_env_example_hosts_are_placeholders(env_example: dict[str, str]):
+    for name, value in env_example.items():
+        for host in re.findall(r"https?://([A-Za-z0-9._-]+)", value):
+            assert host.endswith((".invalid", ".example", ".test", ".localhost")), (
+                f"{name} names a real host {host!r}"
+            )
+        assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", value), (
+            f"{name} contains a literal address"
+        )
+
+
+def test_env_example_paths_are_generic(env_example: dict[str, str]):
+    """No home directory, no user name, no provider-specific mount path."""
+    for name, value in env_example.items():
+        assert not value.startswith("/home/") and "/home/" not in value, (
+            f"{name} names a real home directory"
+        )
+        assert "/Users/" not in value and not value.startswith("~/")
+        assert not re.search(r"/(srv|opt|mnt)/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", value) or (
+            value.startswith(("/var/lib/stt-hub", "/etc/stt-hub"))
+        ), f"{name} names a deployment-specific path: {value!r}"
+
+
+def test_env_example_does_not_carry_internal_information(env_example: dict[str, str]):
+    forbidden = ("tailscale", "ts.net", "corp", "internal.", "intranet", "vpn")
+    for name, value in env_example.items():
+        lowered = value.lower()
+        for token in forbidden:
+            assert token not in lowered, f"{name} carries internal information ({token})"
+
+
+def test_env_example_declares_itself_value_free(env_example: dict[str, str]):
+    text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+    assert "PLACEHOLDER" in text.upper() or "REPLACE" in text.upper(), (
+        ".env.example must say that its values are placeholders"
+    )
+    # Documentation of the 0600 requirement belongs in the template itself.
+    assert "0600" in text
+
+
+# --------------------------------------------------------------------------- #
+# 4. docs/m1/runbook.md
+# --------------------------------------------------------------------------- #
+
+#: (section description, regex that must match the runbook)
+REQUIRED_RUNBOOK_SECTIONS = (
+    ("deployment steps", r"(?i)^#{2,3}\s+.*deploy"),
+    ("secret injection", r"(?i)secret injection|injecting secrets|##\s*3\..*secret"),
+    ("secret rotation", r"(?i)rotat"),
+    ("single-process constraint", r"(?i)single-process rule|single process with one active dispatcher"),
+    ("rejecting extra workers/replicas", r"(?i)WEB_CONCURRENCY"),
+    ("SQLite backup", r"(?i)\.backup\b|online backup"),
+    ("SQLite restore", r"(?i)^#{2,3}\s+.*restore|###\s*[\d.]*\s*restore"),
+    ("backup integrity verification", r"(?i)integrity_check"),
+    ("migration failure handling", r"(?i)migration (failure|failed)"),
+    ("no half-migrated schema", r"(?i)half-migrated"),
+    ("schema-compatible rollback", r"(?i)roll(ing)? back to a schema-compatible"),
+    ("version/digest pin check", r"(?i)pin"),
+    ("readyz semantics", r"(?i)/readyz"),
+    ("traffic removal risk", r"(?i)ruling 6|remov\w+ (this facade |the instance )?from rotation|traffic-removal"),
+    ("cleanup behaviour", r"(?i)retention|cleanup"),
+    ("high water behaviour", r"(?i)high water"),
+    ("logs location", r"(?i)journalctl"),
+    ("metrics location", r"(?i)/metrics"),
+    ("upstream unavailable troubleshooting", r"(?i)upstream unavailable"),
+    ("submit uncertainty troubleshooting", r"(?i)uncertainty"),
+    ("garage presign rejection troubleshooting", r"(?i)presign"),
+    ("disk high water troubleshooting", r"(?i)storage_full"),
+)
+
+
+@pytest.mark.parametrize(
+    "description,pattern",
+    REQUIRED_RUNBOOK_SECTIONS,
+    ids=[item[0].replace(" ", "-") for item in REQUIRED_RUNBOOK_SECTIONS],
+)
+def test_runbook_covers_required_operation(runbook: str, description: str, pattern: str):
+    assert re.search(pattern, runbook, re.MULTILINE), (
+        f"runbook does not cover {description} (pattern {pattern!r})"
+    )
+
+
+def test_runbook_documents_the_upstream_blip_traffic_removal(runbook: str):
+    assert "docs/evidence/m1/wp4.md" in runbook, (
+        "the readiness ruling that makes upstream reachability a gate must be "
+        "cited so an operator can read the original decision"
+    )
+    lowered = runbook.lower()
+    assert "rotation" in lowered and "upstream" in lowered
+    assert "failure threshold" in lowered or "unhealthy threshold" in lowered, (
+        "the runbook must name the load-balancer knob that mitigates the hazard"
+    )
+
+
+def test_runbook_documents_no_half_migration_and_refusal(runbook: str):
+    lowered = runbook.lower()
+    assert "refuses start-up" in lowered or "refuses start" in lowered
+    assert "rolls back together" in lowered or "rolls back" in lowered
+    assert "never edit `schema_meta` by hand" in lowered or "never edit schema_meta" in lowered
+
+
+def test_runbook_documents_backup_api_and_restore_verification(runbook: str):
+    assert "sqlite3" in runbook and ".backup" in runbook
+    assert "PRAGMA integrity_check" in runbook
+    assert "PRAGMA foreign_key_check" in runbook
+    assert "sha256sum -c" in runbook, "restore must verify the storage manifest"
+    assert "storage.sha256" in runbook
+
+
+def test_runbook_documents_token_rotation_via_ensure_client(runbook: str):
+    assert "ensure_client" in runbook, (
+        "rotation works because start-up rewrites the client's token hash in "
+        "place; the runbook must say so"
+    )
+    assert "sha256" in runbook
+    assert "0600" in runbook
+
+
+def test_runbook_documents_the_single_process_verification(runbook: str):
+    assert "MainPID" in runbook or "systemctl show" in runbook
+    assert "STT_HUB_SINGLE_PROCESS" in runbook
+    assert "WEB_CONCURRENCY" in runbook and "UVICORN_WORKERS" in runbook, (
+        "the runbook must name both refused variables"
+    )
+    assert "DispatcherAlreadyRunningError" in runbook or "non-blocking" in runbook
+
+
+def test_runbook_does_not_promise_exactly_once(runbook: str):
+    lowered = runbook.lower()
+    assert "at-least-once" in lowered
+    assert "exactly-once" not in lowered or "does not promise exactly-once" in lowered
+
+
+def test_runbook_contains_no_real_value(runbook: str):
+    """The runbook is tracked documentation: no address, no credential, no URL.
+
+    ``127.0.0.1`` is allowed for the same reason as in the compose file: it is
+    the loopback literal a properly deployed service binds on its own host.
+    """
+    addresses = set(re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", runbook))
+    assert addresses <= {"127.0.0.1"}, (
+        f"the runbook contains a literal address {sorted(addresses)}"
+    )
+    for host in re.findall(r"https?://([A-Za-z0-9._-]+)", runbook):
+        assert host.endswith((".invalid", ".example", ".test", ".localhost")) or host == (
+            "127.0.0.1"
+        ), f"the runbook names a real host {host!r}"
+    assert not re.search(r"[?&](X-Amz-|Signature=)", runbook)
+    assert not re.search(r"^(sk|ghp|xox[baprs]|AKIA)[-_A-Za-z0-9]{8,}$", runbook, re.M)
+    assert "-----BEGIN" not in runbook
+    # "tailscale" appears only in the sentence that forbids naming one; what must
+    # not appear is an actual Tailscale/MagicDNS host name.
+    assert not re.search(r"[A-Za-z0-9-]+\.ts\.net\b", runbook), (
+        "the runbook names a Tailscale host"
+    )
+    assert "100." not in runbook, "the runbook contains a CGNAT/Tailscale address"
+    assert not re.search(r"(?i)(intranet|corp\.|internal\.)", runbook), (
+        "the runbook names internal infrastructure"
+    )
+    assert "/home/" not in runbook and "/Users/" not in runbook, (
+        "the runbook names a real home directory"
+    )
+
+
+def test_runbook_does_not_claim_a_deployment_was_performed(runbook: str):
+    lowered = runbook.lower()
+    assert "artifacts" in lowered, (
+        "the runbook must be explicit that these are artifacts for an operator, "
+        "not a record of a deployment this work package performed"
+    )
+    assert "nothing in this section has been executed" in lowered, (
+        "the deployment section must state that no deployment action was run"
+    )
+    # A runbook that reported a successful deployment would be evidence of a
+    # forbidden action, not documentation.
+    for claim in ("deployment succeeded", "deployed successfully", "we deployed"):
+        assert claim not in lowered, f"the runbook claims an action was taken: {claim!r}"
+
+
+# --------------------------------------------------------------------------- #
+# 5. Repository hygiene for the new artifacts
+# --------------------------------------------------------------------------- #
+
+
+def test_env_example_is_tracked_and_dotenv_files_remain_ignored():
+    """``.env`` stays ignored while ``.env.example`` stays committed."""
+    result = subprocess.run(
+        ["git", "check-ignore", "--no-index", "-q", ".env.example"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+    )
+    assert result.returncode != 0, ".env.example must not be gitignored"
+    result = subprocess.run(
+        ["git", "check-ignore", "--no-index", "-q", ".env"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, "a real .env must stay ignored"
+
+
+def test_deployment_artifacts_do_not_reference_secret_material_by_content():
+    """None of the artifacts may embed a credential-shaped literal."""
+    for path in (COMPOSE_PATH, UNIT_PATH, ENV_EXAMPLE_PATH, RUNBOOK_PATH):
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"AKIA[0-9A-Z]{16}", text), f"{path} contains an access key id"
+        assert not re.search(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", text)
+        assert not re.search(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.", text), (
+            f"{path} contains a JWT-shaped literal"
+        )

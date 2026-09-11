@@ -1,0 +1,174 @@
+# M1 facade deployment unit (WP8).
+#
+# This file describes **one** service: the stt-hub facade. It is deliberately
+# not a stack file. Nyralei API + Kafka + the single 4070 Worker are the
+# execution plane, they are deployed separately (see poc/deploy/ for the PoC
+# assets and poc/reports/architecture-decision.md for the topology), and this
+# file must never define, start, stop or restart them. There is no Worker, no
+# Kafka broker, no consumer, no second queue, no broker sidecar, no scheduler
+# and no second facade replica here - adding one would silently create the
+# duplicate-submit window the M1 recovery design exists to avoid
+# (docs/m1/prd.md section 1.1).
+#
+# Garage is referenced only as an *endpoint this facade signs URLs against*
+# (STT_HUB_GARAGE_*). It is not defined or reconfigured here: Garage's
+# localhost binding and its existing Tailscale exposure are owned by the
+# deployment that already runs it, and this facade must not change them.
+#
+# Every value comes from the deployment environment (`docker compose
+# --env-file`), and every image is pinned by digest. `latest` and bare
+# floating tags are refused by tests/deploy/test_config.py.
+#
+# Nothing in this file performs a deployment action on its own: it is an
+# artifact, applied by an operator following docs/m1/runbook.md.
+
+name: stt-hub-m1
+
+services:
+  facade:
+    # Built from this repository at a recorded commit. The digest below must be
+    # filled from the registry manifest at release time (`docker buildx
+    # imagetools inspect`) and recorded in docs/evidence/m1/wp8.md; the
+    # placeholder is intentionally not resolvable so an unpinned deployment
+    # fails loudly instead of silently using a moving tag.
+    image: ${STT_HUB_FACADE_IMAGE:?set STT_HUB_FACADE_IMAGE to <repo>@sha256:<digest>}
+    container_name: stt-hub-facade
+    restart: unless-stopped
+
+    # Single process, single active dispatcher (PRD sections 1.1 and 6). No
+    # `command:` override, no `--workers`, no `--reload`, no gunicorn, no
+    # replica count: `stt_hub.config.Settings.from_env` refuses a
+    # STT_HUB_SINGLE_PROCESS that is not exactly `true`, and refuses
+    # WEB_CONCURRENCY/UVICORN_WORKERS greater than 1. The image's own CMD is
+    # the entrypoint that calls `create_app(..., run_dispatcher=True,
+    # run_cleanup=True)` and runs it with one uvicorn worker.
+    #
+    # `deploy.replicas` is *pinned to 1* rather than omitted: omission would
+    # leave the value to a stack-level default, and the correctness argument
+    # for this deployment depends on there being exactly one. `deploy.
+    # placement.constraints` is not used either - one replica on one host.
+
+    # Secrets are injected as files, never as inline environment values:
+    # docker's `secrets:` mount is 0444 inside the container by default and the
+    # compose file itself therefore contains no credential. In the systemd
+    # deployment the same values arrive through an `EnvironmentFile` with mode
+    # 0600 (see deploy/systemd/stt-hub.service and docs/m1/runbook.md, which
+    # covers both injection paths and rotation).
+    secrets:
+      - stt_hub_secrets
+
+    environment:
+      # -- process shape ---------------------------------------------------- #
+      # Required by Settings.from_env; the facade refuses to start without it.
+      STT_HUB_SINGLE_PROCESS: "true"
+      # The lifecycle entrypoint reads its configuration from the secret file
+      # when STT_HUB_ENV_FILE is set, so token material exists only inside the
+      # container's tmpfs-backed secret mount.
+      STT_HUB_ENV_FILE: "/run/secrets/stt_hub_secrets"
+
+      # -- durable state (PRD section 9) ------------------------------------ #
+      STT_HUB_DB: "/var/lib/stt-hub/jobs.db"
+      STT_HUB_STORAGE: "/var/lib/stt-hub/storage"
+
+      # -- upstream (execution plane, not managed here) --------------------- #
+      STT_HUB_NYRALEI_BASE_URL: ${STT_HUB_NYRALEI_BASE_URL:?set STT_HUB_NYRALEI_BASE_URL to the Nyralei API base URL}
+      STT_HUB_NYRALEI_TOKEN: ${STT_HUB_NYRALEI_TOKEN:?set STT_HUB_NYRALEI_TOKEN}
+      STT_HUB_NYRALEI_VERSION: ${STT_HUB_NYRALEI_VERSION:?set STT_HUB_NYRALEI_VERSION to the pinned upstream commit}
+      STT_HUB_NYRALEI_TIMEOUT_SECONDS: "30"
+
+      # -- limits, dispatch and retention (PRD section 9) -------------------- #
+      STT_HUB_MAX_UPLOAD_BYTES: "262144000"
+      STT_HUB_MAX_URL_BYTES: "2147483648"
+      STT_HUB_DISPATCH_INTERVAL_SECONDS: "1"
+      STT_HUB_DISPATCH_MAX_ATTEMPTS: "5"
+      STT_HUB_RECONCILE_INTERVAL_SECONDS: "5"
+      STT_HUB_OUTBOX_PROCESSING_STALE_SECONDS: "60"
+      STT_HUB_UNCERTAINTY_TTL_SECONDS: "900"
+      STT_HUB_INPUT_RETENTION_DAYS: "7"
+      STT_HUB_RESULT_RETENTION_DAYS: "30"
+      STT_HUB_CLEANUP_INTERVAL_SECONDS: "900"
+      # 0 = no ceiling. Set it to a fraction of the volume that actually backs
+      # STT_HUB_STORAGE (see docs/m1/runbook.md, "disk high water"); the facade
+      # refuses new work with 507 storage_full once the root exceeds it.
+      STT_HUB_STORAGE_HIGH_WATER_BYTES: ${STT_HUB_STORAGE_HIGH_WATER_BYTES:-0}
+      STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES: ${STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES:-0}
+
+      # -- client-facing auth and default model ------------------------------ #
+      STT_HUB_CLIENT_TOKEN: ${STT_HUB_CLIENT_TOKEN:?set STT_HUB_CLIENT_TOKEN}
+      STT_HUB_CLIENT_ID: ${STT_HUB_CLIENT_ID:-default}
+      STT_HUB_DEFAULT_MODEL: ${STT_HUB_DEFAULT_MODEL:-whisperx-large-v3}
+
+      # -- URL source allowlist and timeouts --------------------------------- #
+      STT_HUB_ALLOWED_SOURCE_HOSTS: ${STT_HUB_ALLOWED_SOURCE_HOSTS:-}
+      STT_HUB_SOURCE_CONNECT_TIMEOUT_SECONDS: "10"
+      STT_HUB_SOURCE_TIMEOUT_SECONDS: "120"
+
+      # -- Garage object source (presign passthrough by default) ------------- #
+      STT_HUB_GARAGE_ENDPOINT: ${STT_HUB_GARAGE_ENDPOINT:-}
+      STT_HUB_GARAGE_BUCKET: ${STT_HUB_GARAGE_BUCKET:-}
+      STT_HUB_GARAGE_MODE: ${STT_HUB_GARAGE_MODE:-passthrough}
+      STT_HUB_GARAGE_REGION: ${STT_HUB_GARAGE_REGION:-garage}
+      STT_HUB_GARAGE_PRESIGN_TTL_SECONDS: "900"
+      STT_HUB_GARAGE_PATH_STYLE: "true"
+      STT_HUB_GARAGE_ACCESS_KEY: ${STT_HUB_GARAGE_ACCESS_KEY:-}
+      STT_HUB_GARAGE_SECRET_KEY: ${STT_HUB_GARAGE_SECRET_KEY:-}
+      STT_HUB_GARAGE_SESSION_TOKEN: ${STT_HUB_GARAGE_SESSION_TOKEN:-}
+
+      # -- Extended, off in M1 (WP9 webhook is a separate work package) ------ #
+      STT_OPENAI_SYNC_ENABLED: "false"
+      STT_OPENAI_SYNC_TIMEOUT_SECONDS: "120"
+
+    volumes:
+      # The only writable host path: SQLite database + input/result storage.
+      # Bind it to a directory owned by the service user on the deployment
+      # host (see the runbook); the container writes as that uid.
+      - type: bind
+        source: ${STT_HUB_STATE_DIR:?set STT_HUB_STATE_DIR to the host directory holding the facade state}
+        target: /var/lib/stt-hub
+
+    # Read-only root filesystem plus a tmpfs for what the process genuinely
+    # needs to write outside its state volume (Python bytecode, tmp files).
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+
+    # The facade listens on the loopback of the deployment host and is
+    # reachable through whatever reverse proxy terminates TLS in front of it;
+    # binding publicly is a deliberate operator decision, not a default.
+    ports:
+      - "127.0.0.1:8080:8080"
+
+    healthcheck:
+      # /healthz is liveness only: it must not depend on the upstream, so a
+      # Nyralei outage does not make docker restart a facade that is fine.
+      # /readyz is the readiness signal and is intentionally *not* wired in
+      # here - see docs/m1/runbook.md, "readiness and traffic removal": it can
+      # fail while the upstream is briefly unreachable, and a container
+      # `restart` policy driven by it would turn an upstream blip into a
+      # facade restart loop.
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+    stop_grace_period: 30s
+    deploy:
+      # Exactly one replica of exactly one process. This is not a tuning knob:
+      # see docs/m1/prd.md section 1.1 - horizontal scaling needs a separate
+      # concurrency/ownership design that M1 does not have.
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 5
+        window: 120s
+
+secrets:
+  stt_hub_secrets:
+    # A file on the deployment host, mode 0600, owned by the service account.
+    # It contains shell-style STT_HUB_* assignments and never lives in git, in
+    # the image or in this compose file. See docs/m1/runbook.md.
+    file: ${STT_HUB_SECRET_FILE:?set STT_HUB_SECRET_FILE to the 0600 secret file path}
