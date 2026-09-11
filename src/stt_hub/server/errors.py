@@ -194,6 +194,33 @@ _STORE_EXCEPTIONS: tuple[type[BaseException], ...] = (
     store.MigrationError,
 )
 
+#: Expected client-side outcomes that must never be logged as an error with a
+#: traceback (WP7; recorded as a WP2 handoff item in
+#: ``docs/evidence/m1/wp2.md``).
+#:
+#: ``IdempotencyConflictError`` (409), ``JobNotFoundError`` (404),
+#: ``InvalidTransitionError`` (409) and ``InvalidCursorError`` /
+#: ``InvalidInputError`` (400) are all *normal* results of a client sending
+#: something the facade refuses. Logging each one with ``exc_info`` produced a
+#: full traceback per 409, which buries the failures that actually need an
+#: operator: a real internal fault becomes indistinguishable from routine
+#: traffic. They are therefore logged at INFO with the public code, the route
+#: template and the request id - enough to correlate a support ticket, and none
+#: of it carries a key value, a request body or a filesystem path.
+#:
+#: ``UpstreamRequestIdConflictError`` is deliberately **not** in this set. It has
+#: no client-caused meaning (``map_store_error`` renders it ``500
+#: internal_error``): it says the facade's own correlation table is inconsistent,
+#: which is exactly the kind of fault that must keep its traceback. The same
+#: applies to a bare ``StoreError``/``MigrationError`` (503): "the durable store
+#: is unavailable" is an operational failure, not a client mistake.
+_EXPECTED_STORE_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    store.JobNotFoundError,
+    store.IdempotencyConflictError,
+    store.InvalidTransitionError,
+    store.InvalidInputError,
+)
+
 
 def _api_error_response(request: Request, exc: ApiError) -> JSONResponse:
     logger.info(
@@ -303,6 +330,24 @@ def install_error_handlers(app: FastAPI) -> None:
         # so `map_store_error` turns it into 503 retryable (see that function).
         # Registering it here - instead of a per-route wrapper - is what keeps
         # `StoreError` honest for both sync and async endpoints.
+        if isinstance(exc, _EXPECTED_STORE_EXCEPTIONS):
+            # Expected client-caused refusal (409/404/400). INFO, no traceback:
+            # WP7's log-noise fix. The public code is recorded so the line can be
+            # matched to the envelope the client received, and the class name is
+            # recorded so a *wrong* mapping is still diagnosable without a
+            # traceback. Nothing else about the exception is logged - a store
+            # message may quote the idempotency key.
+            mapped = map_store_error(exc)
+            logger.info(
+                "request.refused code=%s status=%s route=%s request_id=%s error_type=%s",
+                mapped.code,
+                mapped.status_code,
+                getattr(request.state, "route_template", "unknown"),
+                request_id_of(request),
+                type(exc).__name__,
+            )
+            return _api_error_response(request, mapped)
+
         if isinstance(exc, _STORE_EXCEPTIONS):
             mapped = map_store_error(exc)
             logger.error(

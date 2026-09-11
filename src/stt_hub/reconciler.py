@@ -225,6 +225,27 @@ class Reconciler:
             return ReconcileOutcome(ACTION_NONE, REASON_CLIENT_LOST, job_id)
 
         status = job.get("status")
+        if status == "cancelled":
+            # WP7's late-result rule, enforced at the *entry* to the pass rather
+            # than only at the write. A cancelled job is terminal: the client's
+            # decision is final, so there is nothing to observe and nothing that
+            # may be recorded. Returning here (instead of letting the pass run and
+            # fail later at ``set_status``) is what guarantees the recorder is
+            # **never called** for a cancelled job - no artifact is written, no
+            # locator is produced, no canonical hash is computed - and it also
+            # means the facade stops polling the upstream for a job whose result
+            # it has decided to discard.
+            #
+            # This matters most for the race PRD section 3 names: a cancel that
+            # lands while a result fetch is already in flight. ``_store_result``
+            # also refuses in that case (its status writes are guarded by the row
+            # it read), so the rule holds on both paths - this entry guard and the
+            # write guard - and neither depends on the other being reached.
+            self._count("cancel_late_result_discarded")
+            return ReconcileOutcome(
+                ACTION_NONE, REASON_TERMINAL, job_id, status=status
+            )
+
         if status not in ("submitting", "processing"):
             # Terminal (or queued) jobs are not reconcilable. `completed` is
             # included here on purpose: a job whose result is already stored must
@@ -303,6 +324,31 @@ class Reconciler:
         open; only its boolean verdict is then applied to the store.
         """
         job_id = str(job.get("id"))
+
+        # WP7 race guard: the document was fetched while a cancel could have
+        # landed, so the row is re-read *before* the recorder is invoked. This is
+        # the "cancel during the result fetch" case exactly - the pass started
+        # with the job ``processing``, the client cancelled while the upstream
+        # call was in flight, and by the time a valid document is in hand the job
+        # is terminal. The result must be discarded silently and completely: no
+        # recorder call, therefore no artifact on disk, no canonical hash and no
+        # locator.
+        #
+        # ``record_result`` refuses a terminal non-completed row as well, so this
+        # is the second of two independent defences rather than the only one. It
+        # is the *cheaper* one - a store read instead of a full normalization and
+        # artifact write - and it is the one that keeps the discard from leaving
+        # orphaned files behind.
+        try:
+            current_row = self._database.get_job(job_id)
+        except Exception:  # pragma: no cover - a store failure is not a verdict
+            current_row = None
+        if current_row is not None and current_row.get("status") == "cancelled":
+            self._count("cancel_late_result_discarded")
+            return ReconcileOutcome(
+                ACTION_UNCHANGED, REASON_TERMINAL, job_id, status="cancelled"
+            )
+
         try:
             stored = bool(self._record_result(job_id, document))
         except Exception as exc:  # pragma: no cover - recorder contract

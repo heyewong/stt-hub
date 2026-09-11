@@ -380,6 +380,33 @@ def _dispatch_payload(
     )
 
 
+def _enforce_storage_high_water(deps: Any) -> None:
+    """Refuse *new* intake with ``507 storage_full`` above the high-water line.
+
+    PRD section 9 requires the high-water answer to be ``507 storage_full`` in
+    the unified envelope. The check lives here - at the top of every create path
+    and *before* any byte is read, spooled or fetched - rather than deep in the
+    adapters, because the whole point of a high-water line is to stop writing
+    **before** the disk fills:
+
+    * the upload route is checked before the request body is copied, so an
+      over-water facade does not spool a multi-gigabyte file to find out;
+    * the URL and Garage routes are checked before the relay starts, so no
+      download happens either;
+    * **only** intake is checked. A read, a cancel, a reconcile and an artifact
+      fetch all keep working while the threshold is crossed, because an existing
+      job must still be able to finish and its result must still be readable.
+      Refusing reads would turn a disk-space problem into a data-availability
+      problem.
+
+    The import is local (as elsewhere in this module) so the intake module does
+    not pull in ``server.app`` at import time.
+    """
+    from stt_hub.server.app import _enforce_storage_high_water as check
+
+    check(deps)
+
+
 def _stream_to_storage(
     *, upload: Any, deps: Any, job_id: str, filename: str | None
 ) -> source_adapters.UploadResult:
@@ -457,6 +484,9 @@ def _intake(
 
     if upload is None or isinstance(upload, str):
         raise _invalid("file is required")
+    # High-water refusal happens before a single byte of the body is copied:
+    # see ``_enforce_storage_high_water``.
+    _enforce_storage_high_water(deps)
     if not getattr(upload, "filename", None):
         # A file part without a filename is not a file upload. The name itself
         # is only metadata, but its absence means the client sent a field.
@@ -906,6 +936,9 @@ def _from_url(
         default_model=deps.settings.default_model,
         idempotency_key_header=request.headers.get(IDEMPOTENCY_HEADER),
     )
+    # High-water refusal comes before the SSRF resolution and before any fetch,
+    # so a facade over its threshold transfers nothing.
+    _enforce_storage_high_water(deps)
 
     # Step 1 of the URL rules: full validation before anything is fetched.
     # Real resolution is *reached through* the settings seam and is not hardcoded
@@ -1439,6 +1472,14 @@ def _from_object(
         raise _garage_not_configured(
             "garage source is not configured on this facade"
         )
+
+    # High-water refusal before the object identity is even validated further:
+    # the only mode that writes to facade storage is ``relay``, but the
+    # passthrough mode still creates a job whose upstream fetch will cost the
+    # client nothing and the facade nothing - so the check is applied uniformly
+    # rather than making the answer depend on a configuration switch a client
+    # cannot see.
+    _enforce_storage_high_water(deps)
 
     identity = parse_object_source(
         payload, configured_bucket=deps.settings.garage_bucket

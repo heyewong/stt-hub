@@ -38,6 +38,7 @@ __all__ = [
     "DEFAULT_DISPATCH_MAX_ATTEMPTS",
     "DEFAULT_RECONCILE_INTERVAL_SECONDS",
     "DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS",
+    "DEFAULT_CLEANUP_INTERVAL_SECONDS",
 ]
 
 
@@ -89,6 +90,28 @@ ENV_RECONCILE_INTERVAL_SECONDS = "STT_HUB_RECONCILE_INTERVAL_SECONDS"
 ENV_OUTBOX_PROCESSING_STALE_SECONDS = "STT_HUB_OUTBOX_PROCESSING_STALE_SECONDS"
 ENV_INPUT_RETENTION_DAYS = "STT_HUB_INPUT_RETENTION_DAYS"
 ENV_RESULT_RETENTION_DAYS = "STT_HUB_RESULT_RETENTION_DAYS"
+
+#: Not in the PRD section 9 list. WP7 (cancel/observability/cleanup) needs three
+#: values the PRD describes behaviourally but names no variable for:
+#:
+#: * ``STT_HUB_CLEANUP_INTERVAL_SECONDS`` - PRD section 9 requires retention
+#:   cleanup but names no scan cadence. Default ``900`` (15 minutes): retention
+#:   is expressed in days, so a quarter-hourly scan is already far finer than the
+#:   policy it enforces while costing one ``stat`` walk per interval.
+#: * ``STT_HUB_STORAGE_HIGH_WATER_BYTES`` - PRD section 9 requires a high-water
+#:   refusal (``507 storage_full``) but names no threshold. Default ``0`` =
+#:   **unlimited**: a facade that has not been told its capacity must not invent
+#:   one and start refusing uploads. A deployment sets it to a fraction of the
+#:   volume it actually has.
+#: * ``STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES`` - a size below which the
+#:   high-water line is not evaluated at all. Default ``0`` (no floor) for the
+#:   same "do not invent a number" reason; operational tooling can use it to keep
+#:   a tiny staging root from tripping a production-shaped threshold.
+#:
+#: All three additions are recorded in ``docs/evidence/m1/wp7.md``.
+ENV_CLEANUP_INTERVAL_SECONDS = "STT_HUB_CLEANUP_INTERVAL_SECONDS"
+ENV_STORAGE_HIGH_WATER_BYTES = "STT_HUB_STORAGE_HIGH_WATER_BYTES"
+ENV_STORAGE_HIGH_WATER_FLOOR_BYTES = "STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES"
 ENV_ALLOWED_SOURCE_HOSTS = "STT_HUB_ALLOWED_SOURCE_HOSTS"
 ENV_GARAGE_ENDPOINT = "STT_HUB_GARAGE_ENDPOINT"
 ENV_GARAGE_BUCKET = "STT_HUB_GARAGE_BUCKET"
@@ -152,6 +175,14 @@ DEFAULT_RECONCILE_INTERVAL_SECONDS = 5.0
 #: to belong to a dispatcher that is still working, which matters because the
 #: recovery is not fenced: it must not steal work from a live single dispatcher.
 DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS = 60.0
+
+#: Default interval between retention cleanup scans, in seconds (WP7). Fifteen
+#: minutes: retention is configured in **days**, so a scan this frequent is
+#: already far finer than the policy it enforces, while one walk of the storage
+#: tree per interval is negligible I/O. The value is a *schedule*, not a policy -
+#: changing it changes only how quickly a retained artifact disappears, never
+#: whether one should.
+DEFAULT_CLEANUP_INTERVAL_SECONDS = 900.0
 
 #: Default connect timeout for a URL source relay, in seconds. Deliberately
 #: short: a source host that cannot complete a TCP/TLS handshake in ten seconds
@@ -258,6 +289,29 @@ def _positive_int(env: Mapping[str, str], name: str, *, default: int | None) -> 
     return value
 
 
+def _non_negative_int(env: Mapping[str, str], name: str, *, default: int) -> int:
+    """Read an integer that may legitimately be zero (WP7 high-water values).
+
+    Zero is a *meaning* here, not a missing value: for
+    ``STT_HUB_STORAGE_HIGH_WATER_BYTES`` it means "no limit" and for
+    ``STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES`` it means "no floor". Reusing
+    :func:`_positive_int` would therefore have made the documented "unlimited"
+    default unreachable through the environment.
+    """
+    raw = env.get(name)
+    if raw is None:
+        return default
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"{name} must be a non-negative integer")
+    try:
+        value = int(raw.strip(), 10)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a non-negative integer") from exc
+    if value < 0:
+        raise ConfigError(f"{name} must be a non-negative integer")
+    return value
+
+
 def _positive_float(env: Mapping[str, str], name: str, *, default: float) -> float:
     raw = env.get(name)
     if raw is None:
@@ -332,6 +386,18 @@ class Settings:
     outbox_processing_stale_seconds: float = DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS
     input_retention_days: int = 7
     result_retention_days: int = 30
+    #: Interval between retention cleanup scans, in seconds (WP7; see
+    #: ``DEFAULT_CLEANUP_INTERVAL_SECONDS``).
+    cleanup_interval_seconds: float = DEFAULT_CLEANUP_INTERVAL_SECONDS
+    #: Storage high-water threshold in bytes above which new uploads and source
+    #: fetches are refused with ``507 storage_full`` (PRD section 9). ``0`` - the
+    #: default - means unlimited: an unconfigured facade must not invent a
+    #: capacity and start refusing work. Existing jobs are unaffected either way.
+    storage_high_water_bytes: int = 0
+    #: Size below which the high-water threshold is not evaluated. ``0`` (the
+    #: default) means "evaluate at any size". See
+    #: ``ENV_STORAGE_HIGH_WATER_FLOOR_BYTES``.
+    storage_high_water_floor_bytes: int = 0
     allowed_source_hosts: tuple[str, ...] = ()
     garage_endpoint: str | None = None
     garage_bucket: str | None = None
@@ -462,6 +528,17 @@ class Settings:
             ),
             input_retention_days=_positive_int(env, ENV_INPUT_RETENTION_DAYS, default=7),
             result_retention_days=_positive_int(env, ENV_RESULT_RETENTION_DAYS, default=30),
+            cleanup_interval_seconds=_positive_float(
+                env,
+                ENV_CLEANUP_INTERVAL_SECONDS,
+                default=DEFAULT_CLEANUP_INTERVAL_SECONDS,
+            ),
+            storage_high_water_bytes=_non_negative_int(
+                env, ENV_STORAGE_HIGH_WATER_BYTES, default=0
+            ),
+            storage_high_water_floor_bytes=_non_negative_int(
+                env, ENV_STORAGE_HIGH_WATER_FLOOR_BYTES, default=0
+            ),
             allowed_source_hosts=allowed_hosts,
             garage_endpoint=_optional(env, ENV_GARAGE_ENDPOINT),
             garage_bucket=_optional(env, ENV_GARAGE_BUCKET),

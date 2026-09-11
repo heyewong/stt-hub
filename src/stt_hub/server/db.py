@@ -1056,6 +1056,57 @@ class Database:
 
         return self._read(work)
 
+    def list_cleanup_candidates(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Terminal jobs that may be past their retention window (WP7).
+
+        A *candidate* read only: the query filters on the one condition the
+        database can answer cheaply and unambiguously - the public status is
+        terminal - and deliberately does **not** filter on age, because the
+        retention windows live in configuration and differ per artifact class.
+
+        Ordered oldest-first by ``updated_at`` so a bounded scan makes progress
+        across passes instead of re-reading the same head of the table forever.
+        """
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise InvalidInputError("limit must be a positive integer")
+
+        def work(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = connection.execute(
+                "SELECT * FROM jobs WHERE status IN (?, ?, ?)"
+                " ORDER BY updated_at, id LIMIT ?",
+                ("completed", "failed", "cancelled", int(limit)),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return self._read(work)
+
+    def mark_result_cleaned(self, job_id: str, locator_json: str) -> dict[str, Any]:
+        """Record that a terminal job's stored content was reclaimed (WP7).
+
+        Writes **only** the result locator: the job row, its status, its
+        timestamps and its upstream correlation are all left exactly as they
+        were (PRD section 9 keeps the row after cleanup). The status guard is a
+        hard refusal rather than a no-op, because this is the one write in the
+        store that happens *after* a job is finished and it must never be able to
+        touch a job the state machine can still move.
+        """
+        self._require_text(locator_json, "locator_json")
+
+        def work(connection: sqlite3.Connection) -> dict[str, Any]:
+            row = self._require_job(connection, job_id)
+            if row["status"] not in TERMINAL_STATES:
+                raise InvalidTransitionError(
+                    f"job {job_id} is {row['status']!r}; refusing to mark an "
+                    "active job as cleaned"
+                )
+            connection.execute(
+                "UPDATE jobs SET result_locator_json=?, updated_at=? WHERE id=?",
+                (locator_json, utc_now_iso(), job_id),
+            )
+            return self._job_row(connection, job_id)
+
+        return self._write(work)
+
     # -- upstream correlation ---------------------------------------------- #
 
     def record_submit_started(self, job_id: str, at: str | None = None) -> dict[str, Any]:

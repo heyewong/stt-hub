@@ -57,6 +57,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from starlette.routing import Match
 
 from stt_hub import contracts as c
+from stt_hub.cleanup import CLEANED_LOCATOR_KEY, is_over_high_water
 from stt_hub.config import ConfigError, Settings
 from stt_hub.observability import (
     Metrics,
@@ -418,6 +419,36 @@ def _resolve_artifact_path(
     return resolved
 
 
+def _locator_was_cleaned(row: dict[str, Any]) -> bool:
+    """Whether cleanup has reclaimed this job's stored result content (WP7).
+
+    Reads the marker ``cleanup.RetentionCleaner`` writes onto the locator. It is
+    the one signal that separates two otherwise identical situations:
+
+    * the artifacts were **deleted by retention cleanup** - the resource
+      genuinely does not exist, so the honest answer is ``404 not_found``;
+    * the artifacts were **never written**, or the locator is corrupt - the job
+      claims ``completed`` with nothing behind it, which is an internal
+      inconsistency and must stay a ``500``.
+
+    Without this distinction a routine cleanup would turn every completed job's
+    artifact route into a ``500``: an operator-visible fault manufactured by a
+    housekeeping task that did exactly what it was configured to do.
+    """
+    raw = row.get("result_locator_json")
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        import json as _json
+
+        parsed = _json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    return bool(parsed.get(CLEANED_LOCATOR_KEY))
+
+
 def _artifact_relative_path(row: dict[str, Any], artifact: str) -> str | None:
     """Locator key for ``artifact`` from a stored ``result_locator_json``."""
     raw = row.get("result_locator_json")
@@ -514,6 +545,11 @@ class JobViewDeps:
         "result_normalizer",
         "dispatcher_error",
         "dispatcher_enabled",
+        "cancel_service",
+        "cleaner",
+        "cleanup_task",
+        "cleanup_error",
+        "cleanup_enabled",
     )
 
     def __init__(self, settings: Settings, database: store.Database, metrics: Metrics):
@@ -546,6 +582,22 @@ class JobViewDeps:
         #: ``/readyz`` so "not enabled" (informational) is distinguishable from
         #: "enabled but not running" (a real readiness failure).
         self.dispatcher_enabled = False
+        #: Cancel decisions (WP7). Built eagerly: it is inert (no thread, no
+        #: socket) and the cancel route must never be the place a facade decides
+        #: whether cancellation exists.
+        self.cancel_service: Any = None
+        #: Retention cleanup (WP7). ``cleaner`` is the policy object and
+        #: ``cleanup_task`` is its thread; a test drives ``cleaner.run_once()``
+        #: or ``cleanup_task.run_once()`` directly instead of waiting on a timer.
+        self.cleaner: Any = None
+        self.cleanup_task: Any = None
+        #: Why cleanup is not running, when it was asked to run and could not.
+        #: A fixed token; never an exception message (mirrors
+        #: ``dispatcher_error``).
+        self.cleanup_error: str | None = None
+        #: Whether ``create_app`` was asked to run the cleanup task. Read by
+        #: ``/readyz``'s *informational* cleanup check.
+        self.cleanup_enabled = False
 
     def build_nyralei_client(self) -> Any:
         """Construct the production Nyralei client from settings.
@@ -678,6 +730,48 @@ class JobViewDeps:
             garage_presigner=self.garage_presigner,
         )
 
+    def build_cancel_service(self) -> Any:
+        """Construct the WP7 cancel decision service.
+
+        It gets ``self.nyralei_client`` - the *same* object the dispatcher and
+        ``/readyz`` use - so "the upstream cancel was attempted" is a statement
+        about one client, one configuration and one connection pool. The current
+        pin has no cancel route, so the call is a guaranteed-no-I/O capability
+        refusal (``NyraleiClient.cancel`` raises before building a request); the
+        object is still handed over so a future pin that gains the route needs no
+        change here (PRD section 3: "若 Nyrale 有 cancel API 则调用").
+        """
+        from stt_hub.cancel import CancelService
+
+        return CancelService(
+            database=self.database,
+            client=self.nyralei_client,
+            metrics=self.metrics,
+        )
+
+    def build_cleaner(self) -> Any:
+        """Construct the WP7 retention cleaner and its thread.
+
+        The cleaner is built even when the task is not started, so a test (and an
+        operator's one-off script) can run exactly one deterministic pass with
+        ``deps.cleaner.run_once()``.
+        """
+        from stt_hub.cleanup import CleanupTask, RetentionCleaner
+
+        cleaner = RetentionCleaner(
+            database=self.database,
+            settings=self.settings,
+            metrics=self.metrics,
+        )
+        task = CleanupTask(
+            cleaner=cleaner,
+            metrics=self.metrics,
+            interval_seconds=float(self.settings.cleanup_interval_seconds),
+        )
+        self.cleaner = cleaner
+        self.cleanup_task = task
+        return task
+
 
 # --------------------------------------------------------------------------- #
 # Idempotent-replay lookup (WP2 part 2)
@@ -709,6 +803,7 @@ def create_app(
     nyralei_client: Any = None,
     run_dispatcher: bool = False,
     result_recorder: Any = None,
+    run_cleanup: bool = False,
 ) -> FastAPI:
     """Build the facade application from an explicit :class:`Settings`.
 
@@ -743,6 +838,14 @@ def create_app(
     ``result_recorder`` is the WP6 result seam, passed through to the
     dispatcher. ``None`` means "not wired yet": see
     :meth:`JobViewDeps.build_dispatcher`.
+
+    ``run_cleanup`` (WP7) is the retention task's equivalent of
+    ``run_dispatcher``, and follows the same rule for the same reason: nothing
+    is started unless the deployment asks, so a test or a CLI can build an
+    application without acquiring a timer. A running cleanup task **never** gates
+    ``/readyz`` - see :func:`_cleanup_check` - because a facade that cannot clean
+    up yet can still serve work, and the failure mode worth alarming on ("cleanup
+    stopped") is published as a metric and a log line instead.
     """
     if not isinstance(settings, Settings):  # pragma: no cover - defensive
         raise TypeError("create_app requires a Settings instance")
@@ -755,24 +858,34 @@ def create_app(
     deps = JobViewDeps(settings, database, metrics)
     deps.result_recorder = result_recorder
     deps.dispatcher_enabled = bool(run_dispatcher)
+    deps.cleanup_enabled = bool(run_cleanup)
     deps.nyralei_client = (
         nyralei_client if nyralei_client is not None else deps.build_nyralei_client()
     )
+    # Cancel and cleanup are built eagerly. Both constructions are inert - no
+    # thread, no socket, no store call - so building them here means the routes
+    # and ``/metrics`` never depend on the lifespan having run, which is what
+    # makes ``TestClient(app)`` without a context manager a supported shape.
+    deps.cancel_service = deps.build_cancel_service()
+    deps.build_cleaner()
 
     @asynccontextmanager
     async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
-        """Own the dispatcher's lifetime: start after boot, stop on shutdown.
+        """Own the background tasks' lifetime: start after boot, stop on shutdown.
 
-        The dispatcher is a blocking loop, so it runs in its own thread rather
+        Both tasks are blocking loops, so they run in their own threads rather
         than on the event loop - a loop that polls SQLite and blocks on HTTP
-        would stall every request. Starting it here (rather than in
+        would stall every request. Starting them here (rather than in
         ``create_app``) is what makes the application object safe to construct in
         a test or a CLI without spawning anything.
         """
         started = _start_dispatcher(deps, enabled=run_dispatcher)
+        cleanup = _start_cleanup(deps, enabled=run_cleanup)
         try:
             yield
         finally:
+            if cleanup is not None:
+                cleanup.stop()
             if started is not None:
                 started.stop()
             database.close()
@@ -961,32 +1074,45 @@ def create_app(
         job_id: str,
         client: dict[str, Any] = Depends(auth_module.require_client),
     ) -> dict[str, Any]:
-        """Cancel a ``queued``/``submitting`` job.
+        """Cancel a job (PRD section 3, A13).
 
-        Idempotent: cancelling an already cancelled job returns the same Job
-        with ``200`` rather than an error. ``completed``/``failed`` are terminal
-        and answer ``409 invalid_state``.
+        The response is always ``200`` with the canonical Job document, and the
+        body is the row that was actually committed. Four cases, and the
+        difference between them is the whole point of the endpoint:
 
-        ``processing`` also answers ``409 invalid_state`` in WP2. Best-effort
-        upstream cancellation (and local cancellation with late-result discard)
-        is WP7 work; see ``docs/evidence/m1/wp2.md``. There is deliberately no
-        "pretend cancelled locally" path yet, because a locally cancelled job
-        whose upstream request keeps running would make the visible result
-        inconsistent with the execution plane.
+        * ``queued`` / ``submitting`` -> **reliable** cancellation: the job is
+          terminal ``cancelled`` and its outbox command is retired in the same
+          store transaction, so no submit can follow (the dispatcher's own guards
+          make that hold even across a restart);
+        * ``processing`` -> **best-effort** cancellation: the pinned upstream has
+          no cancel endpoint, so the facade records the client's decision
+          locally and discards every late observation - a late result cannot
+          overwrite the status, the locator, the hash or the timestamps. The
+          upstream request itself keeps running, which is a recorded limitation,
+          not a hidden one;
+        * already ``cancelled`` -> ``200`` with the same Job and the *original*
+          ``cancelled_at`` (idempotent, no write);
+        * ``completed`` / ``failed`` -> ``409 invalid_state``: terminal states
+          are irreversible and a finished job has nothing left to cancel.
+
+        Another client's job, and a job that does not exist, both answer ``404``
+        through the same envelope, so the response cannot be used to probe for
+        the existence of another client's work (A03).
         """
-        client_id = _client_id(request)
-        row = database.get_job_for_client(job_id, client_id)
+        row = database.get_job_for_client(job_id, _client_id(request))
         if row is None:
             raise _not_found()
 
-        current = row["status"]
-        if current == "cancelled":
-            return _job_view(row, request)
-        if current in ("completed", "failed", "processing"):
-            raise ApiError("invalid_state", f"job in state {current!r} cannot be cancelled")
-
-        cancelled = database.cancel_job(job_id)
-        return _job_view(cancelled, request)
+        outcome = deps.cancel_service.cancel(row)
+        if outcome.is_terminal_rejection:
+            raise ApiError(
+                "invalid_state",
+                f"job in state {outcome.status!r} cannot be cancelled",
+            )
+        # Re-read rather than rendering the pre-decision row: for the idempotent
+        # case the store is the authority on ``cancelled_at``, and for the
+        # cancelled case the row the store returned *is* what was committed.
+        return _job_view(_reload_or(database, job_id, row), request)
 
     @app.get("/v1/transcriptions/{job_id}/result")
     def get_transcription_result(
@@ -1008,12 +1134,19 @@ def create_app(
 
         relative = _artifact_relative_path(row, "json")
         if not relative:
+            if _locator_was_cleaned(row):
+                # Retention cleanup reclaimed the result; the job row remains (by
+                # design) so the Job document and the listing still work, but the
+                # content is gone and saying so is the honest answer.
+                raise ApiError("not_found", "result was removed by retention cleanup")
             raise ApiError("internal_error", "result locator is missing")
         try:
             path = _resolve_artifact_path(settings.storage_dir, relative)
         except _LocatorRejected:
             raise ApiError("internal_error", "result locator is not usable") from None
         if not path.is_file():
+            if _locator_was_cleaned(row):
+                raise ApiError("not_found", "result was removed by retention cleanup")
             raise ApiError("internal_error", "result artifact is missing")
 
         body = path.read_bytes()
@@ -1050,7 +1183,13 @@ def create_app(
             # segment carries both timestamps, and a result without timing
             # legitimately has no SRT at all. That is a 404 - the artifact does
             # not exist - not a fault, and certainly not fabricated content.
-            if artifact == OPTIONAL_ARTIFACT:
+            #
+            # WP7 adds the third case: retention cleanup removed the content
+            # (the locator carries the cleaned marker). That is also a 404 - the
+            # artifact really is gone - and *not* the 500 an unmarked missing
+            # locator would be, which keeps a configured cleanup from
+            # manufacturing an operator-visible fault.
+            if artifact == OPTIONAL_ARTIFACT or _locator_was_cleaned(row):
                 raise ApiError("not_found", "artifact was not generated for this result")
             raise ApiError("internal_error", "artifact locator is missing")
         try:
@@ -1061,8 +1200,9 @@ def create_app(
             # A locator that names a file which is gone is a fault for the
             # artifacts that must exist; for the optional one it is the same
             # "was never generated" answer as above, which keeps a crash
-            # between "generate" and "record" honest instead of a 500.
-            if artifact == OPTIONAL_ARTIFACT:
+            # between "generate" and "record" honest instead of a 500. After a
+            # cleanup pass it is a genuine 404 as well (WP7).
+            if artifact == OPTIONAL_ARTIFACT or _locator_was_cleaned(row):
                 raise ApiError("not_found", "artifact was not generated for this result")
             raise ApiError("internal_error", "artifact is missing")
 
@@ -1076,6 +1216,23 @@ def create_app(
     # middleware *inside* `ServerErrorMiddleware`.
 
     return app
+
+
+def _reload_or(
+    database: store.Database, job_id: str, fallback: dict[str, Any]
+) -> dict[str, Any]:
+    """Re-read a job row after a cancel decision, falling back to ``fallback``.
+
+    The fallback is the row the route already read, so a store read that fails
+    at this point degrades to the pre-decision document rather than turning a
+    successful cancel into a ``503``. That is the right direction: the decision
+    has already been committed, and the client can always re-read the Job.
+    """
+    try:
+        row = database.get_job(job_id)
+    except Exception:  # pragma: no cover - a store failure is not a cancel failure
+        return fallback
+    return row if row is not None else fallback
 
 
 def _build_dispatcher_safely(deps: JobViewDeps) -> Any:
@@ -1124,6 +1281,87 @@ def _start_dispatcher(deps: JobViewDeps, *, enabled: bool) -> Any:
         return None
     deps.dispatcher = dispatcher
     return dispatcher
+
+
+def _start_cleanup(deps: JobViewDeps, *, enabled: bool) -> Any:
+    """Start the retention cleanup task for this application, if enabled.
+
+    Mirrors :func:`_start_dispatcher` exactly, including the refusal to make a
+    background-task problem a boot problem: a failure is recorded as a fixed
+    class name in ``deps.cleanup_error`` and reported by ``/readyz`` as an
+    **informational** check. Unlike the dispatcher, cleanup never gates
+    readiness - a facade that has fallen behind on retention can still serve
+    every request correctly, and taking it out of rotation over disk hygiene
+    would turn a housekeeping delay into an outage.
+    """
+    deps.cleanup_error = None
+    if not enabled:
+        return None
+    task = deps.cleanup_task
+    if task is None:  # pragma: no cover - always built by create_app
+        try:
+            task = deps.build_cleaner()
+        except Exception as exc:  # pragma: no cover - construction is inert
+            deps.cleanup_error = type(exc).__name__
+            return None
+    try:
+        task.start(background=True)
+    except Exception as exc:  # pragma: no cover - thread start rarely fails
+        deps.cleanup_error = type(exc).__name__
+        return None
+    return task
+
+
+def _cleanup_check(deps: JobViewDeps, *, enabled: bool) -> dict[str, Any]:
+    """``/readyz`` view of the retention task (WP7).
+
+    Three states, none of which ever gates readiness:
+
+    * not requested for this application -> informational ("not enabled"),
+      which is the test/CLI shape and a legitimate embedded shape;
+    * requested and running -> informational, ``ok``;
+    * requested and not running, or a pass has failed -> **informational and
+      not ok**. The document says so plainly (an operator reading ``/readyz``
+      should see it) while ``ready`` stays true. The ``detail`` names a fixed
+      vocabulary - a failure class name at most - and never a path, a job id or
+      an exception message.
+    """
+    if not enabled:
+        return {
+            "check": "cleanup",
+            "ok": True,
+            "informational": True,
+            "detail": "cleanup is not enabled for this application",
+        }
+    if deps.cleanup_error:
+        return {
+            "check": "cleanup",
+            "ok": False,
+            "informational": True,
+            "detail": f"cleanup failed to start ({deps.cleanup_error})",
+        }
+    task = deps.cleanup_task
+    if task is not None and bool(getattr(task, "running", False)):
+        last_error = getattr(task, "last_error", None)
+        if last_error:
+            return {
+                "check": "cleanup",
+                "ok": False,
+                "informational": True,
+                "detail": f"last cleanup pass failed ({last_error})",
+            }
+        return {
+            "check": "cleanup",
+            "ok": True,
+            "informational": True,
+            "detail": "cleanup is running",
+        }
+    return {
+        "check": "cleanup",
+        "ok": False,
+        "informational": True,
+        "detail": "cleanup is not running",
+    }
 
 
 def _dispatcher_check(deps: JobViewDeps, *, enabled: bool) -> dict[str, Any]:
@@ -1282,6 +1520,16 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
         _dispatcher_check(deps, enabled=bool(deps.dispatcher_enabled))
     )
 
+    # The retention cleanup task (WP7) is reported and is *informational* in
+    # every state, including "failed to start" and "the last pass failed".
+    # Rationale: readiness answers "can this instance serve a client request
+    # correctly", and a facade whose disk hygiene is behind serves every request
+    # exactly as well as one whose is not. Taking it out of rotation would turn a
+    # housekeeping delay into an outage, and the failure an operator actually
+    # needs to act on ("cleanup stopped") is published as a metric
+    # (``stt_hub_cleanup_last_run_epoch``) and a log line where it belongs.
+    checks.append(_cleanup_check(deps, enabled=bool(deps.cleanup_enabled)))
+
     # Garage is reported but does *not* gate readiness. A facade with no Garage
     # configured is a perfectly healthy deployment that serves uploads and
     # allowlisted URLs and answers 503 for object sources - failing /readyz would
@@ -1301,7 +1549,8 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
 
     # ``garage_config`` is informational: see above. ``dispatcher`` is only
     # informational when this application was never asked to dispatch; once a
-    # dispatcher is enabled and not running, readiness must fail.
+    # dispatcher is enabled and not running, readiness must fail. ``cleanup`` is
+    # informational in every state (see ``_cleanup_check``).
     ready = all(
         bool(check["ok"])
         for check in checks
@@ -1387,9 +1636,70 @@ def _storage_writable(root: Path) -> bool:
 
 
 def _metrics_response(deps: JobViewDeps) -> Response:
+    """``/metrics``: HTTP, jobs, dispatcher/outbox, upstream error, reconcile,
+    storage bytes, cancel and cleanup (PRD section 8, A14/A15).
+
+    The storage measurement is published as a gauge *as well as* being passed to
+    the renderer, so the value an operator reads is the same one the high-water
+    decision used. Every label value comes from a closed set (route template,
+    facade status, fixed decision token); no job id, URL, token or filename is
+    ever a label.
+    """
     jobs = _jobs_by_status(deps.database)
     storage_bytes = _directory_bytes(deps.storage_root)
+    if storage_bytes is not None:
+        deps.metrics.set_gauge("storage_bytes", storage_bytes)
+    deps.metrics.set_gauge(
+        "storage_high_water_bytes", int(deps.settings.storage_high_water_bytes)
+    )
     body = render_prometheus(
         deps.metrics, jobs_by_status=jobs, storage_bytes=storage_bytes
     )
     return PlainTextResponse(body, media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+def _storage_high_water_reached(deps: JobViewDeps) -> bool:
+    """Whether the facade must refuse *new* work with ``507 storage_full``.
+
+    PRD section 9: "高水位返回 507 storage_full". Two deliberate properties:
+
+    * **only new work is refused.** The check is made on the write paths
+      (upload, URL relay, Garage relay) and never on a read, a cancel or a
+      reconcile: an existing job must keep flowing to completion, and refusing
+      to *read* a result because the disk is full would be a self-inflicted
+      data-availability bug;
+    * **an unmeasurable or unconfigured storage is not "full".** A threshold of
+      ``0`` means unlimited, and a measurement failure returns ``False`` - the
+      adapter's own ``ENOSPC`` handling is the honest place for "the write really
+      did fill the disk", and inventing exhaustion from a failed ``stat`` would
+      take a working facade offline.
+    """
+    limit = int(deps.settings.storage_high_water_bytes)
+    if limit <= 0:
+        return False
+    used = _directory_bytes(deps.storage_root)
+    if used is None:
+        return False
+    if used < int(deps.settings.storage_high_water_floor_bytes):
+        return False
+    if not is_over_high_water(used, limit):
+        return False
+    deps.metrics.bump("storage_high_water_rejections")
+    log_event(
+        "storage.high_water",
+        status="rejected",
+        error_code="storage_full",
+        count=1,
+    )
+    return True
+
+
+def _enforce_storage_high_water(deps: JobViewDeps) -> None:
+    """Raise the public ``507 storage_full`` when the high-water line is crossed.
+
+    Called by the create routes *before* any bytes are read or fetched, so an
+    over-water facade refuses the request without writing anything to disk -
+    which is the entire point of a high-water line.
+    """
+    if _storage_high_water_reached(deps):
+        raise ApiError("storage_full", "storage capacity exhausted")

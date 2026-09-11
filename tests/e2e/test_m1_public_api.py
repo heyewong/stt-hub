@@ -2570,21 +2570,29 @@ def test_cancel_terminal_job_is_409(
     assert response.json()["error"]["retryable"] is False
 
 
-def test_cancel_processing_is_409_until_wp7(
+def test_cancel_processing_is_local_best_effort(
     app, client: TestClient, alpha: dict[str, str]
 ) -> None:
-    """Known WP2 limitation: best-effort upstream cancel is WP7 work.
+    """WP7 supersedes the WP2 limitation this test used to pin.
 
-    Documented in ``docs/evidence/m1/wp2.md``. The job must stay ``processing``
-    - a locally cancelled job whose upstream request keeps running would make
-    the visible state disagree with the execution plane.
+    WP2 answered ``409 invalid_state`` for ``processing`` because it had no
+    best-effort path. WP7 implements exactly the behaviour PRD section 3
+    describes - the pinned upstream has no cancel endpoint, so the facade records
+    the client's decision locally and discards late results - so the assertion
+    is now the opposite one, and the *reason* it changed is recorded here rather
+    than silently dropped.
+
+    See ``tests/server/test_cancel_cleanup.py`` for the full matrix (idempotent
+    repeat, late result discarded, cancel-during-fetch race, 404 for another
+    client) and ``docs/evidence/m1/wp7.md`` for the recorded limitation that the
+    upstream request itself keeps running.
     """
     job = _create_job(app)
     _advance_to_processing(app, job["id"])
     response = client.post(f"/v1/transcriptions/{job['id']}/cancel", headers=alpha)
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "invalid_state"
-    assert app.state.database.get_job(job["id"])["status"] == "processing"
+    assert response.status_code == 200
+    assert response.json()["status"] == "cancelled"
+    assert app.state.database.get_job(job["id"])["status"] == "cancelled"
 
 
 def test_cancel_unknown_job_is_404(
@@ -3009,11 +3017,16 @@ def test_readyz_is_200_when_everything_is_configured(app) -> None:
         "nyralei",
         "garage_config",
         "dispatcher",
+        "cleanup",
     }
     # ``garage_config`` is informational and must not make readiness depend on an
     # optional capability; ``dispatcher`` is informational *only* when this
-    # application was never asked to dispatch (WP5). The remaining checks are the
-    # real gates. See the dedicated Garage and dispatcher readiness tests below.
+    # application was never asked to dispatch (WP5); ``cleanup`` is informational
+    # in **every** state (WP7: a facade that cannot clean up yet can still serve
+    # work correctly, and the failure worth alarming on is published as a metric
+    # and a log line - see ``tests/server/test_cancel_cleanup.py``). The
+    # remaining checks are the real gates. See the dedicated Garage and
+    # dispatcher readiness tests below.
     assert all(
         check["ok"]
         for check in body["checks"]

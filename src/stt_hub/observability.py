@@ -1,28 +1,41 @@
-"""Minimal observability kernel: metric registry, Prometheus text renderer and
-the structured logging helper (PRD section 8, A14/A15).
+"""Observability kernel: metric registry, Prometheus text renderer, the
+structured logging helper and the log scrubber (PRD section 8, A14/A15).
 
-Scope of this file in WP2: just enough that ``server/app.py`` never has to be
-rewritten when WP7 adds the log scrubber, dispatcher/outbox counters and
-cleanup metrics.
+The file was created in WP2 with the minimum the HTTP layer needed, deliberately
+shaped so WP7 could *extend* it rather than rewrite ``server/app.py``. WP7 adds
+the rest of what PRD section 8 asks for:
 
 * :class:`Metrics` is a process-local registry. M1 runs one process (PRD
   section 1.1), so no multiprocess mode, no client library and no new runtime
   dependency is introduced.
 * Label names are constants and every label value is supplied by the caller
   from a fixed set (route templates, facade states, method names, status
-  classes). Job ids, URLs, tokens and filenames are never metric labels - the
-  cardinality argument and the secrecy argument agree here (PRD section 8).
+  classes, fixed decision tokens). Job ids, URLs, tokens and filenames are never
+  metric labels - the cardinality argument and the secrecy argument agree here
+  (PRD section 8).
 * :func:`render_prometheus` renders ``text/plain; version=0.0.4`` and is
   deterministic: series are sorted so a diff between two scrapes is meaningful.
-* :func:`log_event` is the only logging entry point used by the HTTP layer. It
-  takes an explicit field allowlist, so a caller cannot accidentally pass a
-  whole request body, an ``Authorization`` header or a filesystem path.
+* :func:`log_event` is the only logging entry point used by the facade. It takes
+  an explicit field allowlist, so a caller cannot accidentally pass a whole
+  request body, an ``Authorization`` header or a filesystem path.
+* :func:`scrub_fields` is that allowlist as a *function*: it accepts an
+  arbitrary payload - a dict built by a caller that has not read this module, a
+  raw request body parsed from JSON, a header mapping - and returns only the
+  keys on the allowlist, with restricted keys collapsed to a short hash and
+  free-text values dropped. ``log_event`` is implemented in terms of it, so
+  there is exactly one scrubber and no second, weaker path into the log.
+* :func:`idempotency_fingerprint` and :func:`secret_fingerprint` are the two
+  hashing rules the PRD names: an ``Idempotency-Key`` is recorded only as a
+  short hash (never the key), and any other secret can be identified by a short
+  fingerprint without being revealed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Iterable, Mapping, Sequence
@@ -31,10 +44,15 @@ __all__ = [
     "CONTENT_TYPE",
     "DURATION_BUCKETS",
     "ALLOWED_LOG_FIELDS",
+    "SCRUB_HASH_CHARS",
+    "SCRUBBED_FIELDS",
     "Metrics",
+    "idempotency_fingerprint",
     "log_event",
     "render_prometheus",
     "route_label",
+    "scrub_fields",
+    "secret_fingerprint",
     "status_class",
 ]
 
@@ -64,6 +82,10 @@ DURATION_BUCKETS: tuple[float, ...] = (
 #: the routing/HTTP context needed to read the line. Anything else - bodies,
 #: headers, paths, tokens, transcript text - is rejected rather than silently
 #: logged.
+#:
+#: The router template is carried under ``route`` (not the raw path); ``route``
+#: values always come from :func:`route_label`, which returns a Starlette path
+#: template or the constant ``unmatched``.
 ALLOWED_LOG_FIELDS: frozenset[str] = frozenset(
     {
         "request_id",
@@ -85,8 +107,85 @@ ALLOWED_LOG_FIELDS: frozenset[str] = frozenset(
         "ready",
         "unknown",
         "detail",
+        "outcome",
+        "attempts",
+        "correlation_id",
     }
 )
+
+#: Field *names* that are scrubbed rather than dropped when they appear in an
+#: arbitrary payload: the value is replaced by a short, salted-free sha256
+#: prefix. PRD section 8: "Idempotency-Key 只记短 hash". A fingerprint answers
+#: "was this the same key as the other line" without recording the key, which is
+#: a client-chosen credential for a create request.
+SCRUBBED_FIELDS: frozenset[str] = frozenset(
+    {
+        "idempotency_key",
+        "idempotency-key",
+        "x-idempotency-key",
+        "authorization",
+        "proxy-authorization",
+        "token",
+        "access_token",
+        "nyralei_token",
+        "client_token",
+        "secret",
+        "secret_key",
+        "access_key",
+        "session_token",
+        "password",
+        "cookie",
+        "set-cookie",
+        "api_key",
+        "x-api-key",
+    }
+)
+
+#: Hex characters kept when a restricted field is hashed. Twelve hex characters
+#: are enough to correlate two log lines and far too few to invert a key.
+SCRUB_HASH_CHARS = 12
+
+#: Field *names* whose value is free text and therefore never safe: a body, a
+#: transcript, a URL, a filesystem path. Dropped outright, whatever their type.
+_TEXT_FIELDS: frozenset[str] = frozenset(
+    {
+        "body",
+        "text",
+        "document",
+        "transcript",
+        "content",
+        "payload",
+        "url",
+        "uri",
+        "path",
+        "file",
+        "filename",
+        "audio_url",
+        "status_url",
+        "result_url",
+        "query",
+    }
+)
+
+#: Values that look like a secret or a locator even when the *key* is innocuous:
+#: an absolute POSIX path, a URL with a query string (a presigned URL carries its
+#: signature there), a scheme-qualified URL, a bearer credential. Applied to
+#: allowlisted string values as well, because a caller that puts a path into
+#: ``detail`` has still leaked a path.
+_FORBIDDEN_VALUE_RE = re.compile(
+    r"(?:^|[\s\"'(=])"
+    r"(?:"
+    r"[A-Za-z][A-Za-z0-9+.\-]*://"          # any scheme URL
+    r"|/(?:Users|home|var|tmp|etc|opt|srv|root|mnt|private)/"  # absolute path
+    r"|Bearer\s"
+    r"|X-Amz-(?:Signature|Credential|Security-Token)"
+    r")"
+)
+
+#: Placeholder substituted for a value that is dropped for looking like a
+#: secret. A constant rather than an omission, so a log line still shows that a
+#: field was present.
+REDACTED = "[redacted]"
 
 
 def route_label(request: Any) -> str:
@@ -114,6 +213,93 @@ def status_class(status_code: int) -> str:
         return "0xx"
 
 
+def _short_hash(value: Any) -> str:
+    """Short sha256 prefix of ``value``'s text form (never the value itself)."""
+    text = value if isinstance(value, str) else repr(value)
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:SCRUB_HASH_CHARS]
+
+
+def idempotency_fingerprint(value: Any) -> str:
+    """Short hash for an ``Idempotency-Key`` (PRD section 8).
+
+    The key is a client-chosen credential: the same key must be
+    distinguishable from a different one in a log line, and neither the key nor
+    anything invertible to it may be recorded. A truncated sha256 satisfies
+    both, and the prefix keeps it recognisable as a fingerprint rather than a
+    key.
+    """
+    return "idem_" + _short_hash(value)
+
+
+def secret_fingerprint(value: Any) -> str:
+    """Short fingerprint for any other restricted value (token, credential)."""
+    return "sha256_" + _short_hash(value)
+
+
+def _is_allowed_value(value: Any) -> bool:
+    """Whether a value may be serialized verbatim into a log line.
+
+    Only scalars, and only when the string form carries no URL, no absolute
+    path and no bearer credential. Everything else - including a scalar that
+    looks like a path - is refused here rather than being trusted because its
+    *key* was on the allowlist.
+    """
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return False
+    if not isinstance(value, str):
+        return False
+    if len(value) > 256:
+        return False
+    return _FORBIDDEN_VALUE_RE.search(value) is None
+
+
+def scrub_fields(payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+    """Reduce an arbitrary mapping to what may be logged: ``(safe, dropped)``.
+
+    The single scrubber in this package, and the one ``log_event`` uses. Rules,
+    in order:
+
+    1. a key in :data:`SCRUBBED_FIELDS` (``Idempotency-Key``, ``Authorization``,
+       ``token``, credentials) is replaced by a short hash - present, useless to
+       an attacker, still correlatable;
+    2. a key in :data:`_TEXT_FIELDS` (body, transcript, URL, path, filename) is
+       dropped outright, whatever its type;
+    3. any key not in :data:`ALLOWED_LOG_FIELDS` is dropped;
+    4. an allowed key whose value is not a plain scalar, or whose string form
+       looks like a URL, an absolute path or a bearer credential, is dropped.
+
+    ``dropped`` counts everything removed by rules 2-4 so a caller **and a test**
+    can tell "nothing to log" from "something was refused". The function never
+    raises: it is called from logging paths and from error handlers, where an
+    exception would replace a diagnosable failure with an unexplainable one.
+    """
+    safe: dict[str, Any] = {}
+    dropped = 0
+    if not isinstance(payload, Mapping):
+        return safe, 1
+    for raw_name, value in payload.items():
+        name = raw_name if isinstance(raw_name, str) else repr(raw_name)
+        lowered = name.lower()
+        if lowered in SCRUBBED_FIELDS:
+            safe[name] = secret_fingerprint(value)
+            continue
+        if lowered in _TEXT_FIELDS or name not in ALLOWED_LOG_FIELDS:
+            dropped += 1
+            continue
+        if value is None:
+            continue
+        if _is_allowed_value(value):
+            safe[name] = value
+        else:
+            dropped += 1
+    return safe, dropped
+
+
 @dataclass
 class Metrics:
     """Process-local counters and one duration histogram.
@@ -138,6 +324,9 @@ class Metrics:
     duration_buckets: dict[tuple[str, str, float], int] = field(
         default_factory=dict, repr=False
     )
+    #: Gauge name -> last value (``GAUGES``). Empty until something measures;
+    #: an absent series is honest, a fabricated zero is not.
+    gauges: dict[str, float] = field(default_factory=dict, repr=False)
     #: Dispatcher/outbox/reconcile counters (WP5). Initialised to zero so a
     #: ``/metrics`` scrape before the first pass shows a real zero rather than an
     #: absent series - "nothing dispatched yet" is a fact an operator wants.
@@ -169,6 +358,27 @@ class Metrics:
     reconcile_requeued: int = 0
     reconcile_late: int = 0
     reconcile_completed_late: int = 0
+    #: Cancel decisions and cleanup results (WP7). Same rule as above: these
+    #: count *decisions*, never job identities.
+    cancel_queued: int = 0
+    cancel_submitting: int = 0
+    cancel_processing_local: int = 0
+    cancel_upstream_attempted: int = 0
+    cancel_upstream_unsupported: int = 0
+    cancel_upstream_failed: int = 0
+    cancel_idempotent: int = 0
+    cancel_rejected_terminal: int = 0
+    cancel_late_result_discarded: int = 0
+    cleanup_runs: int = 0
+    cleanup_failures: int = 0
+    cleanup_inputs_deleted: int = 0
+    cleanup_results_deleted: int = 0
+    cleanup_artifacts_deleted: int = 0
+    cleanup_jobs_skipped_active: int = 0
+    cleanup_jobs_skipped_fresh: int = 0
+    cleanup_jobs_reclaimed: int = 0
+    cleanup_bytes_reclaimed: int = 0
+    storage_high_water_rejections: int = 0
 
     #: Counter names the dispatcher/reconciler may call, in the order they are
     #: rendered. Keeping the list here (rather than discovering names with
@@ -202,6 +412,36 @@ class Metrics:
         "reconcile_requeued",
         "reconcile_late",
         "reconcile_completed_late",
+        "cancel_queued",
+        "cancel_submitting",
+        "cancel_processing_local",
+        "cancel_upstream_attempted",
+        "cancel_upstream_unsupported",
+        "cancel_upstream_failed",
+        "cancel_idempotent",
+        "cancel_rejected_terminal",
+        "cancel_late_result_discarded",
+        "cleanup_runs",
+        "cleanup_failures",
+        "cleanup_inputs_deleted",
+        "cleanup_results_deleted",
+        "cleanup_artifacts_deleted",
+        "cleanup_jobs_skipped_active",
+        "cleanup_jobs_skipped_fresh",
+        "cleanup_jobs_reclaimed",
+        "cleanup_bytes_reclaimed",
+        "storage_high_water_rejections",
+    )
+
+    #: Gauges a caller may set, in render order. Kept as a closed set for the
+    #: same reason as the counters: an unlisted name is a no-op, never a new
+    #: series whose cardinality is decided by traffic.
+    GAUGES: ClassVar[tuple[str, ...]] = (
+        "storage_bytes",
+        "storage_high_water_bytes",
+        "cleanup_last_run_epoch",
+        "cleanup_last_success_epoch",
+        "cleanup_last_duration_seconds",
     )
 
     # -- dispatcher / outbox / reconcile ------------------------------------ #
@@ -226,9 +466,36 @@ class Metrics:
             setattr(self, name, getattr(self, name) + value)
 
     def dispatch_snapshot(self) -> dict[str, int]:
-        """Copy of the dispatcher/outbox/reconcile counters."""
+        """Copy of the dispatcher/outbox/reconcile/cancel/cleanup counters."""
         with self._lock:
             return {name: int(getattr(self, name)) for name in self.DISPATCH_COUNTERS}
+
+    # -- process gauges ----------------------------------------------------- #
+
+    def set_gauge(self, name: str, value: Any) -> None:
+        """Record one process-local gauge (WP7).
+
+        Gauges are *measurements*, not decisions: the cleanup task's last-run
+        timestamp, its storage measurement and the high-water threshold. They
+        exist so an operator can see why cleanup did or did not delete anything,
+        and so a crashed cleanup thread is visible as a stale age rather than as
+        silence. A closed set of names, exactly like :meth:`bump`.
+        """
+        if name not in self.GAUGES:
+            return
+        try:
+            number = float(value)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return
+        if not math.isfinite(number):
+            return
+        with self._lock:
+            self.gauges[name] = number
+
+    def gauge_snapshot(self) -> dict[str, float]:
+        """Copy of the gauges (only the ones actually set at least once)."""
+        with self._lock:
+            return dict(self.gauges)
 
     # -- http --------------------------------------------------------------- #
 
@@ -352,6 +619,55 @@ def render_prometheus(
     if storage_bytes is not None and storage_bytes >= 0:
         lines.append(f"storage_bytes {int(storage_bytes)}")
 
+    # WP7 gauges: the high-water threshold and the cleanup task's own liveness.
+    # Rendered generically from ``Metrics.GAUGES`` so adding a gauge does not
+    # require touching this renderer, and so the series that exist are exactly
+    # the series that were set.
+    gauges = metrics.gauge_snapshot()
+    lines.append(
+        "# HELP stt_hub_storage_high_water_bytes Configured storage high-water "
+        "threshold; 0 means unlimited."
+    )
+    lines.append("# TYPE stt_hub_storage_high_water_bytes gauge")
+    if "storage_high_water_bytes" in gauges:
+        lines.append(
+            f"stt_hub_storage_high_water_bytes "
+            f"{_format_number(gauges['storage_high_water_bytes'])}"
+        )
+
+    lines.append(
+        "# HELP stt_hub_cleanup_last_run_epoch Unix epoch of the last cleanup "
+        "scan that finished (successfully or not)."
+    )
+    lines.append("# TYPE stt_hub_cleanup_last_run_epoch gauge")
+    if "cleanup_last_run_epoch" in gauges:
+        lines.append(
+            f"stt_hub_cleanup_last_run_epoch "
+            f"{_format_number(gauges['cleanup_last_run_epoch'])}"
+        )
+
+    lines.append(
+        "# HELP stt_hub_cleanup_last_success_epoch Unix epoch of the last "
+        "cleanup scan that completed without error."
+    )
+    lines.append("# TYPE stt_hub_cleanup_last_success_epoch gauge")
+    if "cleanup_last_success_epoch" in gauges:
+        lines.append(
+            f"stt_hub_cleanup_last_success_epoch "
+            f"{_format_number(gauges['cleanup_last_success_epoch'])}"
+        )
+
+    lines.append(
+        "# HELP stt_hub_cleanup_last_duration_seconds Wall-clock duration of "
+        "the last completed cleanup scan."
+    )
+    lines.append("# TYPE stt_hub_cleanup_last_duration_seconds gauge")
+    if "cleanup_last_duration_seconds" in gauges:
+        lines.append(
+            f"stt_hub_cleanup_last_duration_seconds "
+            f"{_format_number(gauges['cleanup_last_duration_seconds'])}"
+        )
+
     return "\n".join(lines) + "\n"
 
 
@@ -360,20 +676,12 @@ def log_event(event: str, level: int = logging.INFO, **fields: Any) -> None:
 
     Unsupported field names and non-scalar values are dropped (and counted in
     the line) instead of being serialized: a scrubber that silently stringifies
-    an object is how bodies and paths end up in logs.
+    an object is how bodies and paths end up in logs. The reduction itself is
+    :func:`scrub_fields`, so a caller that passes an ``Idempotency-Key`` or an
+    ``Authorization`` value gets a short hash rather than the value, and a
+    caller that passes a URL or a path gets nothing at all.
     """
-    safe: dict[str, Any] = {}
-    rejected = 0
-    for name, value in fields.items():
-        if name not in ALLOWED_LOG_FIELDS:
-            rejected += 1
-            continue
-        if value is None:
-            continue
-        if isinstance(value, bool) or isinstance(value, (int, float, str)):
-            safe[name] = value
-        else:
-            rejected += 1
+    safe, rejected = scrub_fields(fields)
 
     parts = [f"event={event}"]
     parts.extend(f"{name}={safe[name]!r}" for name in sorted(safe))
