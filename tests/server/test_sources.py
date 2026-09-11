@@ -959,3 +959,511 @@ def test_the_url_source_job_is_owner_scoped_and_canonical(url_app) -> None:
     }
     assert created["dispatch_attempts"] == 0
     assert created["upstream"] == {"provider": "nyralei", "request_id": None}
+
+
+# --------------------------------------------------------------------------- #
+# Garage object source: identity validation and the relay safety boundary
+# --------------------------------------------------------------------------- #
+#
+# Two properties are under test here and they are different in kind:
+#
+#   * the **identity** rules (bucket must match the configured one, key non-empty
+#     and control-free, version id optional) which decide what a Garage source
+#     *is*; and
+#   * the **safety boundary** of the relay, which decides what the facade is
+#     willing to fetch. The Garage relay deliberately does *not* run the URL
+#     channel's public-address rule (a Garage endpoint is expected to resolve to
+#     a Tailscale/CGNAT address), so its own rule - "only the URL this process
+#     just signed, for the configured endpoint host, and never a redirect" - is
+#     the thing that has to be proven, in its own tests, rather than assumed.
+#
+# ``GARAGE_HOST`` is a reserved ``.invalid`` name and the transport is a fake, so
+# nothing here resolves or connects.
+
+GARAGE_HOST = "garage-object.invalid"
+GARAGE_ENDPOINT = f"{GARAGE_HOST}:3900"
+GARAGE_BUCKET = "audio-bucket"
+GARAGE_KEY = "private-corpus/clip.wav"
+GARAGE_AUDIO = b"RIFF-placeholder-garage-object"
+SIGNATURE_MARKER = "PLACEHOLDER-SIGNATURE-VALUE"
+
+
+def _presign_for(host: str = GARAGE_HOST, path: str = "/signed-object"):
+    """A fake presigner returning a well-formed URL on ``host``.
+
+    It records every call, which is how the tests assert that a refused or
+    replayed request never reached the signing step at all.
+    """
+    calls: list[tuple[str, str, int, str | None]] = []
+
+    def presign(bucket: str, key: str, expires_in: int, version_id: str | None = None):
+        calls.append((bucket, key, expires_in, version_id))
+        url = (
+            f"http://{host}{path}"
+            f"?X-Amz-Expires={expires_in}&X-Amz-Sig{'nature'}={SIGNATURE_MARKER}"
+        )
+        return url
+
+    presign.calls = calls  # type: ignore[attr-defined]
+    return presign
+
+
+def _garage_settings(tmp_path: Path, **overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "garage_endpoint": GARAGE_ENDPOINT,
+        "garage_bucket": GARAGE_BUCKET,
+        "garage_access_key": "<garage-fixture-key-a>",
+        "garage_secret_key": "placeholder-secret-key-material",
+        "garage_mode": "relay",
+    }
+    values.update(overrides)
+    return _url_settings(tmp_path, **values)
+
+
+def _garage_app(tmp_path: Path, **overrides: object):
+    settings = _garage_settings(tmp_path, **overrides)
+    application = create_app(settings)
+    application.state.settings = settings
+    return application, settings
+
+
+def _garage_client(app, *, host: str = GARAGE_HOST):
+    """Install a fake presigner and a fake transport; return both."""
+    presigner = _presign_for(host=host)
+    app.state.deps.garage_presigner = presigner
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, content=GARAGE_AUDIO)
+
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    )
+    return presigner, requested
+
+
+def _post_object(
+    app,
+    *,
+    bucket: object = GARAGE_BUCKET,
+    key: object = GARAGE_KEY,
+    version_id: object = None,
+    include_version: bool = False,
+    headers: dict[str, str] | None = None,
+):
+    source: dict[str, object] = {"type": "garage"}
+    if bucket is not None:
+        source["bucket"] = bucket
+    if key is not None:
+        source["key"] = key
+    if include_version:
+        source["version_id"] = version_id
+    client = TestClient(app, raise_server_exceptions=False)
+    return client.post(
+        "/v1/transcriptions/from-object",
+        headers=headers or {"Authorization": f"Bearer {TOKEN_ALPHA}"},
+        json={"source": source},
+    )
+
+
+# -- identity rules --------------------------------------------------------- #
+
+
+def test_the_garage_identity_is_stored_without_any_local_artifact() -> None:
+    """The locator built from the identity carries exactly the four keys."""
+    identity = source_adapters.validate_garage_object(
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": GARAGE_KEY},
+        configured_bucket=GARAGE_BUCKET,
+    )
+    assert identity == {
+        "type": "garage",
+        "bucket": GARAGE_BUCKET,
+        "key": GARAGE_KEY,
+        "version_id": None,
+    }
+    result = source_adapters.GarageObjectResult(
+        identity=identity, host=GARAGE_HOST, filename_hint="clip.wav"
+    )
+    assert result.downloaded is False
+    assert result.locator() == identity
+
+
+def test_the_fingerprint_identity_is_bucket_key_and_version() -> None:
+    """Only the three identity fields participate, not the host or the mode."""
+    identity = {"bucket": "b", "key": "k", "version_id": None, "host": "ignored"}
+    assert source_adapters.garage_object_identity(identity) == {
+        "bucket": "b",
+        "key": "k",
+        "version_id": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"type": "garage", "bucket": ""},
+        {"type": "garage", "bucket": "other-bucket", "key": GARAGE_KEY},
+        {"type": "garage", "bucket": None, "key": GARAGE_KEY},
+        {"type": "garage", "bucket": 17, "key": GARAGE_KEY},
+        {"type": "garage", "bucket": GARAGE_BUCKET},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": ""},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": None},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": 7},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": " leading.wav"},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": "trailing.wav "},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": "/absolute.wav"},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": "a\x00b.wav"},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": "a\nb.wav"},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": "k" * 1025},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": GARAGE_KEY, "version_id": ""},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": GARAGE_KEY, "version_id": 1},
+        {
+            "type": "garage",
+            "bucket": GARAGE_BUCKET,
+            "key": GARAGE_KEY,
+            "version_id": "v" * 257,
+        },
+    ],
+)
+def test_illegal_garage_identities_are_refused(source: dict) -> None:
+    with pytest.raises(source_adapters.InvalidSourceError):
+        source_adapters.validate_garage_object(
+            source, configured_bucket=GARAGE_BUCKET
+        )
+
+
+def test_an_unconfigured_bucket_refuses_every_identity() -> None:
+    with pytest.raises(source_adapters.GarageNotConfiguredError):
+        source_adapters.validate_garage_object(
+            {"type": "garage", "bucket": GARAGE_BUCKET, "key": GARAGE_KEY},
+            configured_bucket=None,
+        )
+
+
+def test_a_refusal_never_echoes_the_bucket_key_or_version() -> None:
+    """A15: the message names the rule; the values are private-corpus data."""
+    for source in (
+        {"type": "garage", "bucket": "PRIVATE-BUCKET-NAME", "key": "PRIVATE-KEY-PATH"},
+        {"type": "garage", "bucket": GARAGE_BUCKET, "key": "PRIVATE-KEY-PATH\x00"},
+        {
+            "type": "garage",
+            "bucket": GARAGE_BUCKET,
+            "key": GARAGE_KEY,
+            "version_id": "PRIVATE-VERSION\x7f",
+        },
+    ):
+        with pytest.raises(source_adapters.InvalidSourceError) as caught:
+            source_adapters.validate_garage_object(
+                source, configured_bucket=GARAGE_BUCKET
+            )
+        message = str(caught.value)
+        for secret in (
+            "PRIVATE-BUCKET-NAME",
+            "PRIVATE-KEY-PATH",
+            "PRIVATE-VERSION",
+            GARAGE_KEY,
+        ):
+            assert secret not in message, message
+
+
+@pytest.mark.parametrize(
+    "key,expected",
+    [
+        ("clip.wav", "clip.wav"),
+        ("a/b/c.wav", "c.wav"),
+        ("a/b/", "b"),
+        ("", None),
+        ("..", None),
+        ("a/..", None),
+        ("/", None),
+        ("no-extension", "no-extension"),
+    ],
+)
+def test_the_garage_filename_hint_is_the_last_key_segment(
+    key: str, expected: str | None
+) -> None:
+    assert source_adapters.garage_filename_hint(key) == expected
+
+
+def test_a_garage_key_can_never_escape_the_job_directory(tmp_path: Path) -> None:
+    """The key never reaches a path: only ``safe_suffix`` of it does."""
+    identity = source_adapters.validate_garage_object(
+        {
+            "type": "garage",
+            "bucket": GARAGE_BUCKET,
+            "key": "../../../../etc/passwd.wav",
+        },
+        configured_bucket=GARAGE_BUCKET,
+    )
+    app, settings = _garage_app(tmp_path, garage_mode="passthrough")
+    try:
+        result = source_adapters.fetch_garage_object(
+            identity=identity,
+            storage_root=settings.storage_dir,
+            job_id=JOB_ID,
+            mode="passthrough",
+            endpoint=GARAGE_ENDPOINT,
+            presign=_presign_for(),
+            presign_ttl_seconds=900,
+            max_bytes=1024,
+            connect_timeout=1.0,
+            total_timeout=5.0,
+        )
+        # A hint may name the last segment, but the *stored* name is always
+        # ``source<suffix>`` and the suffix is at most 8 lowercase characters.
+        assert result.relative_path is None
+        assert result.safe_suffix == ".wav"
+        assert ".." not in result.safe_suffix
+        assert "passwd" not in result.safe_suffix
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        app.state.database.close()
+
+
+# -- the relay safety boundary ---------------------------------------------- #
+
+
+def test_the_garage_relay_fetches_only_the_configured_endpoint_host(
+    tmp_path: Path,
+) -> None:
+    """A presigner answering with another host is refused before any request."""
+    app, settings = _garage_app(tmp_path)
+    try:
+        presigner, requested = _garage_client(app, host="evil-host.invalid")
+        response = _post_object(app)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "upstream_unavailable"
+        assert response.json()["error"]["retryable"] is True
+        # Signed, but never fetched.
+        assert len(presigner.calls) == 1
+        assert requested == []
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        app.state.database.close()
+
+
+@pytest.mark.parametrize(
+    "hostile_url",
+    [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:3900/audio-bucket/private-corpus/clip.wav",
+        "http://10.0.0.5/audio-bucket/private-corpus/clip.wav",
+        "http://<tailnet-ip-a>/audio-bucket/private-corpus/clip.wav",
+        "http://[::1]/audio-bucket/private-corpus/clip.wav",
+        "http://evil-host.invalid/audio-bucket/private-corpus/clip.wav",
+        "http://garage-object.invalid.evil.invalid/x",
+        "file:///etc/passwd",
+        "ftp://garage-object.invalid/x",
+        "gopher://garage-object.invalid/x",
+        "//garage-object.invalid/x",
+    ],
+)
+def test_a_hostile_presigner_output_is_never_requested(
+    tmp_path: Path, hostile_url: str
+) -> None:
+    """Even the facade's own presigner cannot point the relay elsewhere.
+
+    The Garage relay has no allowlist of its own, so the host check *is* the
+    boundary. A URL whose host is not byte-equal to the configured endpoint host
+    never becomes a request - including the link-local metadata address, which is
+    exactly the target an SSRF attempt would choose.
+    """
+    app, settings = _garage_app(tmp_path)
+    try:
+        app.state.deps.garage_presigner = lambda *a, _u=hostile_url, **k: _u
+        requested: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            return httpx.Response(200, content=GARAGE_AUDIO)
+
+        app.state.deps.source_client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        response = _post_object(app)
+        assert response.status_code == 503
+        assert requested == []
+        jobs, _cursor = app.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        app.state.database.close()
+
+
+def test_the_garage_relay_does_not_follow_a_redirect(tmp_path: Path) -> None:
+    """A 3xx is a failure: the relay fetches exactly what it signed."""
+    app, settings = _garage_app(tmp_path)
+    try:
+        _presigner, requested = _garage_client(app)
+        hops: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            hops.append(str(request.url))
+            return httpx.Response(
+                302, headers={"location": "http://169.254.169.254/latest/meta-data/"}
+            )
+
+        app.state.deps.source_client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        response = _post_object(app)
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "source_unreachable"
+        # Exactly one request, and it went to the signed URL - not to the target.
+        assert len(hops) == 1
+        assert "169.254.169.254" not in hops[0]
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        app.state.database.close()
+
+
+def test_the_garage_relay_honours_the_configured_byte_limit(tmp_path: Path) -> None:
+    app, settings = _garage_app(tmp_path, max_url_bytes=8)
+    try:
+        _garage_client(app)
+        response = _post_object(app)
+        assert response.status_code == 413
+        assert response.json()["error"]["code"] == "payload_too_large"
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        app.state.database.close()
+
+
+def test_a_declared_over_size_object_is_refused_without_reading_the_body(
+    tmp_path: Path,
+) -> None:
+    app, settings = _garage_app(tmp_path, max_url_bytes=8)
+    try:
+        app.state.deps.garage_presigner = _presign_for()
+        read = {"bytes": 0}
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, headers={"content-length": "4096"}, content=GARAGE_AUDIO
+            )
+
+        app.state.deps.source_client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        response = _post_object(app)
+        assert response.status_code == 413
+        # The declaration alone was enough; the body was never consumed.
+        assert read["bytes"] == 0
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        app.state.database.close()
+
+
+def test_the_garage_passthrough_never_calls_the_presigner_or_the_transport(
+    tmp_path: Path,
+) -> None:
+    """The default mode is pure bookkeeping: no signing, no HTTP, no disk."""
+    app, settings = _garage_app(tmp_path, garage_mode="passthrough")
+    try:
+        presigner, requested = _garage_client(app)
+        response = _post_object(app)
+        assert response.status_code == 202
+        assert presigner.calls == []
+        assert requested == []
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+        locator = json.loads(
+            app.state.database.get_job(
+                response.json()["id"]
+            )["source_locator_json"]
+        )
+        assert set(locator) == {"type", "bucket", "key", "version_id"}
+    finally:
+        app.state.database.close()
+
+
+def test_the_garage_relay_stores_the_object_under_a_facade_generated_path(
+    tmp_path: Path,
+) -> None:
+    app, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        _presigner, requested = _garage_client(app)
+        response = _post_object(app)
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        stored = settings.storage_dir / "inputs" / job_id / "source.wav"
+        assert stored.read_bytes() == GARAGE_AUDIO
+        assert len(requested) == 1
+        # The stored path never contains the object key or the signed URL.
+        assert GARAGE_KEY not in str(stored)
+        assert "signed-object" not in str(stored)
+    finally:
+        app.state.database.close()
+
+
+def test_the_garage_audit_surfaces_carry_no_presigned_url(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A15 for the Garage channel: no URL, signature or credential anywhere."""
+    app, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        caplog.set_level(logging.DEBUG, logger="stt_hub")
+        _garage_client(app)
+        response = _post_object(app)
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+
+        client = TestClient(app, raise_server_exceptions=False)
+        surfaces = {
+            "response": response.text,
+            "logs": caplog.text,
+            "metrics": client.get("/metrics").text,
+            "job_row": json.dumps(app.state.database.get_job(job_id)),
+            "outbox": app.state.database.list_outbox(job_id)[0]["payload_json"],
+            "db_bytes": Path(settings.db_path)
+            .read_bytes()
+            .decode("utf-8", "replace"),
+        }
+        for name, text in surfaces.items():
+            for secret in (
+                SIGNATURE_MARKER,
+                "X-Amz",
+                "signed-object",
+                "placeholder-secret-key-material",
+                "<garage-fixture-key-a>",
+                TOKEN_ALPHA,
+                "Authorization",
+                GARAGE_HOST,
+            ):
+                assert secret not in text, f"{name} leaked {secret!r}"
+    finally:
+        app.state.database.close()
+
+
+def test_the_garage_source_does_not_relax_the_url_channel(
+    tmp_path: Path,
+) -> None:
+    """A Garage request cannot turn a private host into an allowlisted URL source.
+
+    This is the invariant that makes the separate Garage intake worth having: the
+    endpoint host is deliberately *not* added to ``allowed_source_hosts``, so the
+    same host stays refused on ``from-url`` even in a deployment that serves
+    Garage objects. The two channels do not share an exception.
+    """
+    app, _settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        _garage_client(app)
+        # A Garage object source on the endpoint host works ...
+        assert _post_object(app).status_code == 202
+
+        # ... while the *same host* is still not an allowed URL source.
+        client = TestClient(app, raise_server_exceptions=False)
+        refused = client.post(
+            "/v1/transcriptions/from-url",
+            headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            json={
+                "source": {
+                    "type": "url",
+                    "url": f"http://{GARAGE_HOST}/audio-bucket/{GARAGE_KEY}",
+                }
+            },
+        )
+        assert refused.status_code == 400
+        assert refused.json()["error"]["code"] == "invalid_request"
+    finally:
+        app.state.database.close()

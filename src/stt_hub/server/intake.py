@@ -69,6 +69,7 @@ from stt_hub.server.errors import ApiError
 
 __all__ = [
     "CANONICAL_CREATE_PATH",
+    "FROM_OBJECT_PATH",
     "FROM_URL_PATH",
     "OPENAI_CREATE_PATH",
     "router",
@@ -80,6 +81,12 @@ CANONICAL_CREATE_PATH = "/v1/transcriptions"
 #: Canonical **URL source** entry point (PRD section 4.2). The facade relays the
 #: bytes itself; the client's URL never reaches the execution plane.
 FROM_URL_PATH = "/v1/transcriptions/from-url"
+
+#: Canonical **Garage object source** entry point (PRD section 4.2). In the
+#: default ``passthrough`` mode the facade downloads nothing at all: it stores the
+#: object identity and the dispatcher (WP5) presigns a short-lived URL at submit
+#: time, which is the ``audio_url`` form WP0 pinned as supported upstream.
+FROM_OBJECT_PATH = "/v1/transcriptions/from-object"
 
 #: OpenAI-compatible **asynchronous** entry point (PRD section 4.4).
 OPENAI_CREATE_PATH = "/v1/audio/transcriptions"
@@ -107,6 +114,12 @@ MAX_SPEAKERS_CEILING = 1000
 #: Largest accepted ``metadata`` document (after UTF-8 encoding). Metadata is
 #: echoed back in every Job document, so it must not be an unbounded payload.
 MAX_METADATA_BYTES = 8192
+
+#: ``Retry-After`` value (seconds) sent with the 503 that an unconfigured or
+#: unusable Garage produces. Short, because the only fix is an operator action;
+#: it exists so a client backs off instead of hammering a capability the facade
+#: has already said it cannot serve.
+GARAGE_RETRY_AFTER_SECONDS = "30"
 
 _TRUE_LITERALS = frozenset({"true", "1", "on", "yes"})
 _FALSE_LITERALS = frozenset({"false", "0", "off", "no"})
@@ -323,35 +336,47 @@ def parse_options(
 def _dispatch_payload(
     *,
     job_id: str,
-    rel_path: str,
+    rel_path: str | None,
     options: Options,
-    size_bytes: int,
-    sha256: str,
+    size_bytes: int | None,
+    sha256: str | None,
     source_type: str = "upload",
 ) -> str:
     """Canonical outbox command for a new job.
 
-    It carries the facade's own job id and the *relative* storage locator - the
-    dispatcher (WP5) decides how to present the source upstream. No absolute
-    path, no upstream credential, no client filename and, for a URL source, no
-    URL: ``source_type`` records *how* the bytes arrived, never *where from*.
+    It carries the facade's own job id and the *relative* storage locator the
+    dispatcher (WP5) must read. No absolute path, no upstream credential, no
+    client filename and no URL of any kind: ``source_type`` records *how* the
+    bytes arrived, never *where from*.
+
+    ``rel_path``/``size_bytes``/``sha256`` are ``None`` for exactly one case - a
+    Garage object source in the default ``passthrough`` mode - and the command
+    then omits those three fields entirely instead of writing nulls or
+    placeholders. Their absence is the meaningful signal: the object is still in
+    Garage, the facade has never seen the bytes, and the dispatcher presigns a
+    short-lived URL for it at submit time. A local artifact and an object that was
+    never downloaded cannot both be described by one command, so the command
+    describes the one that is true.
     """
+    source: dict[str, Any] = {"type": source_type}
+    if rel_path is not None:
+        source["rel_path"] = rel_path
+    command: dict[str, Any] = {
+        "job_id": job_id,
+        "kind": OUTBOX_KIND_SUBMIT,
+        "source": source,
+        "model": options.model,
+        "language": options.language,
+        "diarize": options.diarize,
+        "min_speakers": options.min_speakers,
+        "max_speakers": options.max_speakers,
+    }
+    if size_bytes is not None:
+        command["size_bytes"] = size_bytes
+    if sha256 is not None:
+        command["sha256"] = sha256
     return json.dumps(
-        {
-            "job_id": job_id,
-            "kind": OUTBOX_KIND_SUBMIT,
-            "source": {"type": source_type, "rel_path": rel_path},
-            "model": options.model,
-            "language": options.language,
-            "diarize": options.diarize,
-            "min_speakers": options.min_speakers,
-            "max_speakers": options.max_speakers,
-            "size_bytes": size_bytes,
-            "sha256": sha256,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
+        command, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
 
 
@@ -963,8 +988,17 @@ def _from_url(
 
 
 def _remove_stored_input(deps: Any, stored: Any) -> None:
-    """Delete a committed input that ended up not being referenced by a job."""
-    target = deps.storage_root / stored.relative_path
+    """Delete a committed input that ended up not being referenced by a job.
+
+    Every stored-input result type carries the same ``relative_path`` field, so
+    one implementation of "remove the orphan" serves the upload, URL and Garage
+    channels. A result that downloaded nothing (Garage passthrough, where
+    ``relative_path`` is ``None``) has nothing to remove, and this is a no-op.
+    """
+    relative = getattr(stored, "relative_path", None)
+    if not relative:
+        return
+    target = deps.storage_root / relative
     try:
         target.unlink()
     except OSError:
@@ -1083,3 +1117,377 @@ def create_transcription_from_url(
     """
     deps = request.app.state.deps
     return _from_url(request=request, deps=deps, body=body)
+
+
+# --------------------------------------------------------------------------- #
+# Garage object source intake (WP3 part 2, PRD section 4.2)
+# --------------------------------------------------------------------------- #
+#
+# Ordering is the same decision order as the URL channel, with one extra step
+# that only exists in ``relay`` mode:
+#
+#   1. authenticate, validate the JSON body, the ``source`` object and the
+#      options - nothing here touches the network or the disk;
+#   2. check that Garage is configured at all (503 when it is not);
+#   3. compute the fingerprint from the request alone (pure, no I/O);
+#   4. if a key was supplied, one **read-only** lookup: a replay returns the same
+#      Job, a conflict returns 409 - both **without** presigning or downloading
+#      anything;
+#   5. only when a new job is really needed: presign + (relay mode only) download;
+#   6. ``create_job`` (one short transaction, job + outbox together).
+#
+# ``passthrough`` never reaches step 5's download half, which is what makes the
+# default mode free of any object transfer and what the e2e test asserts by
+# checking that the storage tree holds no input file.
+
+
+def parse_object_source(
+    body: Mapping[str, Any],
+    *,
+    configured_bucket: str | None,
+) -> dict[str, Any]:
+    """Validate a from-object request body and return the object identity.
+
+    Performs no I/O and no presigning: this is the "step 2" gate that a request
+    must pass before anything is signed or fetched. See
+    :func:`stt_hub.source_adapters.validate_garage_object` for the exact rules;
+    as there, no refusal ever echoes the bucket, the key or the version id.
+    """
+    source = _source_object(body)
+    if "type" not in source:
+        raise _invalid("source.type is required")
+    source_type = source["type"]
+    if not isinstance(source_type, str) or source_type.strip().lower() != "garage":
+        raise _invalid("source.type must be 'garage'")
+    try:
+        return source_adapters.validate_garage_object(
+            source, configured_bucket=configured_bucket
+        )
+    except source_adapters.GarageNotConfiguredError as exc:
+        # The route checks configuration before this point; reaching here means
+        # the bucket is unset, which is the same deployment state.
+        raise _garage_not_configured(str(exc)) from exc
+    except source_adapters.InvalidSourceError as exc:
+        raise _invalid(str(exc)) from exc
+
+
+def _garage_not_configured(message: str) -> ApiError:
+    """The deployment-state error for an unusable Garage configuration.
+
+    The code is ``upstream_unavailable`` but the status is **503**, not the
+    code's 502 default: 502 means "a gateway got a bad answer from an upstream",
+    while this is "the facade cannot serve this capability at all because an
+    operator has not configured it". 503 (plus ``retryable=true`` and
+    ``Retry-After``) is what a client, a proxy and a load balancer all act on
+    correctly for that situation, and it is the same status
+    :func:`stt_hub.server.errors.map_store_error` already uses for "this
+    deployment's critical dependency is not usable". ``ApiError`` supports an
+    explicit ``status_code`` for exactly this reason, so no second error path or
+    new code is introduced.
+    """
+    return ApiError(
+        "upstream_unavailable",
+        message,
+        status_code=503,
+        retryable=True,
+        headers={"Retry-After": GARAGE_RETRY_AFTER_SECONDS},
+    )
+
+
+def _garage_presigner(deps: Any) -> Any:
+    """The presigner for this deployment, or ``None`` when it is unusable.
+
+    Read from ``deps.garage_presigner`` first: that slot is the injection seam
+    (``None`` in production, a fake in tests) and exists so the Garage channel can
+    be exercised without credentials and without a signing implementation. When it
+    is ``None`` the production presigner is built from settings, and a credential
+    that the signer refuses becomes ``None`` here - the caller then answers the
+    documented ``503``.
+    """
+    injected = getattr(deps, "garage_presigner", None)
+    if injected is not None:
+        return injected
+    settings = deps.settings
+    if not settings.garage_configured:
+        return None
+    try:
+        return source_adapters.make_presigner(
+            endpoint=settings.garage_endpoint,
+            region=settings.garage_region,
+            access_key=settings.garage_access_key,
+            secret_key=settings.garage_secret_key,
+            session_token=settings.garage_session_token,
+            path_style=settings.garage_path_style,
+        )
+    except Exception:  # pragma: no cover - a misconfigured endpoint/credential
+        return None
+
+
+def _fetch_garage_to_storage(
+    *, identity: Mapping[str, Any], deps: Any, job_id: str
+) -> source_adapters.GarageObjectResult:
+    """Run the Garage channel, mapping adapter failures onto public errors.
+
+    The mapping is the PRD section 8 contract: an unreachable object store is
+    ``502 source_unreachable`` (retryable), an over-sized object is ``413
+    payload_too_large``, a facade-side failure is ``503 upstream_unavailable``,
+    and a storage failure is ``507 storage_full``.
+
+    ``400 invalid_request`` cannot originate here: the identity was validated by
+    :func:`parse_object_source` before this call, and nothing on this path can be
+    changed by a later request field.
+    """
+    settings = deps.settings
+    try:
+        return source_adapters.fetch_garage_object(
+            identity=identity,
+            storage_root=deps.storage_root,
+            job_id=job_id,
+            mode=settings.garage_mode,
+            endpoint=settings.garage_endpoint,
+            presign=_garage_presigner(deps),
+            presign_ttl_seconds=settings.garage_presign_ttl_seconds,
+            max_bytes=settings.max_url_bytes,
+            connect_timeout=settings.source_connect_timeout_seconds,
+            total_timeout=settings.source_timeout_seconds,
+            client=getattr(deps, "source_client", None),
+        )
+    except source_adapters.GaragePresignError as exc:
+        # A facade-side signing failure is the same "this deployment cannot serve
+        # the capability right now" answer, so it shares 503 and the same hint.
+        raise _garage_not_configured(str(exc)) from exc
+    except source_adapters.PayloadTooLargeError as exc:
+        raise ApiError("payload_too_large", str(exc)) from exc
+    except source_adapters.FetchFailedError as exc:
+        raise ApiError("source_unreachable", str(exc)) from exc
+    except source_adapters.InvalidSourceError as exc:
+        raise _invalid(str(exc)) from exc
+    except source_adapters.StorageWriteError as exc:
+        raise ApiError("storage_full", "storage is not writable") from exc
+
+
+def _garage_replay_matches(
+    existing: Mapping[str, Any],
+    *,
+    options: "Options",
+    identity: Mapping[str, Any],
+) -> bool:
+    """True only when ``existing`` is provably the job this object request means.
+
+    A Garage identity is ``(bucket, key, version_id)`` and is derived entirely
+    from the request, so - exactly as for a URL source - the proof needs no bytes
+    at all:
+
+    1. the stored model/language/diarize/speaker bounds must match;
+    2. the stored metadata must match;
+    3. the stored row must be a ``garage`` source whose locator carries the *same*
+       identity (a cheap guard that the row is even the right kind of source);
+    4. the stored row's fingerprint, rebuilt through
+       :func:`stt_hub.source_adapters.garage_object_identity`, must reproduce
+       ``existing["request_fingerprint"]`` exactly.
+
+    Step 4 is the formal check. Steps 1-3 only avoid recomputing a fingerprint
+    for an obvious mismatch, and because the comparison is against the *stored*
+    fingerprint - not against a value recomputed from request-side state alone -
+    any business field this function fails to model still falls through to the
+    store's conflict path instead of producing a wrong 202.
+    """
+    if existing.get("model") != options.model:
+        return False
+    if existing.get("language") != options.language:
+        return False
+    if bool(existing.get("diarize")) != options.diarize:
+        return False
+    if existing.get("min_speakers") != options.min_speakers:
+        return False
+    if existing.get("max_speakers") != options.max_speakers:
+        return False
+    if existing.get("source_type") != source_adapters.GARAGE_SOURCE_TYPE:
+        return False
+
+    stored_locator = _stored_locator(existing)
+    if stored_locator is None:  # pragma: no cover - corrupt row
+        return False
+    for field in ("bucket", "key", "version_id"):
+        if stored_locator.get(field) != identity.get(field):
+            return False
+
+    stored_metadata = _stored_metadata(existing)
+    if stored_metadata is None:  # pragma: no cover - corrupt row
+        return False
+    if stored_metadata != options.metadata:
+        return False
+
+    expected = request_fingerprint(
+        source_type=source_adapters.GARAGE_SOURCE_TYPE,
+        source_identity=source_adapters.garage_object_identity(stored_locator),
+        model=options.model,
+        language=options.language,
+        diarize=options.diarize,
+        min_speakers=options.min_speakers,
+        max_speakers=options.max_speakers,
+        metadata=stored_metadata,
+    )
+    return existing.get("request_fingerprint") == expected
+
+
+def _stored_locator(existing: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The job's source locator as a mapping, or ``None`` when unreadable."""
+    raw = existing.get("source_locator_json")
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _stored_metadata(existing: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The job's metadata as a mapping, or ``None`` when unreadable."""
+    raw = existing.get("metadata_json")
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def _from_object(
+    *,
+    request: Request,
+    deps: Any,
+    body: Mapping[str, Any],
+) -> JSONResponse:
+    """Shared implementation of ``POST /v1/transcriptions/from-object``."""
+    payload = _json_body(body)
+    options = parse_options(
+        payload,
+        default_model=deps.settings.default_model,
+        idempotency_key_header=request.headers.get(IDEMPOTENCY_HEADER),
+    )
+
+    # Step 2 of the Garage rules: an unconfigured deployment answers the frozen
+    # 503 *before* the request is parsed any further. "Not configured" is a
+    # deployment state, so it is retryable and says so; the message names the
+    # missing setting and never a value.
+    if not deps.settings.garage_configured:
+        raise _garage_not_configured(
+            "garage source is not configured on this facade"
+        )
+
+    identity = parse_object_source(
+        payload, configured_bucket=deps.settings.garage_bucket
+    )
+
+    client_id = auth_module.client_id_of(request)
+    database = deps.database
+    metadata_json = json.dumps(
+        options.metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+
+    fingerprint = request_fingerprint(
+        source_type=source_adapters.GARAGE_SOURCE_TYPE,
+        source_identity=source_adapters.garage_object_identity(identity),
+        model=options.model,
+        language=options.language,
+        diarize=options.diarize,
+        min_speakers=options.min_speakers,
+        max_speakers=options.max_speakers,
+        metadata=options.metadata,
+    )
+
+    # Step 4: one short read. A replay answers 202 with the same Job; any other
+    # stored row under this key answers 409. Both happen *before* the presigner is
+    # asked for anything, so a conflicting request neither signs nor downloads.
+    if options.idempotency_key is not None:
+        existing = database.find_job_by_idempotency_key(
+            client_id, options.idempotency_key
+        )
+        if existing is not None:
+            if _garage_replay_matches(existing, options=options, identity=identity):
+                return _created(request, existing)
+            raise ApiError("idempotency_conflict")
+
+    job_id = "tr_" + _new_job_suffix()
+    served = _fetch_garage_to_storage(identity=identity, deps=deps, job_id=job_id)
+
+    try:
+        row = database.create_job(
+            client_id=client_id,
+            source_type=source_adapters.GARAGE_SOURCE_TYPE,
+            source_locator_json=json.dumps(served.locator(), sort_keys=True),
+            model=options.model,
+            metadata_json=metadata_json,
+            outbox_kind=OUTBOX_KIND_SUBMIT,
+            outbox_payload_json=_dispatch_payload(
+                job_id=job_id,
+                rel_path=served.relative_path,
+                options=options,
+                size_bytes=served.size_bytes,
+                sha256=served.sha256,
+                source_type=source_adapters.GARAGE_SOURCE_TYPE,
+            ),
+            filename=served.filename_hint,
+            size_bytes=served.size_bytes,
+            input_sha256=served.sha256,
+            language=options.language,
+            diarize=options.diarize,
+            min_speakers=options.min_speakers,
+            max_speakers=options.max_speakers,
+            idempotency_key=options.idempotency_key,
+            request_fingerprint=fingerprint,
+            job_id=job_id,
+        )
+    except store.IdempotencyConflictError:
+        # Same key, different request: the store rolled back, so a relayed input
+        # belongs to no job and must not survive the refusal.
+        if served.downloaded:
+            _remove_stored_input(deps, served)
+        raise
+    except BaseException:
+        if served.downloaded:
+            _remove_stored_input(deps, served)
+        raise
+
+    if row["id"] != job_id and served.downloaded:
+        # A concurrent writer won the idempotent race; our download is an orphan.
+        _remove_stored_input(deps, served)
+    return _created(request, row)
+
+
+@router.post(FROM_OBJECT_PATH)
+def create_transcription_from_object(
+    request: Request,
+    body: dict[str, Any],
+    client: dict[str, Any] = Depends(auth_module.require_client),
+) -> JSONResponse:
+    """``POST /v1/transcriptions/from-object``: JSON Garage object source.
+
+    The body is ``{"source": {"type": "garage", "bucket": ..., "key": ...,
+    "version_id": ...}, "model": ..., "language": ..., "diarize": ...,
+    "min_speakers": ..., "max_speakers": ..., "metadata": ...}``. ``bucket``
+    must be the bucket this facade is configured to read and ``version_id`` is
+    optional; the response is the canonical Job with ``202``.
+
+    In the default configuration the facade **downloads nothing**. It records the
+    object's identity (bucket, key and version) and the dispatcher presigns a
+    short-lived URL for it when the job is submitted upstream. The facade falls
+    back to downloading the object itself only when it is configured to
+    (``STT_HUB_GARAGE_MODE=relay``), and that download goes to the configured
+    endpoint host only - never to an address a client named.
+
+    An unconfigured Garage answers ``503 upstream_unavailable``: the request is
+    well formed and would succeed once the deployment is configured, so it is
+    retryable rather than a client error.
+
+    Declared with ``def`` like every other facade route, so the blocking relay
+    (relay mode only) and the SQLite calls run in AnyIO's thread pool rather than
+    on the event loop.
+    """
+    deps = request.app.state.deps
+    return _from_object(request=request, deps=deps, body=body)

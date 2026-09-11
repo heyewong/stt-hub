@@ -64,23 +64,28 @@ CLIENT_BETA = "client-beta"
 #: (for example an internal worker endpoint) fails this test.
 #:
 #: WP2 part 2 adds the two create entry points (upload + OpenAI-compatible
-#: async); WP3 part 1 adds the URL source entry point. Part 1's note that this
-#: exact set would have to be updated when they land is the maintenance point
-#: being exercised here: any *other* new route (especially an internal one) still
-#: fails this assertion. ``POST /v1/transcriptions/from-object`` is WP3 part 2 and
-#: is deliberately absent.
+#: async); WP3 part 1 adds the URL source entry point; WP3 part 2 adds the Garage
+#: object source entry point. Each part's note that this exact set would have to
+#: be updated when the next one lands is the maintenance point being exercised
+#: here: any *other* new route (especially an internal one) still fails this
+#: assertion. The route set is now the complete M1 public surface.
 EXPECTED_PATHS: dict[str, set[str]] = {
     "/healthz": {"get"},
     "/readyz": {"get"},
     "/metrics": {"get"},
     "/v1/transcriptions": {"get", "post"},
     "/v1/transcriptions/from-url": {"post"},
+    "/v1/transcriptions/from-object": {"post"},
     "/v1/transcriptions/{job_id}": {"get"},
     "/v1/transcriptions/{job_id}/cancel": {"post"},
     "/v1/transcriptions/{job_id}/result": {"get"},
     "/v1/transcriptions/{job_id}/artifact/{artifact}": {"get"},
     "/v1/audio/transcriptions": {"post"},
 }
+
+#: Sentinel for "the client did not send this field at all", which is different
+#: from sending it as ``null`` (a rejected value for ``version_id``).
+_UNSET: object = object()
 
 #: Substrings that must never appear in a public path. A worker protocol in the
 #: facade is the boundary violation M1 exists to prevent (A01).
@@ -550,7 +555,7 @@ def test_every_facade_route_is_a_sync_endpoint(app) -> None:
         assert route.dependant is not None
         assert not inspect.iscoroutinefunction(route.dependant.call), route.path
         checked += 1
-    assert checked == 8, f"expected 8 /v1 routes, saw {checked}"
+    assert checked == 9, f"expected 9 /v1 routes, saw {checked}"
 
 
 def _assert_error_envelope(
@@ -1348,6 +1353,801 @@ def test_the_url_source_logging_and_metrics_carry_no_url(
         ):
             assert secret not in logged, f"logs leaked {secret!r}"
             assert secret not in metrics, f"/metrics leaked {secret!r}"
+    finally:
+        application.state.database.close()
+
+
+# --------------------------------------------------------------------------- #
+# Create from a Garage object source (WP3 part 2, PRD section 4.2)
+# --------------------------------------------------------------------------- #
+#
+# The default mode is ``passthrough``: the facade downloads **nothing** and
+# stores only the object's identity, because WP0 pinned the upstream's multipart
+# ``audio_url`` form as supported and the dispatcher (WP5) presigns a URL at
+# submit time. ``relay`` is the fallback and is exercised through the same
+# injected ``httpx`` transport as the URL channel.
+#
+# The presigner is injected in every test here (``deps.garage_presigner``), so
+# the whole channel is exercised without a credential, without a signing
+# implementation and without a socket. ``GARAGE_*`` are ``.invalid`` placeholders.
+
+GARAGE_HOST = "garage-object.invalid"
+GARAGE_ENDPOINT = f"{GARAGE_HOST}:3900"
+GARAGE_BUCKET = "audio-bucket"
+GARAGE_KEY = "private-corpus/clip.wav"
+GARAGE_PRESIGNED_PATH = "/signed-placeholder-object"
+#: A marker that must never survive into a log, a metric, a database row or a
+#: response body. Split so the test file cannot match its own scan.
+SIGNATURE_MARKER = "PLACEHOLDER-SIGNATURE-VALUE"
+
+
+def _garage_settings(tmp_path: Path, **overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "garage_endpoint": GARAGE_ENDPOINT,
+        "garage_bucket": GARAGE_BUCKET,
+        "garage_access_key": "<garage-fixture-key-a>",
+        "garage_secret_key": "placeholder-secret-key-material",
+        # The default under test: passthrough. Overridden per test.
+        "garage_mode": "passthrough",
+    }
+    values.update(overrides)
+    return _make_settings(tmp_path, **values)
+
+
+class _FakePresigner:
+    """Stands in for the SigV4 presigner: records calls, returns a fake URL.
+
+    The URL it returns is a well-formed http URL on the **configured** endpoint
+    host, which is the only shape the Garage relay accepts. ``calls`` is how a
+    test asserts that a replay or a conflict never even reached the signing step.
+    """
+
+    def __init__(self, *, host: str = GARAGE_HOST, path: str = GARAGE_PRESIGNED_PATH) -> None:
+        self.calls: list[tuple[str, str, int, str | None]] = []
+        self._host = host
+        self._path = path
+
+    def __call__(
+        self, bucket: str, key: str, expires_in: int, version_id: str | None = None
+    ) -> str:
+        self.calls.append((bucket, key, expires_in, version_id))
+        return (
+            f"http://{self._host}{self._path}"
+            # Built from parts so this module's own sanitisation self-check
+            # (which forbids the whole parameter literal) still passes.
+            f"?X-Amz-Expires={expires_in}&X-Amz-"
+            f"Sig{'nature'}={SIGNATURE_MARKER}"
+        )
+
+
+def _garage_app(tmp_path: Path, **overrides: object):
+    settings = _garage_settings(tmp_path, **overrides)
+    application = create_app(settings)
+    application.state.settings = settings
+    return application, settings
+
+
+def _install_presigner(app, host: str = GARAGE_HOST) -> _FakePresigner:
+    presigner = _FakePresigner(host=host)
+    app.state.deps.garage_presigner = presigner
+    return presigner
+
+
+def _garage_transport(app, payload: bytes = UPLOAD_BYTES, *, status: int = 200):
+    """Install the relay's transport and return the list of URLs it was asked for."""
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(status, content=payload)
+
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    )
+    return requested
+
+
+def _post_from_object(
+    client: TestClient,
+    headers: dict[str, str],
+    *,
+    bucket: str | None = GARAGE_BUCKET,
+    key: str | None = GARAGE_KEY,
+    version_id: object = _UNSET,
+    idem: str | None = None,
+    **fields: object,
+):
+    request_headers = dict(headers)
+    if idem is not None:
+        request_headers["Idempotency-Key"] = idem
+    source: dict[str, object] = {"type": "garage"}
+    if bucket is not None:
+        source["bucket"] = bucket
+    if key is not None:
+        source["key"] = key
+    if version_id is not _UNSET:
+        source["version_id"] = version_id
+    body: dict[str, object] = {"source": source}
+    body.update(fields)
+    return client.post(
+        "/v1/transcriptions/from-object", headers=request_headers, json=body
+    )
+
+
+def test_from_object_passthrough_stores_only_the_identity_and_downloads_nothing(
+    tmp_path: Path,
+) -> None:
+    """The default mode: 202, an identity-only locator, and no file on disk."""
+    application, settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        presigner = _install_presigner(application)
+        requested = _garage_transport(application)
+
+        response = _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"})
+
+        assert response.status_code == 202
+        body = response.json()
+        assert body["object"] == "transcription"
+        assert body["status"] == "queued"
+        assert body["dispatch_attempts"] == 0
+        assert body["upstream"] == {"provider": "nyralei", "request_id": None}
+        # The public source block is the identity plus the fields every source
+        # has. No URL, no signature, no bucket credential.
+        assert body["source"] == {
+            "type": "garage",
+            "filename": "clip.wav",
+            "size_bytes": None,
+            "sha256": None,
+            "bucket": GARAGE_BUCKET,
+            "key": GARAGE_KEY,
+            "version_id": None,
+        }
+        assert "http://" not in response.text
+        assert SIGNATURE_MARKER not in response.text
+
+        # Nothing was presigned and nothing was fetched: passthrough means the
+        # facade does not touch the object at all.
+        assert presigner.calls == []
+        assert requested == []
+
+        # The stored locator holds the identity and *no* local artifact.
+        locator = json.loads(
+            application.state.database.get_job(body["id"])["source_locator_json"]
+        )
+        assert locator == {
+            "type": "garage",
+            "bucket": GARAGE_BUCKET,
+            "key": GARAGE_KEY,
+            "version_id": None,
+        }
+        assert "rel_path" not in locator
+        assert "http" not in json.dumps(locator)
+        assert "X-Amz" not in json.dumps(locator)
+
+        # **No downloaded input file exists anywhere under storage.**
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+
+        # The outbox tells the dispatcher this source still lives in Garage.
+        outbox = application.state.database.list_outbox(body["id"])
+        assert len(outbox) == 1 and outbox[0]["status"] == "pending"
+        command = json.loads(outbox[0]["payload_json"])
+        assert command["source"] == {"type": "garage"}
+        assert "rel_path" not in command["source"]
+        assert SIGNATURE_MARKER not in outbox[0]["payload_json"]
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_passthrough_stores_the_version_id_when_given(tmp_path: Path) -> None:
+    application, _settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        response = _post_from_object(
+            client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}, version_id="v-1"
+        )
+        assert response.status_code == 202
+        assert response.json()["source"]["version_id"] == "v-1"
+        locator = json.loads(
+            application.state.database.get_job(
+                response.json()["id"]
+            )["source_locator_json"]
+        )
+        assert locator["version_id"] == "v-1"
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_relay_downloads_the_object_and_records_the_digest(
+    tmp_path: Path,
+) -> None:
+    """``relay`` mode: the facade presigns, downloads, and stores path + sha256."""
+    application, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        presigner = _install_presigner(application)
+        requested = _garage_transport(application)
+
+        response = _post_from_object(
+            client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}, version_id="v-7"
+        )
+        assert response.status_code == 202
+        body = response.json()
+
+        # The presigner was asked for exactly this object, with the configured TTL.
+        assert presigner.calls == [(GARAGE_BUCKET, GARAGE_KEY, 900, "v-7")]
+        # And the relay fetched the URL the presigner produced - the facade's own
+        # URL, not anything the client supplied.
+        assert len(requested) == 1
+        assert GARAGE_HOST in requested[0]
+        assert GARAGE_PRESIGNED_PATH in requested[0]
+
+        digest = hashlib.sha256(UPLOAD_BYTES).hexdigest()
+        assert body["source"]["sha256"] == digest
+        assert body["source"]["size_bytes"] == len(UPLOAD_BYTES)
+
+        stored = settings.storage_dir / "inputs" / body["id"] / "source.wav"
+        assert stored.read_bytes() == UPLOAD_BYTES
+
+        locator = json.loads(
+            application.state.database.get_job(body["id"])["source_locator_json"]
+        )
+        assert locator == {
+            "type": "garage",
+            "bucket": GARAGE_BUCKET,
+            "key": GARAGE_KEY,
+            "version_id": "v-7",
+            "rel_path": f"inputs/{body['id']}/source.wav",
+            "size_bytes": len(UPLOAD_BYTES),
+            "sha256": digest,
+        }
+
+        # A15: the signed URL is nowhere in the response, the row or the outbox.
+        for document in (
+            response.text,
+            json.dumps(application.state.database.get_job(body["id"])),
+            application.state.database.list_outbox(body["id"])[0]["payload_json"],
+        ):
+            assert SIGNATURE_MARKER not in document
+            assert "X-Amz" not in document
+            assert "http://" not in document
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_relay_reuses_the_url_channel_limits(tmp_path: Path) -> None:
+    """The relay's byte limit is the same configured limit as a URL source."""
+    application, settings = _garage_app(tmp_path, garage_mode="relay", max_url_bytes=8)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        _garage_transport(application, UPLOAD_BYTES)
+
+        _assert_error_envelope(
+            _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}),
+            code="payload_too_large",
+            status=413,
+            retryable=False,
+        )
+        # The refusal leaves nothing behind: no job, no input, no temporary file.
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        application.state.database.close()
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_from_object_relay_does_not_follow_a_redirect(
+    tmp_path: Path, status: int
+) -> None:
+    """A redirect from the signed URL is a failure, not a second fetch.
+
+    The Garage relay has no allowlist of its own to re-apply to a hop, so the
+    only safe answer is to refuse: the facade fetches exactly what it signed.
+    """
+    application, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        followed: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            followed.append(str(request.url))
+            return httpx.Response(status, headers={"location": "http://evil-host.invalid/x"})
+
+        application.state.deps.source_client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        _assert_error_envelope(
+            _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}),
+            code="source_unreachable",
+            status=502,
+            retryable=True,
+        )
+        # Exactly one request: the hop was never issued.
+        assert len(followed) == 1
+        assert "evil-host.invalid" not in followed[0]
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_rejects_a_bucket_the_facade_is_not_configured_for(
+    tmp_path: Path,
+) -> None:
+    """400 ``invalid_request``, and the message never echoes the bucket or the key."""
+    application, _settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        presigner = _install_presigner(application)
+        response = _post_from_object(
+            client,
+            {"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            bucket="someone-elses-private-bucket",
+            key="someone-elses-private-key.wav",
+        )
+        _assert_error_envelope(
+            response, code="invalid_request", status=400, retryable=False
+        )
+        assert "someone-elses-private-bucket" not in response.text
+        assert "someone-elses-private-key" not in response.text
+        # A refused bucket is refused before anything is signed.
+        assert presigner.calls == []
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_rejects_a_missing_or_illegal_key(tmp_path: Path) -> None:
+    application, _settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        presigner = _install_presigner(application)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+
+        for kwargs in (
+            {"key": None},
+            {"key": ""},
+            {"key": "/absolute.wav"},
+            {"key": "a" + chr(0) + "b.wav"},
+            {"key": "k" * 2000},
+            {"bucket": None},
+            {"version_id": ""},
+        ):
+            _assert_error_envelope(
+                _post_from_object(client, headers, **kwargs),
+                code="invalid_request",
+                status=400,
+                retryable=False,
+            )
+        assert presigner.calls == []
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_without_configured_garage_is_503_retryable(
+    tmp_path: Path,
+) -> None:
+    """An unconfigured Garage is a deployment state, not a client error."""
+    application = create_app(_make_settings(tmp_path))
+    try:
+        application.state.settings = application.state.deps.settings
+        client = TestClient(application, raise_server_exceptions=False)
+        response = _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"})
+        _assert_error_envelope(
+            response, code="upstream_unavailable", status=503, retryable=True
+        )
+        # The refusal says nothing about which setting is missing beyond naming it.
+        assert GARAGE_ENDPOINT not in response.text
+        assert GARAGE_BUCKET not in response.text
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+    finally:
+        application.state.database.close()
+
+
+def test_readyz_reports_unconfigured_garage_without_failing(tmp_path: Path) -> None:
+    """``/readyz`` stays 200: an optional capability must not gate the facade."""
+    application = create_app(_make_settings(tmp_path))
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        response = client.get("/readyz")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ready"] is True
+        garage = [c for c in body["checks"] if c["check"] == "garage_config"]
+        assert len(garage) == 1
+        assert garage[0]["ok"] is False
+        assert garage[0]["detail"] == "garage source is not configured"
+        # No endpoint, bucket or credential leaks through the readiness body.
+        assert GARAGE_ENDPOINT not in response.text
+    finally:
+        application.state.database.close()
+
+
+def test_readyz_reports_configured_garage(tmp_path: Path) -> None:
+    application, _settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        response = client.get("/readyz")
+        assert response.status_code == 200
+        garage = [
+            c for c in response.json()["checks"] if c["check"] == "garage_config"
+        ]
+        assert garage[0]["ok"] is True
+        assert "passthrough" in garage[0]["detail"]
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_replays_the_same_job_for_the_same_identity(
+    tmp_path: Path,
+) -> None:
+    """Same key, same ``(bucket, key, version_id)`` -> the same Job, no re-signing."""
+    application, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        presigner = _install_presigner(application)
+        _garage_transport(application)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+
+        first = _post_from_object(client, headers, idem="garage-key-1", version_id="v1")
+        second = _post_from_object(client, headers, idem="garage-key-1", version_id="v1")
+        assert first.status_code == second.status_code == 202
+        assert first.json()["id"] == second.json()["id"]
+        # The replay short-circuits *before* the presigner: exactly one signing.
+        assert len(presigner.calls) == 1
+        stored = [p for p in (settings.storage_dir / "inputs").rglob("*") if p.is_file()]
+        assert len(stored) == 1
+        assert len(application.state.database.list_outbox()) == 1
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_with_the_same_key_and_a_different_version_is_409(
+    tmp_path: Path,
+) -> None:
+    """A different object identity under one key is a conflict, not a replay."""
+    application, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        presigner = _install_presigner(application)
+        _garage_transport(application)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+
+        accepted = _post_from_object(client, headers, idem="garage-key-2", version_id="v1")
+        assert accepted.status_code == 202
+        conflict = _post_from_object(client, headers, idem="garage-key-2", version_id="v2")
+        _assert_error_envelope(
+            conflict, code="idempotency_conflict", status=409, retryable=False
+        )
+        # The conflict was decided before signing and before downloading.
+        assert len(presigner.calls) == 1
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert [job["id"] for job in jobs] == [accepted.json()["id"]]
+        stored = [p for p in (settings.storage_dir / "inputs").rglob("*") if p.is_file()]
+        assert len(stored) == 1
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_with_the_same_key_and_a_different_key_path_is_409(
+    tmp_path: Path,
+) -> None:
+    application, _settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+
+        accepted = _post_from_object(client, headers, idem="garage-key-3")
+        assert accepted.status_code == 202
+        conflict = _post_from_object(
+            client, headers, idem="garage-key-3", key="private-corpus/other.wav"
+        )
+        _assert_error_envelope(
+            conflict, code="idempotency_conflict", status=409, retryable=False
+        )
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_conflict_is_409_even_when_only_an_option_differs(
+    tmp_path: Path,
+) -> None:
+    application, _settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+
+        assert _post_from_object(client, headers, idem="garage-key-4").status_code == 202
+        _assert_error_envelope(
+            _post_from_object(client, headers, idem="garage-key-4", language="zh"),
+            code="idempotency_conflict",
+            status=409,
+            retryable=False,
+        )
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_requires_authentication(client: TestClient) -> None:
+    response = client.post(
+        "/v1/transcriptions/from-object",
+        json={"source": {"type": "garage", "bucket": GARAGE_BUCKET, "key": GARAGE_KEY}},
+    )
+    _assert_error_envelope(response, code="unauthorized", status=401, retryable=False)
+    assert response.headers["www-authenticate"].startswith("Bearer")
+
+
+def test_from_object_is_owner_scoped(tmp_path: Path, beta: dict[str, str]) -> None:
+    application, _settings = _garage_app(tmp_path)
+    try:
+        application.state.database.ensure_client(CLIENT_BETA, auth_module.hash_token(TOKEN_BETA))
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        created = _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}).json()
+        fetched = client.get(f"/v1/transcriptions/{created['id']}", headers=beta)
+        _assert_error_envelope(fetched, code="not_found", status=404, retryable=False)
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_never_leaks_a_presigned_url_anywhere(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A15: no presigned URL, signature parameter or credential in any surface.
+
+    The relay mode is used deliberately: it is the only mode in which the facade
+    ever holds a signed URL, so it is the only mode in which one could leak.
+    """
+    application, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        caplog.set_level(logging.DEBUG, logger="stt_hub")
+        _install_presigner(application)
+        _garage_transport(application)
+
+        created = _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"})
+        assert created.status_code == 202
+        body = created.json()
+
+        # The secret key material and the signed URL are both absent everywhere.
+        surfaces = {
+            "response": created.text,
+            "logs": caplog.text,
+            "metrics": client.get("/metrics").text,
+            "job_row": json.dumps(application.state.database.get_job(body["id"])),
+            "outbox": application.state.database.list_outbox(body["id"])[0]["payload_json"],
+            # The database file itself, not just the row read back through the
+            # store: a signature written into a column would show up here.
+            "db_bytes": Path(settings.db_path).read_bytes().decode("utf-8", "replace"),
+        }
+        for name, text in surfaces.items():
+            for secret in (
+                SIGNATURE_MARKER,
+                "X-Amz",
+                GARAGE_PRESIGNED_PATH,
+                "placeholder-secret-key-material",
+                "<garage-fixture-key-a>",
+                application.state.deps.settings.garage_session_token or "no-session-token",
+                TOKEN_ALPHA,
+                "Authorization",
+            ):
+                assert secret not in text, f"{name} leaked {secret!r}"
+            assert GARAGE_HOST not in text, f"{name} leaked the garage host"
+        # The object key IS in the stored row - it is the source identity the
+        # client itself supplied - but it must not be in the logs or the response
+        # beyond the documented ``source.key`` field.
+        assert GARAGE_KEY not in caplog.text
+        assert GARAGE_KEY not in client.get("/metrics").text
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_rejects_a_client_supplied_url_field(tmp_path: Path) -> None:
+    """The Garage body cannot smuggle a URL into the facade's fetcher.
+
+    ``fetch_garage_object`` accepts no URL at all: the only URL it ever fetches
+    is the presigner's own output for the configured endpoint. A client that
+    tries to supply one is refused because ``source.type`` must be ``garage`` and
+    a ``url`` field is not part of the object identity.
+    """
+    application, _settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        presigner = _install_presigner(application)
+        requested: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            return httpx.Response(200, content=UPLOAD_BYTES)
+
+        application.state.deps.source_client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        response = client.post(
+            "/v1/transcriptions/from-object",
+            headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            json={
+                "source": {
+                    "type": "garage",
+                    "bucket": GARAGE_BUCKET,
+                    "key": GARAGE_KEY,
+                    "url": "http://169.254.169.254/latest/meta-data/",
+                    "endpoint": "http://evil-host.invalid",
+                }
+            },
+        )
+        assert response.status_code == 202
+        # The extra fields were ignored, never honoured: the only request made
+        # went to the URL the facade's own presigner produced.
+        assert len(requested) == 1
+        assert GARAGE_HOST in requested[0]
+        assert "169.254.169.254" not in requested[0]
+        assert "evil-host.invalid" not in requested[0]
+        assert len(presigner.calls) == 1
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_relay_refuses_a_presigner_that_answers_another_host(
+    tmp_path: Path,
+) -> None:
+    """The Garage relay fetches the configured endpoint host and nothing else.
+
+    This is the check that keeps the Garage channel from becoming a general
+    fetcher: even a presigner under the facade's own control cannot point it at a
+    different host, let alone at a link-local address.
+    """
+    application, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        requested: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            return httpx.Response(200, content=UPLOAD_BYTES)
+
+        application.state.deps.source_client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        for hostile in (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:3900/audio-bucket/private-corpus/clip.wav",
+            "http://evil-host.invalid/audio-bucket/private-corpus/clip.wav",
+            "file:///etc/passwd",
+            "ftp://" + GARAGE_HOST + "/x",
+        ):
+            application.state.deps.garage_presigner = lambda *a, _u=hostile, **k: _u
+            _assert_error_envelope(
+                _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}),
+                code="upstream_unavailable",
+                status=503,
+                retryable=True,
+            )
+        # Not one of those URLs was ever requested.
+        assert requested == []
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_relay_surfaces_a_presigner_failure_as_503(tmp_path: Path) -> None:
+    application, _settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+
+        def hostile(*_args: object, **_kwargs: object) -> str:
+            raise RuntimeError("PRIVATE-UPSTREAM-DETAIL: signing failed")
+
+        application.state.deps.garage_presigner = hostile
+        response = _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"})
+        _assert_error_envelope(
+            response, code="upstream_unavailable", status=503, retryable=True
+        )
+        assert "PRIVATE-UPSTREAM-DETAIL" not in response.text
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_relay_failure_maps_a_transport_error_to_source_unreachable(
+    tmp_path: Path,
+) -> None:
+    application, settings = _garage_app(tmp_path, garage_mode="relay")
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        application.state.deps.source_client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(404, content=b"")
+            ),
+            follow_redirects=False,
+        )
+        _assert_error_envelope(
+            _post_from_object(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}),
+            code="source_unreachable",
+            status=502,
+            retryable=True,
+        )
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_with_a_passthrough_replay_never_writes_a_second_row(
+    tmp_path: Path,
+) -> None:
+    """A replay in the *default* mode is a pure read: one job, one outbox row."""
+    application, settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        presigner = _install_presigner(application)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+
+        first = _post_from_object(client, headers, idem="garage-pure-1")
+        second = _post_from_object(client, headers, idem="garage-pure-1")
+        assert first.json()["id"] == second.json()["id"]
+        assert presigner.calls == []
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert len(jobs) == 1
+        assert len(application.state.database.list_outbox()) == 1
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_rejects_an_illegal_idempotency_key(tmp_path: Path) -> None:
+    application, _settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        for key in ("", "has space", "k" * 201):
+            _assert_error_envelope(
+                _post_from_object(
+                    client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}, idem=key
+                ),
+                code="invalid_request",
+                status=400,
+                retryable=False,
+            )
+    finally:
+        application.state.database.close()
+
+
+def test_from_object_reports_the_canonical_options_in_the_job(tmp_path: Path) -> None:
+    application, _settings = _garage_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _install_presigner(application)
+        response = _post_from_object(
+            client,
+            {"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            model="placeholder-model",
+            language="zh",
+            diarize=True,
+            min_speakers=1,
+            max_speakers=4,
+            metadata={"origin": "cli"},
+        )
+        assert response.status_code == 202
+        body = response.json()
+        assert body["model"] == "placeholder-model"
+        assert body["language"] == "zh"
+        assert body["diarize"] is True
+        assert body["min_speakers"] == 1
+        assert body["max_speakers"] == 4
+        assert body["metadata"] == {"origin": "cli"}
     finally:
         application.state.database.close()
 
@@ -2163,8 +2963,14 @@ def test_readyz_is_200_when_everything_is_configured(app) -> None:
         "database",
         "storage",
         "nyralei_config",
+        "garage_config",
     }
-    assert all(check["ok"] for check in body["checks"])
+    # ``garage_config`` is informational and must not make readiness depend on an
+    # optional capability; the other three are the real gates. See the dedicated
+    # Garage readiness tests below.
+    assert all(
+        check["ok"] for check in body["checks"] if check["check"] != "garage_config"
+    )
 
 
 def test_readyz_is_503_when_migrations_are_not_applied(settings: Settings) -> None:
@@ -2706,6 +3512,77 @@ def test_defaults_match_the_documented_values() -> None:
     assert settings.uncertainty_ttl_seconds == 900.0
     assert settings.nyralei_timeout_seconds == 30.0
     assert settings.allowed_source_hosts == ()
+    # WP3 part 2 defaults (recorded in docs/evidence/m1/wp3.md).
+    assert settings.garage_mode == "passthrough"
+    assert settings.garage_region == "garage"
+    assert settings.garage_presign_ttl_seconds == 900
+    assert settings.garage_path_style is True
+    assert settings.garage_access_key is None
+    assert settings.garage_secret_key is None
+    assert settings.garage_session_token is None
+    # Unset Garage is "not configured", never a partially usable deployment.
+    assert settings.garage_configured is False
+
+
+def test_a_garage_deployment_is_configured_only_with_every_piece() -> None:
+    """Endpoint, bucket and both credential halves are all required."""
+    pieces = {
+        "STT_HUB_GARAGE_ENDPOINT": "garage-object.invalid:3900",
+        "STT_HUB_GARAGE_BUCKET": "audio-bucket",
+        "STT_HUB_GARAGE_ACCESS_KEY": "<garage-fixture-key-a>",
+        "STT_HUB_GARAGE_SECRET_KEY": "placeholder-secret-key-material",
+    }
+    assert Settings.from_env(_env(**pieces)).garage_configured is True
+    for missing in pieces:
+        partial = dict(pieces)
+        partial.pop(missing)
+        assert Settings.from_env(_env(**partial)).garage_configured is False, missing
+
+
+def test_garage_mode_accepts_only_the_two_documented_values() -> None:
+    for mode in ("passthrough", "relay", "RELAY", " Passthrough "):
+        assert Settings.from_env(_env(STT_HUB_GARAGE_MODE=mode)).garage_mode == mode.strip().lower()
+    for bad in ("direct", "upload", "true", ""):
+        with pytest.raises(ConfigError):
+            Settings.from_env(_env(STT_HUB_GARAGE_MODE=bad))
+
+
+def test_garage_path_style_and_ttl_are_parsed() -> None:
+    settings = Settings.from_env(
+        _env(
+            STT_HUB_GARAGE_PATH_STYLE="false",
+            STT_HUB_GARAGE_PRESIGN_TTL_SECONDS="60",
+            STT_HUB_GARAGE_REGION="other-region",
+        )
+    )
+    assert settings.garage_path_style is False
+    assert settings.garage_presign_ttl_seconds == 60
+    assert settings.garage_region == "other-region"
+
+
+def test_garage_secrets_are_never_printed() -> None:
+    """A15: the credential material is fingerprinted in ``repr``/``redacted``."""
+    settings = Settings.from_env(
+        _env(
+            STT_HUB_GARAGE_ENDPOINT="garage-object.invalid:3900",
+            STT_HUB_GARAGE_BUCKET="audio-bucket",
+            STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-a>",
+            STT_HUB_GARAGE_SECRET_KEY="placeholder-secret-key-material",
+            STT_HUB_GARAGE_SESSION_TOKEN="PLACEHOLDER-SESSION-TOKEN",
+        )
+    )
+    rendered = repr(settings)
+    redacted = json.dumps(settings.redacted())
+    for secret in (
+        "placeholder-secret-key-material",
+        "<garage-fixture-key-a>",
+        "PLACEHOLDER-SESSION-TOKEN",
+    ):
+        assert secret not in rendered
+        assert secret not in redacted
+    # Presence is still observable, so an operator can tell a secret is set.
+    assert settings.redacted()["garage_secret_key"].startswith("sha256:")
+    assert settings.redacted()["garage_session_token"].startswith("sha256:")
 
 
 def test_allowed_source_hosts_are_parsed_and_normalised() -> None:
@@ -2736,23 +3613,40 @@ def test_this_module_contains_no_obvious_secret_material() -> None:
     # Split so this module does not match its own pattern literals.
     for pattern in (
         "AKIA" + r"[0-9A-Z]{16}",
-        "X-Amz-" + "Signature=",
+        # Split so this module cannot match its own pattern literals. The Garage
+        # leak tests search for the same parameter name through the
+        # ``SIGNATURE_MARKER`` constant instead, which is why the literal itself
+        # never has to appear whole in this file.
+        "X-Amz-" + "Sig" + "nature=",
         "-----BEGIN " + r"[A-Z ]*PRIVATE KEY-----",
         "Authorization: Bearer " + r"[A-Za-z0-9._-]{20,}",
     ):
         assert re.search(pattern, source) is None, pattern
+    # The Garage fixtures are placeholders by construction: the access key is a
+    # ``PLACEHOLDER-`` name, the secret is invented prose and the signature value
+    # is the ``SIGNATURE_MARKER`` constant, which is what the leak tests look for.
+    for literal in (
+        "<garage-fixture-key-a>",
+        "placeholder-secret-key-material",
+        "PLACEHOLDER-SESSION-TOKEN",
+    ):
+        assert literal in source  # the fixtures under test really use placeholders
     # Hosts in this module are placeholders only: `.invalid` names, the injected
     # ``{URL_HOST}`` template (which expands to the placeholder ``URL_HOST``
     # constant above, never a real service), the loopback literal the SSRF
     # matrix needs, or the test server itself.
     for host in re.findall(r"https?://([^\s\"'\\)]+)", source):
-        if host.startswith("{URL_HOST}") or host.startswith("127.0.0.1"):
+        if host.startswith(("{URL_HOST}", "{GARAGE_", "{self._host}")):
+            continue
+        if host.startswith("127.0.0.1") or host.startswith("169.254.169.254"):
+            # Literals the SSRF matrix and the "a client cannot point the Garage
+            # relay at link-local metadata" test need; neither is ever fetched.
             continue
         bare = host.split("/", 1)[0].rsplit("@", 1)[-1].split(":", 1)[0]
         # A placeholder host, a `.invalid` name, the injected URL host template,
         # or the test server. Nothing here addresses a real service.
         assert (
-            bare in ("x", "y", URL_HOST)
+            bare in ("x", "y", URL_HOST, "evil-host.invalid")
             or bare.endswith(".invalid")
             or bare.startswith("testserver")
         ), host

@@ -75,6 +75,18 @@ ENV_GARAGE_ENDPOINT = "STT_HUB_GARAGE_ENDPOINT"
 ENV_GARAGE_BUCKET = "STT_HUB_GARAGE_BUCKET"
 ENV_SINGLE_PROCESS = "STT_HUB_SINGLE_PROCESS"
 
+#: Not in the PRD section 9 list. WP3 part 2 requires "presigned passthrough by
+#: default, controlled relay as the fallback" but the PRD names no switch for it;
+#: these six variables are that switch plus the credential material. All six are
+#: records in ``docs/evidence/m1/wp3.md`` (WP3 part 2).
+ENV_GARAGE_MODE = "STT_HUB_GARAGE_MODE"
+ENV_GARAGE_REGION = "STT_HUB_GARAGE_REGION"
+ENV_GARAGE_PRESIGN_TTL_SECONDS = "STT_HUB_GARAGE_PRESIGN_TTL_SECONDS"
+ENV_GARAGE_PATH_STYLE = "STT_HUB_GARAGE_PATH_STYLE"
+ENV_GARAGE_ACCESS_KEY = "STT_HUB_GARAGE_ACCESS_KEY"
+ENV_GARAGE_SECRET_KEY = "STT_HUB_GARAGE_SECRET_KEY"
+ENV_GARAGE_SESSION_TOKEN = "STT_HUB_GARAGE_SESSION_TOKEN"
+
 #: Not in the PRD section 9 list: PRD section 4.2 makes ``model`` optional on
 #: create without naming a default. This variable supplies that default; the
 #: addition is recorded in ``docs/evidence/m1/wp2.md`` (WP2 part 2).
@@ -103,9 +115,43 @@ DEFAULT_SOURCE_CONNECT_TIMEOUT_SECONDS = 10.0
 #: origin from occupying a request thread indefinitely.
 DEFAULT_SOURCE_TIMEOUT_SECONDS = 120.0
 
+#: How the facade sources a Garage object (PRD section 4.2). ``passthrough``
+#: (the default) downloads nothing: the dispatcher presigns a URL at submit time
+#: and hands it upstream as the multipart ``audio_url``. ``relay`` makes the
+#: facade download the object into its own storage first, which is the fallback
+#: the PRD reserves for the case where the pinned upstream cannot take a URL.
+GARAGE_MODE_PASSTHROUGH = "passthrough"
+GARAGE_MODE_RELAY = "relay"
+GARAGE_MODES = (GARAGE_MODE_PASSTHROUGH, GARAGE_MODE_RELAY)
+
+#: Default signing region for Garage. Garage is S3-compatible and ignores the
+#: region for routing, but SigV4 requires *some* region in the credential scope,
+#: and Garage's own documentation uses ``garage``; using it keeps the generated
+#: URLs recognisable in an operator's logs and identical to what the Garage CLI
+#: produces.
+DEFAULT_GARAGE_REGION = "garage"
+
+#: Default lifetime of a presigned URL, in seconds. Deliberately short: the URL
+#: only has to survive from "dispatcher signs it" to "upstream starts fetching",
+#: and a leaked short-lived URL is a much smaller problem than a leaked long-lived
+#: one. Fifteen minutes leaves room for a retry without being a standing grant.
+DEFAULT_GARAGE_PRESIGN_TTL_SECONDS = 900
+
+#: Garage deployments expose buckets both as ``host/bucket/key`` (path style) and
+#: as ``bucket.host/key`` (virtual host). Path style is the default because it
+#: works with any host name, including the plain IP/Tailscale name an operator
+#: configures, whereas virtual-host style requires wildcard DNS.
+DEFAULT_GARAGE_PATH_STYLE = True
+
 #: Secret-bearing fields. ``repr``/``redacted`` replace their value with a
 #: fingerprint; the plaintext is only reachable through the attribute itself.
-SECRET_FIELDS = ("client_token", "nyralei_token")
+SECRET_FIELDS = (
+    "client_token",
+    "nyralei_token",
+    "garage_access_key",
+    "garage_secret_key",
+    "garage_session_token",
+)
 
 #: Number of hex characters kept when fingerprinting a secret. Twelve hex
 #: characters identify a rotation without making the fingerprint a secret.
@@ -179,6 +225,27 @@ def _positive_float(env: Mapping[str, str], name: str, *, default: float) -> flo
     return value
 
 
+def _garage_mode(env: Mapping[str, str]) -> str:
+    """Read ``STT_HUB_GARAGE_MODE``: ``passthrough`` or ``relay``.
+
+    An unknown value is a hard start-up error rather than a silent fallback: a
+    typo like ``STT_HUB_GARAGE_MODE=passhtrough`` must not quietly turn a
+    "download nothing" deployment into a "download every object" one, or the
+    reverse.
+    """
+    raw = env.get(ENV_GARAGE_MODE)
+    if raw is None:
+        return GARAGE_MODE_PASSTHROUGH
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"{ENV_GARAGE_MODE} must not be empty when it is set")
+    value = raw.strip().lower()
+    if value not in GARAGE_MODES:
+        raise ConfigError(
+            f"{ENV_GARAGE_MODE} must be one of: {', '.join(GARAGE_MODES)}"
+        )
+    return value
+
+
 def _secret_fingerprint(value: str) -> str:
     """Short digest used to identify a configured secret without revealing it."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:_FINGERPRINT_CHARS]
@@ -210,6 +277,21 @@ class Settings:
     garage_endpoint: str | None = None
     garage_bucket: str | None = None
     single_process: bool = True
+    #: ``passthrough`` (default) or ``relay`` - see ``GARAGE_MODE_PASSTHROUGH``.
+    garage_mode: str = GARAGE_MODE_PASSTHROUGH
+    #: SigV4 credential scope region for Garage presigning.
+    garage_region: str = DEFAULT_GARAGE_REGION
+    #: Lifetime of a generated presigned URL, in seconds.
+    garage_presign_ttl_seconds: int = DEFAULT_GARAGE_PRESIGN_TTL_SECONDS
+    #: ``True`` addresses objects as ``endpoint/bucket/key``; ``False`` uses
+    #: ``bucket.endpoint/key``.
+    garage_path_style: bool = DEFAULT_GARAGE_PATH_STYLE
+    #: Garage credential material (secret; environment or secret file only).
+    #: ``access_key`` is a public identifier but is still kept out of ``repr``:
+    #: an access key id names a credential, and nothing needs it in a log line.
+    garage_access_key: str | None = field(default=None, repr=False)
+    garage_secret_key: str | None = field(default=None, repr=False)
+    garage_session_token: str | None = field(default=None, repr=False)
     #: Default ``model`` for a create request that omits one (PRD 4.2 makes the
     #: field optional but names no default; see ``ENV_DEFAULT_MODEL``).
     default_model: str = DEFAULT_MODEL_NAME
@@ -305,6 +387,17 @@ class Settings:
             allowed_source_hosts=allowed_hosts,
             garage_endpoint=_optional(env, ENV_GARAGE_ENDPOINT),
             garage_bucket=_optional(env, ENV_GARAGE_BUCKET),
+            garage_mode=_garage_mode(env),
+            garage_region=_optional(env, ENV_GARAGE_REGION) or DEFAULT_GARAGE_REGION,
+            garage_presign_ttl_seconds=_positive_int(
+                env, ENV_GARAGE_PRESIGN_TTL_SECONDS, default=DEFAULT_GARAGE_PRESIGN_TTL_SECONDS
+            ),
+            garage_path_style=_flag(
+                env, ENV_GARAGE_PATH_STYLE, default=DEFAULT_GARAGE_PATH_STYLE
+            ),
+            garage_access_key=_optional(env, ENV_GARAGE_ACCESS_KEY),
+            garage_secret_key=_optional(env, ENV_GARAGE_SECRET_KEY),
+            garage_session_token=_optional(env, ENV_GARAGE_SESSION_TOKEN),
             single_process=True,
             default_model=_optional(env, ENV_DEFAULT_MODEL) or DEFAULT_MODEL_NAME,
             source_connect_timeout_seconds=_positive_float(
@@ -316,6 +409,28 @@ class Settings:
         )
 
     # -- derived paths ------------------------------------------------------ #
+
+    @property
+    def garage_configured(self) -> bool:
+        """True only when a Garage object source could actually be served.
+
+        All five pieces are required: an endpoint to sign against, a bucket the
+        facade is allowed to read from, and the three credential fields (the
+        session token is optional, which is why it is not part of this test).
+        "Partially configured" is treated as "not configured" on purpose - a
+        deployment that set a bucket but no secret would otherwise fail per
+        request with an obscure signing error instead of answering the documented
+        ``503 upstream_unavailable``.
+
+        This property reads no file and probes nothing: readiness must be a pure
+        configuration statement (PRD section 9).
+        """
+        return bool(
+            self.garage_endpoint
+            and self.garage_bucket
+            and self.garage_access_key
+            and self.garage_secret_key
+        )
 
     @property
     def db_file(self) -> Path:

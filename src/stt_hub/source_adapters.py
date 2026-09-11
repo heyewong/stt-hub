@@ -43,7 +43,15 @@ What this module deliberately does **not** do:
   :func:`validate_source_url`, so a public host cannot bounce the facade into
   ``127.0.0.1`` or into a host outside ``STT_HUB_ALLOWED_SOURCE_HOSTS``;
 * no URL, query string, credential or presigned parameter is ever persisted: the
-  stored locator carries a *relative* path and the host name only (A15).
+  stored locator carries a *relative* path and the host name only (A15);
+* the **Garage** channel (WP3 part 2) is the one place where a URL signed by this
+  process is fetched by this process, and it therefore has its own intake
+  (:func:`fetch_garage_object`) rather than reusing the URL channel's rules. That
+  separation is deliberate and load-bearing: a Garage endpoint is *expected* to
+  resolve to a Tailscale/CGNAT private address, so relaxing the URL channel's SSRF
+  rules to accommodate it would open the client-supplied from-url path. The
+  Garage path instead accepts only URLs produced by the facade's own presigner
+  for the configured endpoint host. See :func:`fetch_garage_object`.
 """
 
 from __future__ import annotations
@@ -57,7 +65,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable, Iterator, Mapping, Sequence
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 __all__ = [
     "CHUNK_SIZE",
@@ -67,8 +75,11 @@ __all__ = [
     "MAX_SUFFIX_LENGTH",
     "MAX_URL_CHARS",
     "MAX_REDIRECTS",
+    "MAX_GARAGE_KEY_CHARS",
+    "MAX_VERSION_ID_CHARS",
     "REDIRECT_STATUSES",
     "ALLOWED_URL_SCHEMES",
+    "GARAGE_SOURCE_TYPE",
     "SafeSuffixError",
     "SourceError",
     "PayloadTooLargeError",
@@ -78,8 +89,11 @@ __all__ = [
     "UrlNotAllowedError",
     "UrlTooLongError",
     "FetchFailedError",
+    "GarageNotConfiguredError",
+    "GaragePresignError",
     "UploadResult",
     "UrlResult",
+    "GarageObjectResult",
     "SourceFile",
     "read_chunks",
     "safe_suffix",
@@ -89,6 +103,12 @@ __all__ = [
     "source_url_identity",
     "url_filename_hint",
     "fetch_url",
+    "validate_garage_object",
+    "garage_object_identity",
+    "garage_filename_hint",
+    "garage_presign_host",
+    "make_presigner",
+    "fetch_garage_object",
 ]
 
 #: Read size for streaming copies: 64 KiB keeps syscall overhead negligible
@@ -128,6 +148,22 @@ MAX_SUFFIX_LENGTH = 8
 
 #: Alias kept for readability in tests: the same bound, named for its unit.
 MAX_SUFFIX_CHARS = MAX_SUFFIX_LENGTH
+
+#: Longest accepted Garage object key, in characters. S3 allows keys up to 1024
+#: bytes; the bound exists so an absurd key cannot be parsed, signed and stored
+#: on every request, and so a presigned URL built from it stays a sane length.
+MAX_GARAGE_KEY_CHARS = 1024
+
+#: Longest accepted ``version_id``, in characters. Version identifiers are opaque
+#: strings; this bound is *self-defined* (the task package allows it) and exists
+#: for the same reason as the key bound - it is only ever echoed into a signed
+#: query parameter, never used to build a path.
+MAX_VERSION_ID_CHARS = 256
+
+#: The ``source_type`` value a Garage object source is stored under
+#: (``stt_hub.contracts.SOURCE_TYPES``). Spelled here as well so the adapter does
+#: not have to import the contracts module for one string.
+GARAGE_SOURCE_TYPE = "garage"
 
 #: Suffix characters: lowercase ASCII letters and digits only.
 _SUFFIX_RE = re.compile(r"^[a-z0-9]{1,8}$")
@@ -185,6 +221,25 @@ class FetchFailedError(SourceError):
     Raised for a non-2xx status, a timeout and a transport/connection error. All
     three are *retryable* from the client's point of view (the same request may
     succeed later), which is why they share one public code.
+    """
+
+
+class GarageNotConfiguredError(SourceError):
+    """Garage is not configured well enough to serve an object source.
+
+    Public ``503 upstream_unavailable`` with ``retryable=true``: the same request
+    will succeed once an operator supplies the endpoint, the bucket and the
+    credential, so it is a deployment state and not a client error. The message
+    names *which* setting is missing and never its value.
+    """
+
+
+class GaragePresignError(SourceError):
+    """The facade could not presign a URL for the object.
+
+    Public ``503 upstream_unavailable``. Every cause is a facade-side defect or a
+    misconfiguration (a key that cannot be signed, a credential the signer
+    refuses), never something the client can fix by changing the request.
     """
 
 
@@ -1147,3 +1202,580 @@ def _iter_response_chunks(response: Any, max_bytes: int) -> Iterator[bytes]:
         raise FetchFailedError("source could not be retrieved") from exc
     finally:
         _close_response(response)
+
+
+# --------------------------------------------------------------------------- #
+# Garage object channel (WP3 part 2, PRD section 4.2, A05)
+# --------------------------------------------------------------------------- #
+#
+# The Garage channel has **two** modes and only one of them touches the disk.
+#
+#   * ``passthrough`` (the default): the facade stores the object's *identity*
+#     and nothing else. The dispatcher (WP5) presigns a short-lived URL at submit
+#     time and passes it upstream as the multipart ``audio_url`` that WP0 pinned
+#     as supported. This module therefore never downloads anything on that path -
+#     which is exactly what makes "same identity -> same job" cheap and what the
+#     e2e test asserts by looking for the *absence* of an input file.
+#
+#   * ``relay`` (the fallback the PRD reserves for a pinned upstream that cannot
+#     take a URL): the facade presigns a URL itself and downloads it into its own
+#     storage, reusing the URL channel's streaming/sha256/limit/timeout logic.
+#
+# The security boundary between the two is the important part:
+#
+#   ``fetch_garage_object`` does **not** run ``validate_source_url``. A Garage
+#   endpoint is expected to resolve to a Tailscale/CGNAT private address, so
+#   applying the URL channel's "public unicast only" rule would either break the
+#   legitimate case or - far worse - tempt someone to relax that rule for the
+#   client-supplied from-url path too. Instead this path accepts a URL only if
+#   (a) **this process** produced it, in this call, via the injected presigner,
+#   and (b) its host is byte-equal to the host parsed out of the configured
+#   ``STT_HUB_GARAGE_ENDPOINT``. Redirects are still not followed, the byte limit
+#   and the timeouts still apply, and the client's ``bucket``/``key`` never become
+#   a URL by themselves - they only reach the network through the presigner.
+#
+# Nothing on this path relaxes anything for ``from-url``: that channel keeps its
+# own allowlist and address rules untouched, and its tests are unchanged.
+
+
+def _garage_failure(reason: str) -> InvalidSourceError:
+    """Build a refusal whose message names the *rule*, never the value."""
+    return InvalidSourceError(f"garage source is not valid: {reason}")
+
+
+def _garage_text(value: Any, *, field: str, max_chars: int) -> str:
+    """Validate one Garage identity field: a non-empty, control-free string."""
+    if not isinstance(value, str) or not value:
+        raise _garage_failure(f"{field} must be a non-empty string")
+    if value != value.strip():
+        raise _garage_failure(f"{field} must not have surrounding whitespace")
+    if len(value) > max_chars:
+        raise _garage_failure(f"{field} must be at most {max_chars} characters")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise _garage_failure(f"{field} must not contain control characters")
+    return value
+
+
+def validate_garage_object(
+    source: Mapping[str, Any],
+    *,
+    configured_bucket: str | None,
+) -> dict[str, Any]:
+    """Validate a ``source`` object of type ``garage`` and return its identity.
+
+    The returned document is exactly ``{"type", "bucket", "key", "version_id"}``
+    and is what gets stored verbatim in ``jobs.source_locator_json``: an object
+    *identity*, never a URL. ``version_id`` is ``None`` when the client did not
+    send one (the object's current version is then implied).
+
+    Refusals (public ``400 invalid_request``):
+
+    * ``bucket`` missing, not a string or empty;
+    * ``bucket`` different from the configured ``STT_HUB_GARAGE_BUCKET`` - the
+      facade reads from exactly one bucket, so "a bucket it was not configured
+      for" is a client error and not an upstream probe;
+    * ``key`` missing, not a string, empty, over-long or carrying control
+      characters;
+    * ``version_id`` present but empty, over-long or carrying control characters.
+
+    **No value is ever echoed.** Not the bucket, not the key, not the
+    ``version_id``: the messages name the field and the rule only, because a
+    Garage key is a private-corpus path and the refusal is rendered into a
+    response body, a log line and an error document (A15).
+    """
+    if not isinstance(configured_bucket, str) or not configured_bucket:
+        # Same public shape as every other "Garage is not configured" case; the
+        # route maps this to 503 before it ever gets here.
+        raise GarageNotConfiguredError(
+            f"{GARAGE_SOURCE_TYPE} source requires a configured bucket"
+        )
+
+    bucket = source.get("bucket")
+    if not isinstance(bucket, str) or not bucket:
+        raise _garage_failure("bucket must be a non-empty string")
+    if bucket != configured_bucket:
+        # Deliberately does not echo the supplied value, and deliberately does
+        # not say what the configured one is.
+        raise _garage_failure(
+            "bucket does not match the configured garage bucket"
+        )
+
+    key = _garage_text(
+        source.get("key"), field="key", max_chars=MAX_GARAGE_KEY_CHARS
+    )
+    if key.startswith("/"):
+        raise _garage_failure("key must not start with '/'")
+
+    version_id = source.get("version_id")
+    if version_id is not None:
+        version_id = _garage_text(
+            version_id, field="version_id", max_chars=MAX_VERSION_ID_CHARS
+        )
+
+    return {
+        "type": GARAGE_SOURCE_TYPE,
+        "bucket": bucket,
+        "key": key,
+        "version_id": version_id,
+    }
+
+
+def garage_object_identity(identity: Mapping[str, Any]) -> dict[str, Any]:
+    """Identity of a Garage object source for fingerprinting (PRD section 5).
+
+    The identity is exactly ``(bucket, key, version_id)``. Nothing about the
+    *endpoint* participates: the same object addressed through a different
+    endpoint host is still the same object, and including the host would make a
+    fingerprint change - and a replay turn into a 409 - the day an operator moves
+    Garage. Nothing about the *mode* participates either: switching passthrough
+    to relay changes how the bytes are obtained, not which source was requested.
+    """
+    return {
+        "bucket": identity.get("bucket"),
+        "key": identity.get("key"),
+        "version_id": identity.get("version_id"),
+    }
+
+
+def garage_filename_hint(key: str) -> str | None:
+    """Last key segment of a Garage object, for ``jobs.filename`` metadata only.
+
+    Same rule as :func:`url_filename_hint`: it is metadata, never a path. The
+    stored input name is always ``source<safe_suffix>``, so a key ending in
+    ``../../evil.wav`` can produce at most a ``.wav`` suffix.
+    """
+    if not isinstance(key, str) or not key:
+        return None
+    segments = [segment for segment in key.split("/") if segment]
+    if not segments:
+        return None
+    candidate = segments[-1]
+    if candidate in (".", "..") or "/" in candidate or "\\" in candidate:
+        return None
+    return candidate
+
+
+def garage_presign_host(endpoint: str) -> str:
+    """The host of a configured Garage endpoint, lowercased.
+
+    Used as the *only* authority the Garage relay will accept, and as the value
+    stored in the public response's ``host`` field (a host name is operator
+    configuration, not a secret - the URL and its signature are what must never
+    be published).
+    """
+    from stt_hub import s3_presign
+
+    _scheme, host, _port = s3_presign.parse_endpoint(endpoint)
+    return host
+
+
+@dataclass(frozen=True)
+class GarageObjectResult:
+    """Outcome of the Garage channel for one job.
+
+    ``identity`` is ``{"type", "bucket", "key", "version_id"}`` and is the whole
+    of what the **passthrough** mode persists. ``relative_path``, ``size_bytes``
+    and ``sha256`` are only meaningful in **relay** mode and are ``None`` when no
+    bytes were downloaded - the type keeps that distinction explicit rather than
+    storing a fake empty digest.
+    """
+
+    identity: dict[str, Any]
+    host: str
+    filename_hint: str | None
+    relative_path: str | None = None
+    size_bytes: int | None = None
+    sha256: str | None = None
+    safe_suffix: str = ""
+
+    def __post_init__(self) -> None:
+        if self.relative_path is not None:
+            if self.relative_path.startswith("/") or "\\" in self.relative_path:
+                raise ValueError("relative_path must be a relative POSIX path")
+        if self.size_bytes is not None and self.size_bytes < 0:
+            raise ValueError("size_bytes must not be negative")
+        if self.sha256 is not None and len(self.sha256) != 64:
+            raise ValueError("sha256 must be a 64-character hex digest")
+        if (self.relative_path is None) != (self.sha256 is None):
+            raise ValueError("a stored object has both a path and a digest, or neither")
+
+    @property
+    def downloaded(self) -> bool:
+        """True when the bytes are in facade storage (relay mode only)."""
+        return self.relative_path is not None
+
+    def locator(self) -> dict[str, Any]:
+        """Locator document stored in ``jobs.source_locator_json``.
+
+        The identity is always present. The local artifact is present only after
+        a relay, and even then it is a **relative** path - no absolute path, no
+        endpoint, and above all no presigned URL. The URL exists for the duration
+        of one download (or, in passthrough mode, not at all in this process).
+        """
+        locator: dict[str, Any] = dict(self.identity)
+        if self.relative_path is not None:
+            locator["rel_path"] = self.relative_path
+            locator["size_bytes"] = self.size_bytes
+            locator["sha256"] = self.sha256
+        return locator
+
+
+def make_presigner(
+    *,
+    endpoint: str,
+    region: str,
+    access_key: str,
+    secret_key: str,
+    session_token: str | None = None,
+    path_style: bool = True,
+) -> Any:
+    """Build the production presigner bound to one Garage configuration.
+
+    Returns a callable ``(bucket, key, expires_in, version_id) -> str``. It is the
+    single seam through which the Garage channel reaches credential material, and
+    it is created *per call* by the adapter rather than cached globally, so two
+    applications in one process (as the tests build) can have different
+    credentials and neither can leak into the other.
+
+    The callable closes over the secret; it never returns it, never logs and never
+    accepts a caller-supplied endpoint - the endpoint is fixed at construction,
+    which is what stops a request from redirecting the signer at another host.
+    """
+    from stt_hub import s3_presign
+
+    def presign(
+        bucket: str, key: str, expires_in: int, version_id: str | None = None
+    ) -> str:
+        signed = s3_presign.presign_url(
+            endpoint=endpoint,
+            bucket=bucket,
+            key=key,
+            region=region,
+            access_key=access_key,
+            secret_key=secret_key,
+            session_token=session_token,
+            expires_in=expires_in,
+            path_style=path_style,
+            version_id=version_id,
+        )
+        return signed.url
+
+    return presign
+
+
+def fetch_garage_object(
+    *,
+    identity: Mapping[str, Any],
+    storage_root: str | os.PathLike[str],
+    job_id: str,
+    mode: str,
+    endpoint: str,
+    presign: Any,
+    presign_ttl_seconds: int,
+    max_bytes: int,
+    connect_timeout: float,
+    total_timeout: float,
+    client: Any = None,
+) -> GarageObjectResult:
+    """Serve one Garage object source in the configured mode.
+
+    ``passthrough`` performs **no I/O at all**: it returns the identity with no
+    local artifact, which is what "the facade does not download the object" means
+    in practice. The dispatcher presigns later.
+
+    ``relay`` presigns a URL now, downloads it into
+    ``inputs/<job_id>/source<suffix>`` with the same streaming copy the URL
+    channel uses, and returns the relative path plus the digest.
+
+    Safety invariants of the relay (each has its own test):
+
+    * the URL is the **presigner's own output**; a caller cannot inject a URL
+      because no parameter of this function accepts one;
+    * the host of that URL must equal the host of the configured endpoint - a
+      presigner that answered with a different host (buggy, or injected by a
+      hostile test) is refused before a packet is sent;
+    * scheme must be http/https and the URL must carry no fragment;
+    * redirects are never followed: a 3xx is a ``502 source_unreachable``, and
+      ``follow_redirects=False`` is passed per request so an injected client
+      cannot re-enable blind following;
+    * the configured byte limit and both timeouts apply exactly as for a URL
+      source.
+    """
+    if mode not in ("passthrough", "relay"):
+        raise ValueError("mode must be 'passthrough' or 'relay'")
+
+    host = garage_presign_host(endpoint)
+    hint = garage_filename_hint(str(identity.get("key") or ""))
+    suffix_source = hint or ""
+    suffix = safe_suffix(suffix_source)
+
+    if mode == "passthrough":
+        # No presign, no download, no file: the identity *is* the deliverable.
+        return GarageObjectResult(
+            identity=dict(identity),
+            host=host,
+            filename_hint=hint,
+            safe_suffix=suffix,
+        )
+
+    if presign is None or not callable(presign):
+        raise GaragePresignError("garage presigner is not configured")
+
+    url = _presigned_object_url(
+        identity=identity,
+        presign=presign,
+        presign_ttl_seconds=presign_ttl_seconds,
+        expected_host=host,
+    )
+    return _relay_presigned_object(
+        url=url,
+        identity=identity,
+        storage_root=storage_root,
+        job_id=job_id,
+        host=host,
+        hint=hint,
+        suffix=suffix,
+        max_bytes=max_bytes,
+        connect_timeout=connect_timeout,
+        total_timeout=total_timeout,
+        client=client,
+    )
+
+
+def _presigned_object_url(
+    *,
+    identity: Mapping[str, Any],
+    presign: Any,
+    presign_ttl_seconds: int,
+    expected_host: str,
+) -> str:
+    """Ask the presigner for a URL and verify it is one we are willing to fetch.
+
+    Every failure here is a *facade-side* failure (``GaragePresignError``, public
+    ``503``): a client cannot influence it beyond choosing which key to ask for,
+    and the presigner's output is the facade's own.
+    """
+    bucket = str(identity.get("bucket"))
+    key = str(identity.get("key"))
+    version_id = identity.get("version_id")
+
+    try:
+        url = presign(bucket, key, presign_ttl_seconds, version_id)
+    except GaragePresignError:
+        raise
+    except Exception as exc:
+        # The exception text can name a credential field or a path; the public
+        # message carries only the classification.
+        raise GaragePresignError("garage object could not be presigned") from exc
+
+    if not isinstance(url, str) or not url:
+        raise GaragePresignError("garage presigner returned no url")
+
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise GaragePresignError("garage presigner returned an unparseable url") from exc
+
+    if parsed.scheme.lower() not in ALLOWED_URL_SCHEMES:
+        raise GaragePresignError("garage presigner returned a non-http url")
+    if parsed.fragment:
+        raise GaragePresignError("garage presigner returned a url with a fragment")
+    url_host = (parsed.hostname or "").lower()
+    if not url_host or url_host != expected_host:
+        # The single most important check on this path: the relay fetches what
+        # the *configured* endpoint host names, nothing else. It is what keeps
+        # this channel from becoming a general-purpose fetcher.
+        raise GaragePresignError(
+            "garage presigner returned a url for a different host"
+        )
+    return url
+
+
+def _relay_presigned_object(
+    *,
+    url: str,
+    identity: Mapping[str, Any],
+    storage_root: str | os.PathLike[str],
+    job_id: str,
+    host: str,
+    hint: str | None,
+    suffix: str,
+    max_bytes: int,
+    connect_timeout: float,
+    total_timeout: float,
+    client: Any,
+) -> GarageObjectResult:
+    """Stream a **facade-presigned** URL into ``inputs/<job_id>/source<suffix>``.
+
+    Structurally the same copy as :func:`fetch_url`, with one deliberate
+    difference: hops are not followed. A Garage object URL is a leaf; a redirect
+    from it is either a misconfiguration or an attempt to move the download
+    somewhere the facade did not sign for, and the honest answer to both is a
+    retryable failure rather than a silent fetch of the destination.
+    """
+    if not isinstance(job_id, str) or not job_id:
+        raise ValueError("job_id must be a non-empty string")
+    if job_id in (".", "..") or any(
+        char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+        for char in job_id
+    ):
+        raise ValueError("job_id must be a safe path segment")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer")
+
+    root = Path(storage_root)
+    tmp_dir = root / TMP_DIRNAME
+    inputs_dir = root / INPUTS_DIRNAME / job_id
+    try:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise _storage_failure(exc, detail="storage is not writable") from exc
+
+    part_path = tmp_dir / f"{uuid.uuid4().hex}.part"
+    target = inputs_dir / f"source{suffix}"
+
+    try:
+        with _presigned_stream(
+            url,
+            client=client,
+            connect_timeout=connect_timeout,
+            total_timeout=total_timeout,
+            max_bytes=max_bytes,
+        ) as response:
+            digest = hashlib.sha256()
+            size = 0
+            handle: BinaryIO | None = None
+            committed = False
+            try:
+                try:
+                    handle = open(part_path, "wb")
+                except OSError as exc:
+                    raise _storage_failure(exc, detail="storage is not writable") from exc
+                try:
+                    for chunk in _iter_response_chunks(response, max_bytes):
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise PayloadTooLargeError(
+                                f"source exceeds the {max_bytes} byte limit"
+                            )
+                        digest.update(chunk)
+                        handle.write(chunk)
+                except OSError as exc:
+                    raise _storage_failure(exc, detail="storage write failed") from exc
+
+                if size == 0:
+                    raise InvalidSourceError("source is empty")
+
+                try:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                except OSError as exc:
+                    raise _storage_failure(exc, detail="storage write failed") from exc
+                finally:
+                    handle.close()
+                    handle = None
+
+                try:
+                    os.replace(part_path, target)
+                    committed = True
+                    _fsync_directory(inputs_dir)
+                except OSError as exc:
+                    raise _storage_failure(exc, detail="could not commit the download") from exc
+            except BaseException:
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                if committed:
+                    _unlink_quietly(target)
+                _unlink_quietly(part_path)
+                raise
+    except BaseException:
+        _unlink_quietly(part_path)
+        raise
+
+    return GarageObjectResult(
+        identity=dict(identity),
+        host=host,
+        filename_hint=hint,
+        relative_path=f"{INPUTS_DIRNAME}/{job_id}/source{suffix}",
+        size_bytes=size,
+        sha256=digest.hexdigest(),
+        safe_suffix=suffix,
+    )
+
+
+class _presigned_stream:
+    """Context manager yielding one 2xx response for a facade-presigned URL.
+
+    Unlike :class:`_response_stream` there is no redirect loop: a 3xx is a
+    failure. The client (when injected) is not closed here - the caller owns it;
+    a client built internally is closed on exit.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        client: Any,
+        connect_timeout: float,
+        total_timeout: float,
+        max_bytes: int,
+    ) -> None:
+        self._url = url
+        self._client = client
+        self._connect_timeout = connect_timeout
+        self._total_timeout = total_timeout
+        self._max_bytes = max_bytes
+        self._owned: Any = None
+
+    def __enter__(self) -> Any:
+        httpx = _httpx()
+        timeout = httpx.Timeout(self._total_timeout, connect=self._connect_timeout)
+        if self._client is None:
+            client = httpx.Client(timeout=timeout, follow_redirects=False)
+            self._owned = client
+        else:
+            client = self._client
+
+        try:
+            request = client.build_request("GET", self._url)
+            # ``follow_redirects=False`` is passed per request as well as on the
+            # constructed client, so an injected client cannot re-enable blind
+            # following: this path must fetch exactly what was signed.
+            response = client.send(request, stream=True, follow_redirects=False)
+            status = int(getattr(response, "status_code", 0))
+            if 300 <= status < 400:
+                location = response.headers.get("location")
+                _close_response(response)
+                if location:
+                    raise FetchFailedError("garage object redirected")
+                raise FetchFailedError("garage object redirected without a location")
+            if status < 200 or status >= 300:
+                _close_response(response)
+                raise FetchFailedError(f"garage object returned HTTP {status}")
+
+            declared = _declared_length(response)
+            if declared is not None and declared > self._max_bytes:
+                _close_response(response)
+                raise PayloadTooLargeError(
+                    f"source declares more than the {self._max_bytes} byte limit"
+                )
+            return response
+        except BaseException:
+            self._close_owned()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self._close_owned()
+        return False
+
+    def _close_owned(self) -> None:
+        if self._owned is not None:
+            try:
+                self._owned.close()
+            except Exception:  # pragma: no cover - best effort
+                pass
+            self._owned = None

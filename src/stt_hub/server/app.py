@@ -260,9 +260,19 @@ def _job_view(row: dict[str, Any], request: Request) -> dict[str, Any]:
     # A URL/garage source is described by identity, never by the URL itself:
     # a source URL can carry a presigned signature and is a secret.
     if row.get("source_type") == "garage":
+        # A Garage source is published as its identity and nothing else. The
+        # bucket and key are what the client itself supplied (an object it owns
+        # in a bucket it is allowed to use), while the presigned URL that will
+        # eventually authorise a read of that object is *never* part of a Job
+        # document: it is generated per submit and never stored.
         source["bucket"] = source_locator.get("bucket")
         source["key"] = source_locator.get("key")
         source["version_id"] = source_locator.get("version_id")
+        # ``bucket``/``key``/``version_id`` are the identity; ``type``,
+        # ``filename``, ``size_bytes`` and ``sha256`` are already set above.
+        # ``size_bytes``/``sha256`` stay ``None`` in the default passthrough mode,
+        # because the facade has genuinely never seen the bytes and a fabricated
+        # digest would be worse than an honest null (PRD section 4.1).
     elif row.get("source_type") == "url":
         source["host"] = source_locator.get("host")
 
@@ -430,9 +440,22 @@ class JobViewDeps:
     there is exactly one place a caller injects it and no path in this module
     hardcodes real resolution. ``None`` there - the production value - means the
     adapter's own ``socket.getaddrinfo`` resolver.
+
+    ``garage_presigner`` is the Garage object channel's equivalent seam: a
+    callable ``(bucket, key, expires_in, version_id) -> url``. It is ``None`` in
+    production, where ``intake`` builds the SigV4 presigner from settings, and a
+    fake in tests - which is what lets the whole Garage channel be tested without
+    a credential, without a signing implementation and without a network.
     """
 
-    __slots__ = ("settings", "database", "metrics", "storage_root", "source_client")
+    __slots__ = (
+        "settings",
+        "database",
+        "metrics",
+        "storage_root",
+        "source_client",
+        "garage_presigner",
+    )
 
     def __init__(self, settings: Settings, database: store.Database, metrics: Metrics):
         self.settings = settings
@@ -440,6 +463,7 @@ class JobViewDeps:
         self.metrics = metrics
         self.storage_root = settings.storage_dir
         self.source_client: Any = None
+        self.garage_presigner: Any = None
 
 
 # --------------------------------------------------------------------------- #
@@ -854,7 +878,27 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
         }
     )
 
-    ready = all(bool(check["ok"]) for check in checks)
+    # Garage is reported but does *not* gate readiness. A facade with no Garage
+    # configured is a perfectly healthy deployment that serves uploads and
+    # allowlisted URLs and answers 503 for object sources - failing /readyz would
+    # take a working facade out of a load balancer over an optional capability.
+    # The detail names which setting is missing and never a value, a bucket name
+    # or an endpoint host.
+    garage_configured = bool(deps.settings.garage_configured)
+    checks.append(
+        {
+            "check": "garage_config",
+            "ok": garage_configured,
+            "detail": f"garage source mode {deps.settings.garage_mode} is configured"
+            if garage_configured
+            else "garage source is not configured",
+        }
+    )
+
+    # ``garage_config`` is informational: see above.
+    ready = all(
+        bool(check["ok"]) for check in checks if check["check"] != "garage_config"
+    )
     return JSONResponse(
         status_code=200 if ready else 503,
         content={"ready": ready, "checks": checks},

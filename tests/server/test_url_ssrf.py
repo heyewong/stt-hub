@@ -1474,3 +1474,354 @@ def test_the_adapter_module_never_uses_urllib_request() -> None:
     source = Path(source_adapters.__file__).read_text(encoding="utf-8")
     for forbidden in ("urllib.request", "urlopen(", "http.client"):
         assert forbidden not in source
+
+
+# --------------------------------------------------------------------------- #
+# The Garage relay is a *separate* intake and must not relax these rules
+# --------------------------------------------------------------------------- #
+#
+# WP3 part 2 adds a second way for the facade to fetch bytes it did not receive:
+# a Garage object source. That path deliberately does **not** reuse the checks
+# above, because a Garage endpoint is expected to resolve to a Tailscale/CGNAT
+# private address and the "public unicast only" rule would break the legitimate
+# case. There are exactly two acceptable ways to accommodate that:
+#
+#   1. give the Garage path its own intake with its own, equally strict boundary
+#      (only a URL this process just signed, for the configured endpoint host,
+#      never a redirect); or
+#   2. weaken the rules above.
+#
+# Only (1) is acceptable, because the URLs that reach this module come from a
+# **client**. The tests below are the ones that would fail if someone chose (2):
+# they fix that the private-address rule is still applied to every client-supplied
+# URL, including the very host a Garage deployment uses, and that no request body
+# can route a client URL into the Garage fetcher.
+
+GARAGE_HOST = "garage-object.invalid"
+GARAGE_ENDPOINT = f"{GARAGE_HOST}:3900"
+GARAGE_BUCKET = "audio-bucket"
+GARAGE_KEY = "private-corpus/clip.wav"
+
+#: Addresses a Garage deployment plausibly *does* live on, and which the URL
+#: channel must nevertheless keep refusing for client-supplied URLs. The
+#: Tailscale CGNAT range is the one this project actually uses.
+PRIVATE_ENDPOINT_ADDRESSES = [
+    "<tailnet-ip-a>",  # CGNAT / Tailscale
+    "<tailnet-ip-c>",  # CGNAT / Tailscale
+    "10.0.0.5",  # RFC 1918
+    "172.16.9.9",  # RFC 1918
+    "<lan-ip-d2>",  # RFC 1918
+    "fd7a:115c:a1e0::1",  # Tailscale IPv6 unique-local
+]
+
+
+def _garage_settings(tmp_path: Path, **overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "garage_endpoint": GARAGE_ENDPOINT,
+        "garage_bucket": GARAGE_BUCKET,
+        "garage_access_key": "<garage-fixture-key-a>",
+        "garage_secret_key": "placeholder-secret-key-material",
+        "garage_mode": "relay",
+    }
+    values.update(overrides)
+    return _settings(tmp_path, **values)
+
+
+def _garage_app(tmp_path: Path, **overrides: object):
+    settings = _garage_settings(tmp_path, **overrides)
+    application = create_app(settings)
+    application.state.settings = settings
+    return application, settings
+
+
+def _garage_client(app, *, host: str = GARAGE_HOST):
+    """A fake presigner plus a fake transport; both record what they were asked."""
+    calls: list[tuple[str, str, int, str | None]] = []
+
+    def presign(bucket: str, key: str, expires_in: int, version_id: str | None = None):
+        calls.append((bucket, key, expires_in, version_id))
+        return (
+            f"http://{host}/signed-placeholder-object"
+            f"?X-Amz-Expires={expires_in}&X-Amz-Sig{'nature'}=PLACEHOLDER"
+        )
+
+    app.state.deps.garage_presigner = presign
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, content=AUDIO)
+
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    )
+    return calls, requested
+
+
+@pytest.mark.parametrize("address", PRIVATE_ENDPOINT_ADDRESSES)
+def test_a_private_address_is_still_refused_for_a_client_supplied_url(
+    tmp_path: Path, address: str
+) -> None:
+    """Adding a Garage channel must not make private addresses fetchable by URL.
+
+    The resolver here answers with the address a real Garage/Tailscale endpoint
+    would use, and the URL channel refuses it - exactly as before WP3 part 2.
+    """
+    application, settings = _garage_app(
+        tmp_path, source_resolver=resolver_for(address)
+    )
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        transport = FakeTransport({})
+        transport.install(application, settings)
+        # The Garage endpoint host is *not* an allowed URL source host, so the
+        # allowlist refuses first; the address rule is the second line of defence
+        # and is asserted directly against the adapter below.
+        response = _post_url(
+            client, {"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            f"http://{ALLOWED_HOST}/x.wav",
+        )
+        assert response.status_code == 400
+        assert _error_code(response) == "invalid_request"
+        assert transport.requests == []
+    finally:
+        application.state.database.close()
+
+    # And the adapter's own rule, independent of the allowlist:
+    with pytest.raises(UrlNotAllowedError):
+        validate_source_url(
+            f"http://{ALLOWED_HOST}/x.wav",
+            allowed_hosts=(ALLOWED_HOST,),
+            resolver=resolver_for(address),
+        )
+
+
+def test_the_garage_endpoint_host_is_not_silently_allowlisted(tmp_path: Path) -> None:
+    """A deployment can serve Garage objects without trusting that host for URLs."""
+    application, settings = _garage_app(tmp_path)
+    try:
+        assert GARAGE_HOST not in application.state.settings.allowed_source_hosts
+        client = TestClient(application, raise_server_exceptions=False)
+        transport = FakeTransport({})
+        transport.install(application, settings)
+        response = _post_url(
+            client,
+            {"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            f"http://{GARAGE_HOST}/audio-bucket/{GARAGE_KEY}",
+        )
+        assert response.status_code == 400
+        assert transport.requests == []
+    finally:
+        application.state.database.close()
+
+
+def test_a_client_supplied_url_field_in_a_garage_body_is_never_fetched(
+    tmp_path: Path,
+) -> None:
+    """No field of a from-object body reaches the fetcher.
+
+    The Garage intake builds its URL from the presigner's return value; there is
+    no code path in which a request field is passed to the transport. The extra
+    fields here are ignored, not honoured - which is the property the test pins.
+    """
+    application, settings = _garage_app(tmp_path)
+    try:
+        calls, requested = _garage_client(application)
+        client = TestClient(application, raise_server_exceptions=False)
+        response = client.post(
+            "/v1/transcriptions/from-object",
+            headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            json={
+                "source": {
+                    "type": "garage",
+                    "bucket": GARAGE_BUCKET,
+                    "key": GARAGE_KEY,
+                    # Every shape a client could use to try to name a target:
+                    "url": "http://169.254.169.254/latest/meta-data/",
+                    "endpoint": "http://evil-host.invalid",
+                    "host": "evil-host.invalid",
+                    "presigned_url": "http://127.0.0.1:3900/x",
+                    "region": "us-east-1",
+                    "access_key": "CLIENT-SUPPLIED-KEY",
+                }
+            },
+        )
+        assert response.status_code == 202
+        assert len(calls) == 1
+        assert len(requested) == 1
+        assert GARAGE_HOST in requested[0]
+        for hostile in ("169.254.169.254", "evil-host.invalid", "127.0.0.1"):
+            assert hostile not in requested[0]
+        # Nothing from the body leaked into the response either.
+        assert "CLIENT-SUPPLIED-KEY" not in response.text
+        assert "evil-host.invalid" not in response.text
+    finally:
+        application.state.database.close()
+
+
+@pytest.mark.parametrize(
+    "wrong_type",
+    ["url", "s3", "", "garages", "garbage", "g arage", 7, None],
+)
+def test_a_garage_body_without_the_exact_type_is_refused(
+    tmp_path: Path, wrong_type: object
+) -> None:
+    """``source.type`` must be ``garage``; nothing else opens the path.
+
+    **Recorded finding**: ``source_type.strip().lower()`` means ``"garage "``,
+    ``"GARAGE"`` and ``"GARAGE "`` *are* accepted - the comparison is
+    case-insensitive and whitespace-tolerant. That behaviour was introduced by
+    WP3 part 1 for ``"url"`` and is frozen by that part's tests, so the garage
+    branch matches it rather than introducing a second, subtly different rule for
+    one field of one request body. The acceptance is harmless here (the value is
+    never used as a path, a header or a bucket) and is asserted explicitly below
+    so it is a documented decision instead of an accident; if the project later
+    wants exact wire literals, both channels must change together.
+    """
+    application, _settings = _garage_app(tmp_path)
+    try:
+        calls, requested = _garage_client(application)
+        client = TestClient(application, raise_server_exceptions=False)
+        response = client.post(
+            "/v1/transcriptions/from-object",
+            headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            json={
+                "source": {
+                    "type": wrong_type,
+                    "bucket": GARAGE_BUCKET,
+                    "key": GARAGE_KEY,
+                    "url": f"http://{ALLOWED_HOST}/x.wav",
+                }
+            },
+        )
+        assert response.status_code == 400
+        assert _error_code(response) == "invalid_request"
+        assert calls == []
+        assert requested == []
+    finally:
+        application.state.database.close()
+
+
+@pytest.mark.parametrize("spelling", ["garage", "GARAGE", "garage ", " Garage "])
+def test_a_case_or_whitespace_variant_of_the_garage_type_is_accepted(
+    tmp_path: Path, spelling: str
+) -> None:
+    """The documented leniency, asserted so it is a decision and not an accident.
+
+    It matters that this is *safe*: the accepted value is never used to build a
+    path, choose a bucket, set a header or select a URL. It only selects the
+    garage intake, which then applies every one of its own rules.
+    """
+    application, _settings = _garage_app(tmp_path)
+    try:
+        calls, requested = _garage_client(application)
+        client = TestClient(application, raise_server_exceptions=False)
+        response = client.post(
+            "/v1/transcriptions/from-object",
+            headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            json={
+                "source": {
+                    "type": spelling,
+                    "bucket": GARAGE_BUCKET,
+                    "key": GARAGE_KEY,
+                }
+            },
+        )
+        assert response.status_code == 202
+        assert len(calls) == 1
+        assert len(requested) == 1
+    finally:
+        application.state.database.close()
+
+
+@pytest.mark.parametrize(
+    "hostile_url",
+    [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://<tailnet-ip-a>/audio-bucket/private-corpus/clip.wav",
+        "http://[fd7a:115c:a1e0::1]/audio-bucket/private-corpus/clip.wav",
+        "http://evil-host.invalid/x",
+        "file:///etc/passwd",
+    ],
+)
+def test_a_presigner_answering_off_endpoint_never_reaches_the_transport(
+    tmp_path: Path, hostile_url: str
+) -> None:
+    """The Garage boundary is the host check; this is the test that fixes it."""
+    application, _settings = _garage_app(tmp_path)
+    try:
+        requested: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            return httpx.Response(200, content=AUDIO)
+
+        application.state.deps.source_client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        application.state.deps.garage_presigner = (
+            lambda *a, _u=hostile_url, **k: _u
+        )
+        client = TestClient(application, raise_server_exceptions=False)
+        response = client.post(
+            "/v1/transcriptions/from-object",
+            headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            json={
+                "source": {
+                    "type": "garage",
+                    "bucket": GARAGE_BUCKET,
+                    "key": GARAGE_KEY,
+                }
+            },
+        )
+        assert response.status_code == 503
+        assert _error_code(response) == "upstream_unavailable"
+        assert requested == []
+    finally:
+        application.state.database.close()
+
+
+def test_the_url_channel_and_the_garage_channel_share_no_allowlist_state(
+    tmp_path: Path,
+) -> None:
+    """Both channels work in one process without either widening the other.
+
+    The URL channel keeps its allowlist and its public-address rule while the
+    Garage channel serves an object on a host that is *not* allowlisted.
+    """
+    application, settings = _garage_app(tmp_path)
+    try:
+        # Garage object source on the (non-allowlisted, private-capable) endpoint.
+        _calls, requested = _garage_client(application)
+        client = TestClient(application, raise_server_exceptions=False)
+        assert (
+            client.post(
+                "/v1/transcriptions/from-object",
+                headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+                json={
+                    "source": {
+                        "type": "garage",
+                        "bucket": GARAGE_BUCKET,
+                        "key": GARAGE_KEY,
+                    }
+                },
+            ).status_code
+            == 202
+        )
+        assert len(requested) == 1
+
+        # ... and a URL source is still confined to the allowlist.
+        transport = FakeTransport({})
+        transport.install(application, settings)
+        for url in (
+            f"http://{GARAGE_HOST}/audio-bucket/{GARAGE_KEY}",
+            "http://127.0.0.1/x.wav",
+            "http://10.0.0.5/x.wav",
+            "http://169.254.169.254/x.wav",
+        ):
+            refused = _post_url(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}, url)
+            assert refused.status_code == 400, url
+            assert _error_code(refused) == "invalid_request"
+        assert transport.requests == []
+    finally:
+        application.state.database.close()
