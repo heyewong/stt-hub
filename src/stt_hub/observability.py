@@ -25,7 +25,7 @@ import logging
 import math
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, ClassVar, Iterable, Mapping, Sequence
 
 __all__ = [
     "CONTENT_TYPE",
@@ -118,9 +118,17 @@ def status_class(status_code: int) -> str:
 class Metrics:
     """Process-local counters and one duration histogram.
 
-    Thread-safe: HTTP handlers run in AnyIO worker threads and the (future)
-    dispatcher runs in its own thread, so every mutation holds the registry
-    lock. The lock is never held while doing I/O or while waiting on the store.
+    Thread-safe: HTTP handlers run in AnyIO worker threads and the dispatcher
+    runs in its own thread, so every mutation holds the registry lock. The lock
+    is never held while doing I/O or while waiting on the store.
+
+    Besides the HTTP series, WP5 publishes the dispatcher/outbox/reconcile
+    counters PRD section 8 asks for. They are **counters of decisions**, never of
+    job identities: no label anywhere carries a job id, an upstream request id, a
+    URL or a path, so cardinality stays bounded and nothing secret can be read out
+    of ``/metrics`` (A15). The counter names are the ones the dispatcher and
+    reconciler call by attribute, which keeps the call sites free of string
+    literals that could drift from the renderer below.
     """
 
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -130,6 +138,97 @@ class Metrics:
     duration_buckets: dict[tuple[str, str, float], int] = field(
         default_factory=dict, repr=False
     )
+    #: Dispatcher/outbox/reconcile counters (WP5). Initialised to zero so a
+    #: ``/metrics`` scrape before the first pass shows a real zero rather than an
+    #: absent series - "nothing dispatched yet" is a fact an operator wants.
+    dispatcher_submitted: int = 0
+    dispatcher_retried: int = 0
+    dispatcher_failed: int = 0
+    dispatcher_uncertain: int = 0
+    dispatcher_attempts_exhausted: int = 0
+    dispatcher_recovered: int = 0
+    dispatcher_ack_late: int = 0
+    outbox_retired: int = 0
+    outbox_raced: int = 0
+    outbox_claimed: int = 0
+    reconcile_processing: int = 0
+    reconcile_completed: int = 0
+    reconcile_upstream_failed: int = 0
+    reconcile_upstream_unknown: int = 0
+    reconcile_unknown: int = 0
+    reconcile_unextinguished: int = 0
+    reconcile_uncertain_failed: int = 0
+    reconcile_result_missing: int = 0
+    reconcile_result_error: int = 0
+    reconcile_result_invalid: int = 0
+    reconcile_result_not_stored: int = 0
+    reconcile_result_pending: int = 0
+    reconcile_status_error: int = 0
+    reconcile_both_missing: int = 0
+    reconcile_rescheduled: int = 0
+    reconcile_requeued: int = 0
+    reconcile_late: int = 0
+    reconcile_completed_late: int = 0
+
+    #: Counter names the dispatcher/reconciler may call, in the order they are
+    #: rendered. Keeping the list here (rather than discovering names with
+    #: ``dir()``) means a typo in a call site is a silently-ignored no-op *and*
+    #: a visible gap in ``/metrics``; a test asserts every name below is a real
+    #: attribute.
+    DISPATCH_COUNTERS: ClassVar[tuple[str, ...]] = (
+        "dispatcher_submitted",
+        "dispatcher_retried",
+        "dispatcher_failed",
+        "dispatcher_uncertain",
+        "dispatcher_attempts_exhausted",
+        "dispatcher_recovered",
+        "dispatcher_ack_late",
+        "outbox_retired",
+        "outbox_raced",
+        "reconcile_processing",
+        "reconcile_completed",
+        "reconcile_upstream_failed",
+        "reconcile_upstream_unknown",
+        "reconcile_unextinguished",
+        "reconcile_uncertain_failed",
+        "reconcile_result_missing",
+        "reconcile_result_error",
+        "reconcile_result_invalid",
+        "reconcile_result_not_stored",
+        "reconcile_result_pending",
+        "reconcile_status_error",
+        "reconcile_both_missing",
+        "reconcile_rescheduled",
+        "reconcile_requeued",
+        "reconcile_late",
+        "reconcile_completed_late",
+    )
+
+    # -- dispatcher / outbox / reconcile ------------------------------------ #
+
+    def bump(self, name: str, amount: int = 1) -> None:
+        """Increment one dispatcher/outbox/reconcile counter.
+
+        An unknown name is ignored rather than creating a new series: a
+        dynamically-named counter would be an unbounded label by another route,
+        and the dispatcher must never be able to widen the metric surface by
+        accident.
+        """
+        if name not in self.DISPATCH_COUNTERS:
+            return
+        try:
+            value = int(amount)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return
+        if value == 0:
+            return
+        with self._lock:
+            setattr(self, name, getattr(self, name) + value)
+
+    def dispatch_snapshot(self) -> dict[str, int]:
+        """Copy of the dispatcher/outbox/reconcile counters."""
+        with self._lock:
+            return {name: int(getattr(self, name)) for name in self.DISPATCH_COUNTERS}
 
     # -- http --------------------------------------------------------------- #
 
@@ -231,6 +330,22 @@ def render_prometheus(
             lines.append(
                 f"jobs_by_status{_format_labels([('status', status)])} {int(count)}"
             )
+
+    # Dispatcher/outbox/reconcile counters (PRD section 8). A single counter
+    # family with the decision name as the label, rather than a family per
+    # decision: the names are a closed set (``Metrics.DISPATCH_COUNTERS``), so
+    # cardinality is bounded by the code, not by traffic, and one
+    # ``sum by (event)`` query answers "what is the dispatcher doing".
+    lines.append(
+        "# HELP stt_hub_dispatcher_events_total Dispatcher, outbox and reconcile "
+        "decisions by event."
+    )
+    lines.append("# TYPE stt_hub_dispatcher_events_total counter")
+    for name, count in sorted(metrics.dispatch_snapshot().items()):
+        lines.append(
+            f"stt_hub_dispatcher_events_total"
+            f"{_format_labels([('event', name)])} {int(count)}"
+        )
 
     lines.append("# HELP storage_bytes Bytes used by the facade storage root.")
     lines.append("# TYPE storage_bytes gauge")

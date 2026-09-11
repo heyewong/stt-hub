@@ -47,8 +47,9 @@ import re
 import secrets
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, AsyncIterator, Callable, Iterator, Sequence
 
 from fastapi import FastAPI, Request
 from fastapi.param_functions import Depends
@@ -467,6 +468,10 @@ class JobViewDeps:
         "source_client",
         "garage_presigner",
         "nyralei_client",
+        "dispatcher",
+        "result_recorder",
+        "dispatcher_error",
+        "dispatcher_enabled",
     )
 
     def __init__(self, settings: Settings, database: store.Database, metrics: Metrics):
@@ -477,6 +482,23 @@ class JobViewDeps:
         self.source_client: Any = None
         self.garage_presigner: Any = None
         self.nyralei_client: Any = None
+        #: The process's single dispatcher, when one was started (WP5). ``None``
+        #: means "this application does not dispatch" - the default for tests and
+        #: for an embedded/CLI use of the app - and ``/readyz`` then reports the
+        #: dispatcher check as unavailable rather than claiming a healthy loop
+        #: that does not exist.
+        self.dispatcher: Any = None
+        #: Result normalization seam (WP6). WP5 does not normalize results, so a
+        #: dispatcher built by this module without an injected recorder refuses to
+        #: mark jobs completed - see ``reconciler._no_recorder``.
+        self.result_recorder: Any = None
+        #: Why the dispatcher is not running, when it was asked to run and could
+        #: not. A fixed token; never an exception message.
+        self.dispatcher_error: str | None = None
+        #: Whether ``create_app`` was asked to run a dispatcher. Read by
+        #: ``/readyz`` so "not enabled" (informational) is distinguishable from
+        #: "enabled but not running" (a real readiness failure).
+        self.dispatcher_enabled = False
 
     def build_nyralei_client(self) -> Any:
         """Construct the production Nyralei client from settings.
@@ -496,6 +518,34 @@ class JobViewDeps:
             token=self.settings.nyralei_token,
             version=self.settings.nyralei_version,
             read_timeout=self.settings.nyralei_timeout_seconds,
+        )
+
+    def build_dispatcher(self) -> Any:
+        """Construct the process's single dispatcher from the shared seams.
+
+        The dispatcher reuses ``self.nyralei_client`` - the *same* object the
+        readiness probe and the routes use - so one process talks to the upstream
+        through exactly one connection pool and one configuration. Building a
+        second client here is the failure mode this method exists to make
+        impossible.
+
+        ``result_recorder`` is the WP6 seam. When it is ``None`` the reconciler
+        refuses to mark a job completed from an upstream document nobody stored,
+        which is the honest behaviour for a facade whose normalizer is not wired
+        yet: a job that keeps reconciling is recoverable, a job that says
+        ``completed`` with a missing artifact is not.
+        """
+        from stt_hub.dispatcher import Dispatcher
+
+        if self.nyralei_client is None:
+            return None
+        return Dispatcher(
+            database=self.database,
+            client=self.nyralei_client,
+            settings=self.settings,
+            result_recorder=self.result_recorder,
+            metrics=self.metrics,
+            garage_presigner=self.garage_presigner,
         )
 
 
@@ -523,7 +573,13 @@ def _jobs_by_status(database: store.Database) -> dict[str, int] | None:
         return None
 
 
-def create_app(settings: Settings, *, nyralei_client: Any = None) -> FastAPI:
+def create_app(
+    settings: Settings,
+    *,
+    nyralei_client: Any = None,
+    run_dispatcher: bool = False,
+    result_recorder: Any = None,
+) -> FastAPI:
     """Build the facade application from an explicit :class:`Settings`.
 
     The environment is *not* read here: a caller (production entrypoint or a
@@ -534,12 +590,29 @@ def create_app(settings: Settings, *, nyralei_client: Any = None) -> FastAPI:
     ``nyralei_client`` is the upstream seam (WP4). When it is omitted the client
     is built from settings - so production and the default test path share one
     construction rule - and an injected value replaces it wholesale. WP5's
-    dispatcher must take the dispatcher-facing client from
+    dispatcher takes the dispatcher-facing client from
     ``app.state.deps.nyralei_client`` rather than building its own, which is why
     the instance is held in exactly one place. Passing ``nyralei_client`` is the
     only supported way for a test to reach the upstream channel without a
     network: a client built over ``httpx.MockTransport`` or over the fake
     upstream server in ``tests/fakes/fake_nyralei.py``.
+
+    ``run_dispatcher`` (WP5) decides whether the application starts the
+    single active dispatcher on lifespan startup. It defaults to **False** so
+    that building an application never starts a background thread implicitly:
+    the production entrypoint opts in, and a test that wants dispatch drives
+    ``app.state.deps.dispatcher.run_once()`` itself - deterministic, no sleeps,
+    no ordering races between a background loop and the test's own store writes.
+    When it is True the lifespan starts the dispatcher after start-up recovery
+    and stops it on shutdown; a failure to acquire the single-active-dispatcher
+    lock is recorded in ``deps.dispatcher_error`` and surfaces through
+    ``/readyz`` rather than killing the HTTP layer (a facade that can still
+    answer reads and accept jobs while a human fixes the duplicate process is
+    more useful than one that refuses to boot).
+
+    ``result_recorder`` is the WP6 result seam, passed through to the
+    dispatcher. ``None`` means "not wired yet": see
+    :meth:`JobViewDeps.build_dispatcher`.
     """
     if not isinstance(settings, Settings):  # pragma: no cover - defensive
         raise TypeError("create_app requires a Settings instance")
@@ -550,19 +623,45 @@ def create_app(settings: Settings, *, nyralei_client: Any = None) -> FastAPI:
 
     metrics = Metrics()
     deps = JobViewDeps(settings, database, metrics)
+    deps.result_recorder = result_recorder
+    deps.dispatcher_enabled = bool(run_dispatcher)
     deps.nyralei_client = (
         nyralei_client if nyralei_client is not None else deps.build_nyralei_client()
     )
+
+    @asynccontextmanager
+    async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
+        """Own the dispatcher's lifetime: start after boot, stop on shutdown.
+
+        The dispatcher is a blocking loop, so it runs in its own thread rather
+        than on the event loop - a loop that polls SQLite and blocks on HTTP
+        would stall every request. Starting it here (rather than in
+        ``create_app``) is what makes the application object safe to construct in
+        a test or a CLI without spawning anything.
+        """
+        started = _start_dispatcher(deps, enabled=run_dispatcher)
+        try:
+            yield
+        finally:
+            if started is not None:
+                started.stop()
+            database.close()
 
     app = FastAPI(
         title="stt-hub facade",
         version="1.0.0",
         docs_url=None,
         redoc_url=None,
+        lifespan=_lifespan,
     )
     app.state.deps = deps
     app.state.settings = settings
     app.state.database = database
+    # An eager dispatcher is exposed on the state even when the lifespan has not
+    # run yet (``TestClient`` without a context manager, for instance), so a test
+    # always has one object to call ``run_once`` on.
+    if not run_dispatcher:
+        deps.dispatcher = _build_dispatcher_safely(deps)
 
     install_error_handlers(app)
 
@@ -835,6 +934,99 @@ def create_app(settings: Settings, *, nyralei_client: Any = None) -> FastAPI:
     return app
 
 
+def _build_dispatcher_safely(deps: JobViewDeps) -> Any:
+    """Build the dispatcher, or return ``None`` when the upstream is unconfigured.
+
+    Construction is inert (no thread, no socket), so this can run at
+    ``create_app`` time for every application, including the ones a test builds
+    purely to exercise the HTTP layer. A failure is recorded as a fixed token in
+    ``deps.dispatcher_error`` and never propagated: an application that cannot
+    dispatch can still serve reads, and failing construction would turn a
+    dispatcher problem into a boot failure.
+    """
+    try:
+        return deps.build_dispatcher()
+    except Exception as exc:  # pragma: no cover - construction is inert
+        deps.dispatcher_error = type(exc).__name__
+        return None
+
+
+def _start_dispatcher(deps: JobViewDeps, *, enabled: bool) -> Any:
+    """Start the single active dispatcher for this application, if enabled.
+
+    Returns the started dispatcher (so the lifespan can stop it) or ``None``.
+    When ``enabled`` is false, or no upstream client is configured, the
+    dispatcher is simply not started - a facade with no execution plane has
+    nothing to dispatch to, and ``/readyz`` already fails for that reason.
+
+    A failure to start (most importantly :class:`AlreadyRunningError`, which
+    means a second dispatcher already holds the process lock) is recorded in
+    ``deps.dispatcher_error`` and reported by ``/readyz``. It is deliberately not
+    fatal to the HTTP layer: refusing to serve reads and rejects is a worse
+    outcome than serving them while loudly reporting that dispatching is off.
+    """
+    deps.dispatcher_error = None
+    if not enabled:
+        if deps.dispatcher is None:
+            deps.dispatcher = _build_dispatcher_safely(deps)
+        return None
+    dispatcher = deps.dispatcher or _build_dispatcher_safely(deps)
+    if dispatcher is None:
+        return None
+    try:
+        dispatcher.start(background=True)
+    except Exception as exc:
+        deps.dispatcher_error = type(exc).__name__
+        return None
+    deps.dispatcher = dispatcher
+    return dispatcher
+
+
+def _dispatcher_check(deps: JobViewDeps, *, enabled: bool) -> dict[str, Any]:
+    """``/readyz`` view of the dispatcher (PRD section 8).
+
+    Three states, each with a safe fixed detail vocabulary:
+
+    * no dispatcher was requested for this application -> informational, does
+      **not** gate readiness. This is the test/e2e shape and also a legitimate
+      embedded shape; failing readiness for it would take a facade that is
+      explicitly not dispatching out of rotation.
+    * a dispatcher was requested and is running -> healthy;
+    * a dispatcher was requested and is not running -> **gates** readiness, and
+      the detail names the failure class (``AlreadyRunningError`` and friends)
+      but never a message, a path or a job id.
+    """
+    if not enabled:
+        # This application was never asked to dispatch. That is a legitimate
+        # shape (a test, a CLI, an embedded app serving reads), so the check is
+        # informational and does not gate readiness: failing it would take a
+        # facade that is explicitly not dispatching out of rotation.
+        return {
+            "check": "dispatcher",
+            "ok": True,
+            "informational": True,
+            "detail": "dispatcher is not enabled for this application",
+        }
+    if deps.dispatcher_error:
+        return {
+            "check": "dispatcher",
+            "ok": False,
+            "detail": f"dispatcher failed to start ({deps.dispatcher_error})",
+        }
+    dispatcher = deps.dispatcher
+    if dispatcher is not None and bool(getattr(dispatcher, "running", False)):
+        return {
+            "check": "dispatcher",
+            "ok": True,
+            "detail": "dispatcher is running",
+        }
+    return {
+        "check": "dispatcher",
+        "ok": False,
+        "detail": "dispatcher is not running",
+    }
+
+
 def _resolve_route_template(request: Request) -> str:
     """Template path for the request, resolved *before* routing runs.
 
@@ -938,6 +1130,14 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
 
     checks.append(_nyralei_reachability_check(deps, configured=configured))
 
+    # The dispatcher (WP5). Reported in its own check so an operator can tell
+    # "this facade does not dispatch" (informational) from "this facade was
+    # supposed to dispatch and is not" (a refusal). See
+    # ``_dispatcher_check`` for the three states.
+    checks.append(
+        _dispatcher_check(deps, enabled=bool(deps.dispatcher_enabled))
+    )
+
     # Garage is reported but does *not* gate readiness. A facade with no Garage
     # configured is a perfectly healthy deployment that serves uploads and
     # allowlisted URLs and answers 503 for object sources - failing /readyz would
@@ -955,9 +1155,13 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
         }
     )
 
-    # ``garage_config`` is informational: see above.
+    # ``garage_config`` is informational: see above. ``dispatcher`` is only
+    # informational when this application was never asked to dispatch; once a
+    # dispatcher is enabled and not running, readiness must fail.
     ready = all(
-        bool(check["ok"]) for check in checks if check["check"] != "garage_config"
+        bool(check["ok"])
+        for check in checks
+        if check["check"] != "garage_config" and not check.get("informational")
     )
     return JSONResponse(
         status_code=200 if ready else 503,

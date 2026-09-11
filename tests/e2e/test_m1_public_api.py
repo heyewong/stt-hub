@@ -3008,12 +3008,16 @@ def test_readyz_is_200_when_everything_is_configured(app) -> None:
         "nyralei_config",
         "nyralei",
         "garage_config",
+        "dispatcher",
     }
     # ``garage_config`` is informational and must not make readiness depend on an
-    # optional capability; the other three are the real gates. See the dedicated
-    # Garage readiness tests below.
+    # optional capability; ``dispatcher`` is informational *only* when this
+    # application was never asked to dispatch (WP5). The remaining checks are the
+    # real gates. See the dedicated Garage and dispatcher readiness tests below.
     assert all(
-        check["ok"] for check in body["checks"] if check["check"] != "garage_config"
+        check["ok"]
+        for check in body["checks"]
+        if check["check"] != "garage_config" and not check.get("informational")
     )
 
 

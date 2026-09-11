@@ -35,6 +35,9 @@ __all__ = [
     "FALSE_VALUES",
     "MULTI_PROCESS_ENV_VARS",
     "DEFAULT_MODEL_NAME",
+    "DEFAULT_DISPATCH_MAX_ATTEMPTS",
+    "DEFAULT_RECONCILE_INTERVAL_SECONDS",
+    "DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS",
 ]
 
 
@@ -68,6 +71,22 @@ ENV_MAX_UPLOAD_BYTES = "STT_HUB_MAX_UPLOAD_BYTES"
 ENV_MAX_URL_BYTES = "STT_HUB_MAX_URL_BYTES"
 ENV_DISPATCH_INTERVAL_SECONDS = "STT_HUB_DISPATCH_INTERVAL_SECONDS"
 ENV_UNCERTAINTY_TTL_SECONDS = "STT_HUB_UNCERTAINTY_TTL_SECONDS"
+
+#: Not in the PRD section 9 list. WP5 (dispatcher/outbox/reconcile) needs three
+#: bounds the PRD describes behaviourally but names no variable for:
+#:
+#: * ``STT_HUB_DISPATCH_MAX_ATTEMPTS`` - PRD section 7 requires that a
+#:   provably-not-sent submit failure is retried, but "how often" is not stated.
+#: * ``STT_HUB_RECONCILE_INTERVAL_SECONDS`` - PRD sections 3 and 7 require a
+#:   ``reconcile_after`` deadline but name no polling cadence.
+#: * ``STT_HUB_OUTBOX_PROCESSING_STALE_SECONDS`` - PRD section 6 requires
+#:   start-up recovery of ``processing`` outbox items that are "超时" (timed
+#:   out) but names no threshold.
+#:
+#: All three additions are recorded in ``docs/evidence/m1/wp5.md``.
+ENV_DISPATCH_MAX_ATTEMPTS = "STT_HUB_DISPATCH_MAX_ATTEMPTS"
+ENV_RECONCILE_INTERVAL_SECONDS = "STT_HUB_RECONCILE_INTERVAL_SECONDS"
+ENV_OUTBOX_PROCESSING_STALE_SECONDS = "STT_HUB_OUTBOX_PROCESSING_STALE_SECONDS"
 ENV_INPUT_RETENTION_DAYS = "STT_HUB_INPUT_RETENTION_DAYS"
 ENV_RESULT_RETENTION_DAYS = "STT_HUB_RESULT_RETENTION_DAYS"
 ENV_ALLOWED_SOURCE_HOSTS = "STT_HUB_ALLOWED_SOURCE_HOSTS"
@@ -103,6 +122,27 @@ ENV_SOURCE_TIMEOUT_SECONDS = "STT_HUB_SOURCE_TIMEOUT_SECONDS"
 #: example in PRD section 4.1, so the documented Job shape is what an omitting
 #: client actually receives.
 DEFAULT_MODEL_NAME = "whisperx-large-v3"
+
+#: Default number of facade dispatch attempts before a provably-not-sent submit
+#: is declared failed. Five is the task-book default for WP5. The counter is
+#: ``jobs.dispatch_attempts`` (facade dispatches, per PRD section 4.2), and the
+#: bound only ever applies to the *safe* failure class
+#: (``NyraleiNotSentError``): an uncertain submit is never re-attempted at any
+#: attempt count, so this number can never cause a duplicate GPU job.
+DEFAULT_DISPATCH_MAX_ATTEMPTS = 5
+
+#: Default reconciliation polling interval, in seconds. Used as the base
+#: backoff between ``reconcile_after`` deadlines once a job is being
+#: reconciled (see ``reconciler.py`` for the growth rule) and as the idle sleep
+#: of the dispatcher loop when there is no outbox work.
+DEFAULT_RECONCILE_INTERVAL_SECONDS = 5.0
+
+#: Default age, in seconds, at which a ``processing`` outbox item is considered
+#: abandoned by a dead process and re-queued at start-up (PRD section 6:
+#: "进程启动扫描超时的 processing item"). An item younger than this is assumed
+#: to belong to a dispatcher that is still working, which matters because the
+#: recovery is not fenced: it must not steal work from a live single dispatcher.
+DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS = 60.0
 
 #: Default connect timeout for a URL source relay, in seconds. Deliberately
 #: short: a source host that cannot complete a TCP/TLS handshake in ten seconds
@@ -271,6 +311,16 @@ class Settings:
     max_url_bytes: int = 2_147_483_648
     dispatch_interval_seconds: float = 1.0
     uncertainty_ttl_seconds: float = 900.0
+    #: Facade dispatch attempts allowed for a provably-not-sent submit failure
+    #: before the job is marked `failed` (WP5; see
+    #: ``DEFAULT_DISPATCH_MAX_ATTEMPTS``).
+    dispatch_max_attempts: int = DEFAULT_DISPATCH_MAX_ATTEMPTS
+    #: Base reconciliation polling interval in seconds (WP5; see
+    #: ``DEFAULT_RECONCILE_INTERVAL_SECONDS``).
+    reconcile_interval_seconds: float = DEFAULT_RECONCILE_INTERVAL_SECONDS
+    #: Age at which a `processing` outbox item is recovered at start-up (WP5;
+    #: see ``DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS``).
+    outbox_processing_stale_seconds: float = DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS
     input_retention_days: int = 7
     result_retention_days: int = 30
     allowed_source_hosts: tuple[str, ...] = ()
@@ -381,6 +431,19 @@ class Settings:
             ),
             uncertainty_ttl_seconds=_positive_float(
                 env, ENV_UNCERTAINTY_TTL_SECONDS, default=900.0
+            ),
+            dispatch_max_attempts=_positive_int(
+                env, ENV_DISPATCH_MAX_ATTEMPTS, default=DEFAULT_DISPATCH_MAX_ATTEMPTS
+            ),
+            reconcile_interval_seconds=_positive_float(
+                env,
+                ENV_RECONCILE_INTERVAL_SECONDS,
+                default=DEFAULT_RECONCILE_INTERVAL_SECONDS,
+            ),
+            outbox_processing_stale_seconds=_positive_float(
+                env,
+                ENV_OUTBOX_PROCESSING_STALE_SECONDS,
+                default=DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS,
             ),
             input_retention_days=_positive_int(env, ENV_INPUT_RETENTION_DAYS, default=7),
             result_retention_days=_positive_int(env, ENV_RESULT_RETENTION_DAYS, default=30),

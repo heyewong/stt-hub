@@ -949,6 +949,48 @@ class Database:
                 counts[status] += count
         return counts
 
+    def list_dispatchable_jobs(
+        self, statuses: Sequence[str], limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Jobs in one of ``statuses``, ordered by ``(updated_at, id)``.
+
+        Added by WP5 for the reconciler's scan: it needs "every job that is
+        ``submitting`` or ``processing``", which neither ``get_job`` (one id) nor
+        ``list_jobs`` (client-scoped, cursor-paged, and requiring a ``client_id``)
+        can express. It reads the same ``jobs_dispatch`` index that M1-001
+        declares for ``(status, updated_at, id)``, so it adds an access path
+        rather than a new query shape - no schema change, no new column, no
+        worker/lease vocabulary, and no write.
+
+        Only the four status values in ``FACADE_STATES`` are accepted; anything
+        else is an :class:`InvalidInputError`, because a status predicate built
+        from an unchecked string is how a caller accidentally reads a set of jobs
+        it did not mean to. Like every other read it takes the store lock, so an
+        uncommitted job row is never handed out and no lock is held by the
+        *caller* afterwards: this method returns a plain list of materialised
+        rows.
+        """
+        wanted = list(statuses)
+        if not wanted:
+            raise InvalidInputError("at least one status is required")
+        for value in wanted:
+            if value not in FACADE_STATES:
+                raise InvalidInputError(f"unknown status filter: {value!r}")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise InvalidInputError("limit must be a positive integer")
+
+        placeholders = ",".join("?" for _ in wanted)
+
+        def work(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = connection.execute(
+                f"SELECT * FROM jobs WHERE status IN ({placeholders})"
+                " ORDER BY updated_at, id LIMIT ?",
+                (*wanted, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return self._read(work)
+
     def get_job_for_client(self, job_id: str, client_id: str) -> dict[str, Any] | None:
         """Owner-scoped read: another client's job is indistinguishable from a
         missing job (returns ``None``, never a partial/403 leak).
@@ -1099,14 +1141,21 @@ class Database:
         return self._write(work)
 
     def set_reconcile_after(self, job_id: str, ts: float | None) -> dict[str, Any]:
-        """Set the epoch-seconds reconciliation deadline."""
-        self._require_epoch(ts, "reconcile_after")
+        """Set the epoch-seconds reconciliation deadline, or clear it.
+
+        ``None`` clears the deadline, which is what a job leaving the
+        reconciliation set needs: returning a job to the submit path (WP5) must
+        stop the reconciler from re-selecting it, and a terminal job must not
+        carry a deadline it can never honour. The signature has always declared
+        ``float | None`` and the body has always written ``NULL`` for ``None``;
+        the validation below now matches both.
+        """
 
         def work(connection: sqlite3.Connection) -> dict[str, Any]:
             self._require_job(connection, job_id)
             connection.execute(
                 "UPDATE jobs SET reconcile_after=?, updated_at=? WHERE id=?",
-                (None if ts is None else float(ts), utc_now_iso(), job_id),
+                (None if ts is None else self._require_epoch(ts, "reconcile_after"), utc_now_iso(), job_id),
             )
             return self._job_row(connection, job_id)
 
