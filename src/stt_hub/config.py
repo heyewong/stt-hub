@@ -80,10 +80,28 @@ ENV_SINGLE_PROCESS = "STT_HUB_SINGLE_PROCESS"
 #: addition is recorded in ``docs/evidence/m1/wp2.md`` (WP2 part 2).
 ENV_DEFAULT_MODEL = "STT_HUB_DEFAULT_MODEL"
 
+#: Not in the PRD section 9 list: PRD section 9 requires an HTTP client that the
+#: source relay can control (timeouts, no automatic redirect following, a
+#: streamed body) but names no variable for the timeouts. Both are additions,
+#: recorded in ``docs/evidence/m1/wp3.md`` (WP3 part 1).
+ENV_SOURCE_CONNECT_TIMEOUT_SECONDS = "STT_HUB_SOURCE_CONNECT_TIMEOUT_SECONDS"
+ENV_SOURCE_TIMEOUT_SECONDS = "STT_HUB_SOURCE_TIMEOUT_SECONDS"
+
 #: Default ``model`` when a create request omits one. Matches the canonical
 #: example in PRD section 4.1, so the documented Job shape is what an omitting
 #: client actually receives.
 DEFAULT_MODEL_NAME = "whisperx-large-v3"
+
+#: Default connect timeout for a URL source relay, in seconds. Deliberately
+#: short: a source host that cannot complete a TCP/TLS handshake in ten seconds
+#: is not a source this facade should be waiting on before it has even started
+#: to receive bytes.
+DEFAULT_SOURCE_CONNECT_TIMEOUT_SECONDS = 10.0
+
+#: Default overall deadline for one URL relay, in seconds. Bounds the whole
+#: download (connect, headers and body), which is what keeps a deliberately slow
+#: origin from occupying a request thread indefinitely.
+DEFAULT_SOURCE_TIMEOUT_SECONDS = 120.0
 
 #: Secret-bearing fields. ``repr``/``redacted`` replace their value with a
 #: fingerprint; the plaintext is only reachable through the attribute itself.
@@ -195,6 +213,20 @@ class Settings:
     #: Default ``model`` for a create request that omits one (PRD 4.2 makes the
     #: field optional but names no default; see ``ENV_DEFAULT_MODEL``).
     default_model: str = DEFAULT_MODEL_NAME
+    #: HTTP connect timeout for the URL source relay (WP3 part 1).
+    source_connect_timeout_seconds: float = DEFAULT_SOURCE_CONNECT_TIMEOUT_SECONDS
+    #: Overall HTTP deadline for one URL source relay (WP3 part 1).
+    source_timeout_seconds: float = DEFAULT_SOURCE_TIMEOUT_SECONDS
+    #: Permanent seam: the callable that turns a host name into its addresses.
+    #: ``None`` means "use the process resolver" (``socket.getaddrinfo`` through
+    #: ``source_adapters._resolve_host_addresses``), which is the production
+    #: behaviour. The field exists so the app layer has an explicit injection
+    #: point for a test resolver: nothing in ``app.py``/``intake.py`` hardcodes
+    #: real resolution, and no test has to monkeypatch ``socket``. It is not a
+    #: deployment knob (there is no environment variable for it), it is compared
+    #: by identity in the dataclass like any other field, and it is excluded from
+    #: ``repr``/``redacted`` because a callable is not configuration.
+    source_resolver: Any = field(default=None, repr=False, compare=False)
 
     # -- construction ------------------------------------------------------- #
 
@@ -275,6 +307,12 @@ class Settings:
             garage_bucket=_optional(env, ENV_GARAGE_BUCKET),
             single_process=True,
             default_model=_optional(env, ENV_DEFAULT_MODEL) or DEFAULT_MODEL_NAME,
+            source_connect_timeout_seconds=_positive_float(
+                env, ENV_SOURCE_CONNECT_TIMEOUT_SECONDS, default=DEFAULT_SOURCE_CONNECT_TIMEOUT_SECONDS
+            ),
+            source_timeout_seconds=_positive_float(
+                env, ENV_SOURCE_TIMEOUT_SECONDS, default=DEFAULT_SOURCE_TIMEOUT_SECONDS
+            ),
         )
 
     # -- derived paths ------------------------------------------------------ #
@@ -322,6 +360,11 @@ class Settings:
                 )
             elif name in ("db_path", "storage_root"):
                 summary[name] = "configured" if getattr(self, name) else None
+            elif name == "source_resolver":
+                # A callable is not configuration an operator reads; report only
+                # whether the production resolver is in use (A15: no repr of a
+                # test object can leak into a log or ``/metrics``).
+                summary[name] = "default" if getattr(self, name) is None else "injected"
             else:
                 summary[name] = getattr(self, name)
         return summary

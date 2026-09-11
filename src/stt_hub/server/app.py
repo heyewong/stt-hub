@@ -7,21 +7,23 @@ Routes implemented here:
     GET  /metrics
     GET  /v1/transcriptions
     POST /v1/transcriptions
+    POST /v1/transcriptions/from-url
     GET  /v1/transcriptions/{job_id}
     POST /v1/transcriptions/{job_id}/cancel
     GET  /v1/transcriptions/{job_id}/result
     GET  /v1/transcriptions/{job_id}/artifact/{artifact}
     POST /v1/audio/transcriptions
 
-The two create routes are assembled in ``stt_hub.server.intake`` and included
+The create routes are assembled in ``stt_hub.server.intake`` and included
 here, so the application object still owns exactly one route table.
 
 Deliberately **not** implemented in this work package (see
-``docs/evidence/m1/wp2.md``): ``POST /v1/transcriptions/from-url``,
-``POST /v1/transcriptions/from-object``, the Nyralei client, the dispatcher,
-result normalization, cleanup and webhooks. There is no ``/internal/*`` route,
-no worker register/heartbeat/claim/lease/start/progress/complete/fail route, no
-worker token and no ``workers`` table anywhere in the facade.
+``docs/evidence/m1/wp3.md``): ``POST /v1/transcriptions/from-object`` (the
+Garage/presigned-passthrough channel, WP3 part 2), the Nyralei client, the
+dispatcher, result normalization, cleanup and webhooks. There is no
+``/internal/*`` route, no worker register/heartbeat/claim/lease/start/progress/
+complete/fail route, no worker token and no ``workers`` table anywhere in the
+facade.
 
 Non-negotiable invariants encoded here:
 
@@ -31,8 +33,10 @@ Non-negotiable invariants encoded here:
 * Result artifacts are addressed by *relative* paths inside the storage root.
   Traversal, absolute paths and symlink escapes are rejected before any file
   is opened.
-* Every store call is a short, self-contained transaction; no I/O and no
-  network call happens while a store transaction is open.
+* Every store call is a short, self-contained transaction; no file or network
+  I/O happens while a store transaction is open, and none happens while the
+  store lock is held. This binds the WP3 URL relay as much as the WP2 upload:
+  the download completes *before* ``create_job`` is called.
 """
 
 from __future__ import annotations
@@ -414,15 +418,28 @@ class JobViewDeps:
     Built once by :func:`create_app`. It is intentionally a plain object rather
     than module-level globals so that two applications with different settings
     can coexist in one test process.
+
+    ``source_client`` is the HTTP client the URL source relay uses. It is
+    ``None`` in production, where ``source_adapters`` builds a short-lived client
+    per fetch from the configured timeouts. Tests replace it with a client built
+    on an ``httpx.MockTransport``, which is what makes the entire SSRF suite run
+    without ever opening a socket.
+
+    Address resolution has no separate slot: it is read from
+    ``settings.source_resolver`` at the point of use (``intake._from_url``), so
+    there is exactly one place a caller injects it and no path in this module
+    hardcodes real resolution. ``None`` there - the production value - means the
+    adapter's own ``socket.getaddrinfo`` resolver.
     """
 
-    __slots__ = ("settings", "database", "metrics", "storage_root")
+    __slots__ = ("settings", "database", "metrics", "storage_root", "source_client")
 
     def __init__(self, settings: Settings, database: store.Database, metrics: Metrics):
         self.settings = settings
         self.database = database
         self.metrics = metrics
         self.storage_root = settings.storage_dir
+        self.source_client: Any = None
 
 
 # --------------------------------------------------------------------------- #

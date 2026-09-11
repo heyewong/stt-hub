@@ -14,6 +14,11 @@ Every literal in this module is a synthetic placeholder: tokens are short
 invented strings, hosts are ``.invalid`` names, locators are relative paths
 inside ``tmp_path``. No real token, host, presigned URL, audio filename or
 transcript text appears in this file or in its output (A15).
+The WP3 part adds ``POST /v1/transcriptions/from-url``: an allowlisted,
+SSRF-checked, redirected-and-re-validated **controlled relay** that stores the
+bytes itself and never hands the client's URL to the execution plane. Its HTTP
+transport is injected in tests (``httpx.MockTransport``), so no test here can
+reach the network either.
 """
 
 from __future__ import annotations
@@ -25,6 +30,8 @@ import logging
 import os
 import re
 from pathlib import Path
+
+import httpx
 
 import pytest
 from starlette.testclient import TestClient
@@ -57,13 +64,17 @@ CLIENT_BETA = "client-beta"
 #: (for example an internal worker endpoint) fails this test.
 #:
 #: WP2 part 2 adds the two create entry points (upload + OpenAI-compatible
-#: async); part 1's note that this exact set would have to be updated when they
-#: land is the maintenance point being exercised here.
+#: async); WP3 part 1 adds the URL source entry point. Part 1's note that this
+#: exact set would have to be updated when they land is the maintenance point
+#: being exercised here: any *other* new route (especially an internal one) still
+#: fails this assertion. ``POST /v1/transcriptions/from-object`` is WP3 part 2 and
+#: is deliberately absent.
 EXPECTED_PATHS: dict[str, set[str]] = {
     "/healthz": {"get"},
     "/readyz": {"get"},
     "/metrics": {"get"},
     "/v1/transcriptions": {"get", "post"},
+    "/v1/transcriptions/from-url": {"post"},
     "/v1/transcriptions/{job_id}": {"get"},
     "/v1/transcriptions/{job_id}/cancel": {"post"},
     "/v1/transcriptions/{job_id}/result": {"get"},
@@ -539,7 +550,7 @@ def test_every_facade_route_is_a_sync_endpoint(app) -> None:
         assert route.dependant is not None
         assert not inspect.iscoroutinefunction(route.dependant.call), route.path
         checked += 1
-    assert checked == 7, f"expected 7 /v1 routes, saw {checked}"
+    assert checked == 8, f"expected 8 /v1 routes, saw {checked}"
 
 
 def _assert_error_envelope(
@@ -1050,6 +1061,295 @@ def test_created_job_can_be_cancelled(
     response = client.post(f"/v1/transcriptions/{created['id']}/cancel", headers=alpha)
     assert response.status_code == 200
     assert response.json()["status"] == "cancelled"
+
+
+# --------------------------------------------------------------------------- #
+# Create from a URL source: controlled relay (WP3 part 1, PRD section 4.2)
+# --------------------------------------------------------------------------- #
+#
+# The relay's HTTP transport is injected in every test below *and* the address
+# resolver is injected through settings, so this file cannot reach the network
+# either - including name resolution, which ``tests/conftest.py`` blocks for the
+# whole suite. ``URL_HOST`` is a reserved ``.invalid`` name (RFC 2606/6761) that
+# can never resolve; ``_url_resolver`` is what answers for it. A request the mock
+# does not know about fails loudly instead of escaping to the internet.
+
+#: A URL source body, matching PRD section 4.2.
+URL_HOST = "audio-source.invalid"
+
+#: Deterministic stand-in for ``socket.getaddrinfo``: public addresses by
+#: construction, no socket, no network.
+URL_RESOLVED_ADDRESSES = ("93.184.216.34", "2606:4700::1111")
+
+
+def _url_resolver(_host: str) -> tuple[str, ...]:
+    return URL_RESOLVED_ADDRESSES
+
+
+def _url_settings(tmp_path: Path, **overrides: object) -> Settings:
+    return _make_settings(
+        tmp_path,
+        allowed_source_hosts=(URL_HOST,),
+        source_resolver=_url_resolver,
+        **overrides,
+    )
+
+
+def _url_app(tmp_path: Path, **overrides: object):
+    settings = _url_settings(tmp_path, **overrides)
+    application = create_app(settings)
+    application.state.settings = settings
+    return application, settings
+
+
+def _mock_source(app, payload: bytes = UPLOAD_BYTES, *, status: int = 200, routes=None):
+    """Install a mocked HTTP transport answering ``routes`` (or one URL)."""
+    table = dict(routes or {f"http://{URL_HOST}/clip.wav": (status, payload)})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        entry = table.get(str(request.url))
+        if entry is None:
+            raise AssertionError(f"unexpected source request to {str(request.url)!r}")
+        code, body = entry
+        return httpx.Response(code, content=body)
+
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    )
+    return table
+
+
+def _post_from_url(
+    client: TestClient,
+    headers: dict[str, str],
+    url: str | None = None,
+    *,
+    key: str | None = None,
+    **fields: object,
+):
+    request_headers = dict(headers)
+    if key is not None:
+        request_headers["Idempotency-Key"] = key
+    body: dict[str, object] = {
+        "source": {"type": "url", "url": url or f"http://{URL_HOST}/clip.wav"}
+    }
+    body.update(fields)
+    return client.post("/v1/transcriptions/from-url", headers=request_headers, json=body)
+
+
+def test_from_url_returns_202_with_a_queued_job_and_no_url(tmp_path: Path) -> None:
+    application, settings = _url_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _mock_source(application)
+        response = _post_from_url(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"})
+
+        assert response.status_code == 202
+        body = response.json()
+        assert body["object"] == "transcription"
+        assert body["status"] == "queued"
+        assert body["progress"] == 0.0
+        assert body["source"] == {
+            "type": "url",
+            "filename": "clip.wav",
+            "size_bytes": len(UPLOAD_BYTES),
+            "sha256": hashlib.sha256(UPLOAD_BYTES).hexdigest(),
+            "host": URL_HOST,
+        }
+        # Nothing that could authorise a fetch is echoed back.
+        assert "url" not in body["source"]
+        assert "http://" not in response.text
+        assert body["upstream"] == {"provider": "nyralei", "request_id": None}
+        assert body["dispatch_attempts"] == 0
+
+        # The bytes really are on disk, under a facade-generated path.
+        stored = settings.storage_dir / "inputs" / body["id"] / "source.wav"
+        assert stored.read_bytes() == UPLOAD_BYTES
+        assert application.state.database.list_outbox(body["id"])[0]["status"] == "pending"
+    finally:
+        application.state.database.close()
+
+
+def test_from_url_replays_the_same_job_for_the_same_key(tmp_path: Path) -> None:
+    application, settings = _url_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        table = _mock_source(application)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+
+        first = _post_from_url(client, headers, key="url-key-1")
+        second = _post_from_url(client, headers, key="url-key-1")
+        assert first.status_code == second.status_code == 202
+        assert first.json()["id"] == second.json()["id"]
+        # A replay stores nothing new: one job, one input file, one outbox row.
+        stored = [p for p in (settings.storage_dir / "inputs").rglob("*") if p.is_file()]
+        assert len(stored) == 1
+        assert application.state.database.list_outbox(first.json()["id"])
+        assert len(application.state.database.list_outbox()) == 1
+        assert table  # the mocked route table was used
+    finally:
+        application.state.database.close()
+
+
+def test_from_url_with_the_same_key_and_a_different_url_is_409(tmp_path: Path) -> None:
+    application, _settings = _url_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        routes = {}
+        for name in ("first.wav", "second.wav"):
+            routes[f"http://{URL_HOST}/{name}"] = (200, UPLOAD_BYTES)
+        _mock_source(application, routes=routes)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+
+        accepted = _post_from_url(client, headers, f"http://{URL_HOST}/first.wav", key="k")
+        assert accepted.status_code == 202
+        conflict = _post_from_url(client, headers, f"http://{URL_HOST}/second.wav", key="k")
+        _assert_error_envelope(conflict, code="idempotency_conflict", status=409, retryable=False)
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert [job["id"] for job in jobs] == [accepted.json()["id"]]
+    finally:
+        application.state.database.close()
+
+
+@pytest.mark.parametrize(
+    "url,expected_code,expected_status",
+    [
+        ("ftp://audio-source.invalid/a.wav", "invalid_request", 400),
+        ("http://127.0.0.1/a.wav", "invalid_request", 400),
+        ("http://evil-host.invalid/a.wav", "invalid_request", 400),
+        ("http://user:secret@audio-source.invalid/a.wav", "invalid_request", 400),
+        ("http://" + "a" * 3000, "invalid_request", 400),
+    ],
+)
+def test_from_url_error_matrix_uses_the_unified_envelope(
+    tmp_path: Path, url: str, expected_code: str, expected_status: int
+) -> None:
+    application, _settings = _url_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        _mock_source(application)
+        response = _post_from_url(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}, url)
+        _assert_error_envelope(
+            response, code=expected_code, status=expected_status, retryable=False
+        )
+        assert "secret" not in response.text
+    finally:
+        application.state.database.close()
+
+
+def test_from_url_refusals_all_use_one_envelope(tmp_path: Path) -> None:
+    """Every documented from-url failure mode, asserted through one helper."""
+    application, settings = _url_app(tmp_path, max_url_bytes=8)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        headers = {"Authorization": f"Bearer {TOKEN_ALPHA}"}
+        url = f"http://{URL_HOST}/clip.wav"
+
+        _mock_source(application, payload=b"x" * 64)
+        _assert_error_envelope(
+            _post_from_url(client, headers, url),
+            code="payload_too_large",
+            status=413,
+            retryable=False,
+        )
+        # The same over-sized source under an idempotency key: still 413 and
+        # still one envelope. A key changes nothing about the failure contract,
+        # and the failure leaves no job behind.
+        _assert_error_envelope(
+            _post_from_url(client, headers, url, key="matrix"),
+            code="payload_too_large",
+            status=413,
+            retryable=False,
+        )
+
+        _assert_error_envelope(
+            _post_from_url(client, headers, "http://127.0.0.1/a.wav"),
+            code="invalid_request",
+            status=400,
+            retryable=False,
+        )
+
+        _mock_source(application, status=503)
+        _assert_error_envelope(
+            _post_from_url(client, headers, url),
+            code="source_unreachable",
+            status=502,
+            retryable=True,
+        )
+
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+        # Only empty per-job directories may remain: no input file and no
+        # temporary file survives any of the failures above.
+        assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
+    finally:
+        application.state.database.close()
+
+
+def test_from_url_requires_authentication(client: TestClient) -> None:
+    response = client.post(
+        "/v1/transcriptions/from-url", json={"source": {"type": "url", "url": "http://x/y"}}
+    )
+    _assert_error_envelope(response, code="unauthorized", status=401, retryable=False)
+    assert response.headers["www-authenticate"].startswith("Bearer")
+
+
+def test_from_url_is_owner_scoped(tmp_path: Path, beta: dict[str, str]) -> None:
+    application, _settings = _url_app(tmp_path)
+    try:
+        application.state.database.ensure_client(CLIENT_BETA, auth_module.hash_token(TOKEN_BETA))
+        client = TestClient(application, raise_server_exceptions=False)
+        _mock_source(application)
+        created = _post_from_url(client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}).json()
+        fetched = client.get(f"/v1/transcriptions/{created['id']}", headers=beta)
+        _assert_error_envelope(fetched, code="not_found", status=404, retryable=False)
+    finally:
+        application.state.database.close()
+
+
+def test_the_url_source_logging_and_metrics_carry_no_url(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A15: no URL, query, token or Authorization value in logs or ``/metrics``."""
+    application, settings = _url_app(tmp_path)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        caplog.set_level(logging.DEBUG, logger="stt_hub")
+
+        marker = "PRIVATE-CORPUS-SOURCE"
+        url = f"http://{URL_HOST}/{marker}.wav?X-Amz-" + "Signature=PRIVATE-SIGNATURE"
+        _mock_source(application, routes={url: (200, UPLOAD_BYTES)})
+        assert _post_from_url(
+            client, {"Authorization": f"Bearer {TOKEN_ALPHA}"}, url, key="PRIVATE-KEY"
+        ).status_code == 202
+
+        # A failure path as well: a refused URL must be equally quiet.
+        assert _post_from_url(
+            client,
+            {"Authorization": f"Bearer {TOKEN_ALPHA}"},
+            f"http://evil-host.invalid/{marker}?token=PRIVATE-SIGNATURE",
+        ).status_code == 400
+
+        logged = caplog.text
+        metrics = client.get("/metrics").text
+        for secret in (
+            "Authorization",
+            "Bearer",
+            TOKEN_ALPHA,
+            "PRIVATE-KEY",
+            "X-Amz-" + "Signature",
+            "PRIVATE-SIGNATURE",
+            marker,
+            url,
+            URL_HOST,
+            settings.storage_root,
+            settings.db_path,
+            settings.nyralei_base_url,
+        ):
+            assert secret not in logged, f"logs leaked {secret!r}"
+            assert secret not in metrics, f"/metrics leaked {secret!r}"
+    finally:
+        application.state.database.close()
 
 
 def test_upload_never_leaks_a_storage_path_or_upstream_detail(
@@ -2441,6 +2741,18 @@ def test_this_module_contains_no_obvious_secret_material() -> None:
         "Authorization: Bearer " + r"[A-Za-z0-9._-]{20,}",
     ):
         assert re.search(pattern, source) is None, pattern
-    # Only `.invalid` hosts are used.
-    for host in re.findall(r"https?://([^\s\"'\)]+)", source):
-        assert host.endswith(".invalid") or host.startswith("testserver"), host
+    # Hosts in this module are placeholders only: `.invalid` names, the injected
+    # ``{URL_HOST}`` template (which expands to the placeholder ``URL_HOST``
+    # constant above, never a real service), the loopback literal the SSRF
+    # matrix needs, or the test server itself.
+    for host in re.findall(r"https?://([^\s\"'\\)]+)", source):
+        if host.startswith("{URL_HOST}") or host.startswith("127.0.0.1"):
+            continue
+        bare = host.split("/", 1)[0].rsplit("@", 1)[-1].split(":", 1)[0]
+        # A placeholder host, a `.invalid` name, the injected URL host template,
+        # or the test server. Nothing here addresses a real service.
+        assert (
+            bare in ("x", "y", URL_HOST)
+            or bare.endswith(".invalid")
+            or bare.startswith("testserver")
+        ), host

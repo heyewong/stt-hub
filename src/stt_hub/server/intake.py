@@ -1,20 +1,39 @@
-"""Create-intake routes: ``POST /v1/transcriptions`` and
-``POST /v1/audio/transcriptions`` (PRD sections 4.1, 4.2, 4.4 and 5; A04/A06/A07).
+"""Create-intake routes: ``POST /v1/transcriptions``,
+``POST /v1/transcriptions/from-url`` and ``POST /v1/audio/transcriptions``
+(PRD sections 4.1, 4.2, 4.4 and 5; A04/A05/A06/A07).
 
-Both entry points share **one** intake implementation. A second, parallel copy
-of "validate → spool → fingerprint → create job" is exactly how an idempotency
-or payload-limit rule drifts between two surfaces, so the OpenAI-compatible
-route differs only in which form fields it accepts.
+The two *upload* entry points share **one** intake implementation. A second,
+parallel copy of "validate → spool → fingerprint → create job" is exactly how an
+idempotency or payload-limit rule drifts between two surfaces, so the
+OpenAI-compatible route differs only in which form fields it accepts.
 
-Ordering is part of the contract:
+The URL entry point shares the same *decision* order and the same store call; it
+differs only in where the bytes come from. PRD section 4.2 requires that:
 
-1. authenticate, resolve the route, validate the form and the
-   ``Idempotency-Key`` header;
+1. the facade must not assume the execution plane accepts an arbitrary URL, so
+   **every** URL source is relayed through the facade's own storage
+   (``source_adapters.fetch_url``) and submitted as a facade-managed source.
+   Passing a client URL upstream is the Garage/``from-object`` story (WP3 part 2)
+   and is not done here;
+2. the URL must pass the SSRF rules *before* anything is fetched: allowlisted
+   host, public address only, no userinfo, http/https only, bounded length;
+3. redirects are followed only by the relay itself, which re-validates every hop
+   with the same rules.
+
+Ordering is part of the contract (identical in spirit for both channels):
+
+1. authenticate, resolve the route, validate the request body and the
+   ``Idempotency-Key`` header - no network request happens before this;
 2. if a key was supplied, read ``(client_id, key)`` once to short-circuit a
-   replay - this read holds the store lock for one query and touches no file;
-3. stream the upload to durable storage (no lock held, no transaction open);
+   replay of *this exact* request. This is a plain read: it holds the store lock
+   for one query, and it answers only when the stored fingerprint proves the
+   request is the same one;
+3. fetch the source into durable storage (no lock held, no transaction open);
 4. compute the fingerprint from the *stored* identity;
 5. create job + outbox command in one short transaction.
+
+Step 2 keeping its read-only role is what stops a conflicting request from
+downloading a whole audio file before it is told 409.
 
 The 202 response is only produced after step 3 has durably committed the input:
 after the response there is no further write, and a client that retries with the
@@ -32,6 +51,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -47,10 +67,19 @@ from stt_hub.server import auth as auth_module
 from stt_hub.server import db as store
 from stt_hub.server.errors import ApiError
 
-__all__ = ["CANONICAL_CREATE_PATH", "OPENAI_CREATE_PATH", "router"]
+__all__ = [
+    "CANONICAL_CREATE_PATH",
+    "FROM_URL_PATH",
+    "OPENAI_CREATE_PATH",
+    "router",
+]
 
 #: Canonical create entry point (PRD section 4.2).
 CANONICAL_CREATE_PATH = "/v1/transcriptions"
+
+#: Canonical **URL source** entry point (PRD section 4.2). The facade relays the
+#: bytes itself; the client's URL never reaches the execution plane.
+FROM_URL_PATH = "/v1/transcriptions/from-url"
 
 #: OpenAI-compatible **asynchronous** entry point (PRD section 4.4).
 OPENAI_CREATE_PATH = "/v1/audio/transcriptions"
@@ -185,19 +214,24 @@ def _parse_metadata(value: Any) -> dict[str, Any]:
             value = value.decode("utf-8")
         except UnicodeDecodeError as exc:  # pragma: no cover - defensive
             raise _invalid("metadata must be a JSON object") from exc
-    if not isinstance(value, str):
+    if isinstance(value, Mapping):
+        parsed: Any = dict(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        if len(text.encode("utf-8")) > MAX_METADATA_BYTES:
+            raise _invalid("metadata is too large")
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError) as exc:
+            raise _invalid("metadata must be a JSON object") from exc
+    else:
         raise _invalid("metadata must be a JSON object")
-    text = value.strip()
-    if not text:
-        return {}
-    if len(text.encode("utf-8")) > MAX_METADATA_BYTES:
-        raise _invalid("metadata is too large")
-    try:
-        parsed = json.loads(text)
-    except (ValueError, TypeError) as exc:
-        raise _invalid("metadata must be a JSON object") from exc
     if not isinstance(parsed, dict):
         raise _invalid("metadata must be a JSON object")
+    if len(json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > MAX_METADATA_BYTES:
+        raise _invalid("metadata is too large")
     try:
         json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     except (TypeError, ValueError) as exc:  # pragma: no cover - exotic input
@@ -293,18 +327,20 @@ def _dispatch_payload(
     options: Options,
     size_bytes: int,
     sha256: str,
+    source_type: str = "upload",
 ) -> str:
     """Canonical outbox command for a new job.
 
     It carries the facade's own job id and the *relative* storage locator - the
     dispatcher (WP5) decides how to present the source upstream. No absolute
-    path, no upstream credential and no client filename is part of it.
+    path, no upstream credential, no client filename and, for a URL source, no
+    URL: ``source_type`` records *how* the bytes arrived, never *where from*.
     """
     return json.dumps(
         {
             "job_id": job_id,
             "kind": OUTBOX_KIND_SUBMIT,
-            "source": {"type": "upload", "rel_path": rel_path},
+            "source": {"type": source_type, "rel_path": rel_path},
             "model": options.model,
             "language": options.language,
             "diarize": options.diarize,
@@ -596,7 +632,337 @@ def _seek_start(source: Any) -> None:
         seek(0)
 
 
-def _remove_stored_input(deps: Any, stored: source_adapters.UploadResult) -> None:
+def _new_job_suffix() -> str:
+    """Lowercase hex suffix for a canonical job id (``contracts.new_job_id``)."""
+    import uuid
+
+    return uuid.uuid4().hex
+
+
+# --------------------------------------------------------------------------- #
+# URL source intake (WP3 part 1, PRD section 4.2)
+# --------------------------------------------------------------------------- #
+
+
+def _json_body(raw: Any) -> Mapping[str, Any]:
+    """The request body must be a JSON **object**; anything else is a 400."""
+    if isinstance(raw, Mapping):
+        return raw
+    raise _invalid("request body must be a JSON object")
+
+
+def _source_object(body: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Read the required ``source`` object from a from-url body."""
+    if "source" not in body:
+        raise _invalid("source is required")
+    source = body["source"]
+    if not isinstance(source, Mapping):
+        raise _invalid("source must be an object")
+    return source
+
+
+def parse_url_source(
+    body: Mapping[str, Any],
+    *,
+    allowed_hosts: Any,
+    resolver: Any = None,
+) -> str:
+    """Validate a from-url request body and return the canonical source URL.
+
+    Every check happens here, before any handler is allowed to make a network
+    request: ``source.type`` must be ``"url"``, ``source.url`` must be a string,
+    and the URL itself must satisfy every rule in
+    :func:`stt_hub.source_adapters.validate_source_url` (http/https only, no
+    userinfo, allowlisted host, public address only, no DNS failure, bounded
+    length).
+
+    The refusal message never echoes the URL or any part of it: the client
+    already knows what it sent, and a reflected URL is exactly the thing A15
+    forbids in a log/response.
+
+    ``resolver`` is the address-lookup seam: ``None`` means the adapter's
+    production resolver (``socket.getaddrinfo``), any callable taking the host
+    name and returning its addresses replaces it. The route passes
+    ``settings.source_resolver`` here, so an application can be built with a
+    deterministic resolver and the whole URL path stays offline-capable without
+    patching the standard library.
+
+    Options are validated by :func:`parse_options` - but note that the URL
+    checks run *first* for ``source.url`` errors, and the caller performs options
+    parsing too. Both orders are safe here because neither touches the network.
+    """
+    source = _source_object(body)
+    if "type" not in source:
+        raise _invalid("source.type is required")
+    source_type = source["type"]
+    if not isinstance(source_type, str) or source_type.strip().lower() != "url":
+        raise _invalid("source.type must be 'url'")
+    if "url" not in source:
+        raise _invalid("source.url is required")
+    url = source["url"]
+    if not isinstance(url, str):
+        raise _invalid("source.url must be a string")
+    try:
+        return source_adapters.validate_source_url(
+            url, allowed_hosts=allowed_hosts, resolver=resolver
+        )
+    except source_adapters.UrlTooLongError as exc:
+        raise _invalid(
+            f"source.url must be at most {source_adapters.MAX_URL_CHARS} characters"
+        ) from exc
+    except source_adapters.UrlNotAllowedError as exc:
+        # The adapter's message names the *rule* that failed ("scheme must be
+        # http or https", "host is not in the allowed source host list", ...)
+        # and never the value. That distinction is what makes it safe to relay.
+        raise _invalid(str(exc)) from exc
+
+
+def _fetch_url_to_storage(
+    *, url: str, deps: Any, job_id: str
+) -> source_adapters.UrlResult:
+    """Run the controlled relay, mapping adapter failures onto public errors.
+
+    The mapping is the public contract of PRD section 8: an unreachable source
+    is ``502 source_unreachable`` (retryable, because the same request can
+    succeed later), an over-sized source is ``413 payload_too_large``, and a
+    storage failure is ``507 storage_full``.
+
+    DNS failures and refused URLs are *not* handled here: they were already
+    decided by :func:`parse_url_source` before any request was made. The adapter
+    re-raises :class:`UrlNotAllowedError` for a hostile **redirect target**,
+    which is the one URL refusal that can only be discovered mid-transfer.
+    """
+    settings = deps.settings
+    try:
+        return source_adapters.fetch_url(
+            url,
+            storage_root=deps.storage_root,
+            job_id=job_id,
+            max_bytes=settings.max_url_bytes,
+            allowed_hosts=settings.allowed_source_hosts,
+            connect_timeout=settings.source_connect_timeout_seconds,
+            total_timeout=settings.source_timeout_seconds,
+            client=getattr(deps, "source_client", None),
+            resolver=settings.source_resolver,
+        )
+    except source_adapters.PayloadTooLargeError as exc:
+        raise ApiError("payload_too_large", str(exc)) from exc
+    except source_adapters.UrlTooLongError as exc:  # pragma: no cover - pre-checked
+        raise _invalid(str(exc)) from exc
+    except source_adapters.UrlNotAllowedError as exc:
+        raise _invalid(str(exc)) from exc
+    except source_adapters.FetchFailedError as exc:
+        raise ApiError("source_unreachable", str(exc)) from exc
+    except source_adapters.InvalidSourceError as exc:
+        raise _invalid(str(exc)) from exc
+    except source_adapters.StorageWriteError as exc:
+        raise ApiError("storage_full", "storage is not writable") from exc
+
+
+def _url_replay_matches(
+    existing: Mapping[str, Any],
+    *,
+    options: "Options",
+    source_identity: Mapping[str, Any],
+) -> bool:
+    """True only when ``existing`` is provably the job this URL request means.
+
+    Unlike the upload path this needs no byte reading at all: the identity of a
+    URL source is derived entirely from the request, so the proof is a pure
+    comparison of the stored row against the request's business fields:
+
+    1. the stored model/language/diarize/speaker bounds must match;
+    2. the stored metadata must match;
+    3. the stored ``source_type`` must be ``url`` and the stored locator's host
+       must match this URL's host (a cheap guard that the row is even the right
+       *kind* of source);
+    4. the stored row's identity, rebuilt from the stored locator plus the
+       request's normalized URL, must reproduce the stored fingerprint exactly.
+
+    Step 4 is the formal check; steps 1-3 exist only to avoid recomputing a
+    fingerprint for an obvious mismatch. Because the fingerprint is compared and
+    not merely recomputed from request-side state, any business field this
+    function fails to model still falls through to the store's conflict path
+    rather than producing a wrong 202.
+    """
+    if existing.get("model") != options.model:
+        return False
+    if existing.get("language") != options.language:
+        return False
+    if bool(existing.get("diarize")) != options.diarize:
+        return False
+    if existing.get("min_speakers") != options.min_speakers:
+        return False
+    if existing.get("max_speakers") != options.max_speakers:
+        return False
+    if existing.get("source_type") != "url":
+        return False
+
+    stored_locator: Any = {}
+    raw_locator = existing.get("source_locator_json")
+    if isinstance(raw_locator, str) and raw_locator:
+        try:
+            stored_locator = json.loads(raw_locator)
+        except (TypeError, ValueError):  # pragma: no cover - corrupt row
+            return False
+    if not isinstance(stored_locator, dict):  # pragma: no cover - corrupt row
+        return False
+    if stored_locator.get("host") != source_identity.get("host"):
+        return False
+
+    stored_metadata: Any = {}
+    raw_metadata = existing.get("metadata_json")
+    if isinstance(raw_metadata, str) and raw_metadata:
+        try:
+            stored_metadata = json.loads(raw_metadata)
+        except (TypeError, ValueError):  # pragma: no cover - corrupt row
+            return False
+    if not isinstance(stored_metadata, dict):  # pragma: no cover - corrupt row
+        return False
+    if stored_metadata != options.metadata:
+        return False
+
+    expected = request_fingerprint(
+        source_type="url",
+        source_identity=dict(source_identity),
+        model=options.model,
+        language=options.language,
+        diarize=options.diarize,
+        min_speakers=options.min_speakers,
+        max_speakers=options.max_speakers,
+        metadata=stored_metadata,
+    )
+    return existing.get("request_fingerprint") == expected
+
+
+def _from_url(
+    *,
+    request: Request,
+    deps: Any,
+    body: Mapping[str, Any],
+) -> JSONResponse:
+    """Shared implementation of ``POST /v1/transcriptions/from-url``."""
+    payload = _json_body(body)
+    options = parse_options(
+        payload,
+        default_model=deps.settings.default_model,
+        idempotency_key_header=request.headers.get(IDEMPOTENCY_HEADER),
+    )
+
+    # Step 1 of the URL rules: full validation before anything is fetched.
+    # Real resolution is *reached through* the settings seam and is not hardcoded
+    # here: ``source_resolver`` is ``None`` in production (the adapter then uses
+    # ``socket.getaddrinfo``) and an injected fake in tests, so no test ever
+    # needs to touch ``socket`` to exercise this path. The fetch itself is
+    # likewise driven by the injected transport.
+    url = parse_url_source(
+        payload,
+        allowed_hosts=deps.settings.allowed_source_hosts,
+        resolver=deps.settings.source_resolver,
+    )
+    host = urlsplit(url).hostname or ""
+    identity = source_adapters.source_url_identity(url)
+    # The locator and the fingerprint must agree on what "the source" is; both
+    # are built from the normalized URL, never from the raw client text.
+    identity["host"] = host.lower()
+
+    client_id = auth_module.client_id_of(request)
+    database = deps.database
+    metadata_json = json.dumps(
+        options.metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+
+    fingerprint = request_fingerprint(
+        source_type="url",
+        source_identity=identity,
+        model=options.model,
+        language=options.language,
+        diarize=options.diarize,
+        min_speakers=options.min_speakers,
+        max_speakers=options.max_speakers,
+        metadata=options.metadata,
+    )
+
+    # Step 2: one short read that can answer a replay *or* a conflict without any
+    # download. Both decisions are made here, and both are proofs:
+    #
+    #   * the request fingerprint is computed from the request alone, and the
+    #     stored row carries its own ``request_fingerprint``, so equality of the
+    #     two is exactly the condition ``jobs_idem`` + ``create_job`` would apply
+    #     later. Answering 409 here is therefore not a second opinion, it is the
+    #     same decision reached earlier - which is what stops a conflicting
+    #     request from downloading a whole audio file before being refused.
+    #   * a *replay* additionally requires that the stored row really describes
+    #     this source, because the store's own rule is key+fingerprint and the
+    #     fingerprint of an upload could in principle collide with a URL
+    #     request's. ``_url_replay_matches`` checks the row's ``source_type`` and
+    #     host as well.
+    #
+    # The unique index remains the arbiter: a lost race still ends in
+    # ``create_job`` returning the winner's row (replay) or raising
+    # ``IdempotencyConflictError`` (conflict), and the input we downloaded is
+    # removed in either case.
+    if options.idempotency_key is not None:
+        existing = database.find_job_by_idempotency_key(client_id, options.idempotency_key)
+        if existing is not None:
+            if _url_replay_matches(existing, options=options, source_identity=identity):
+                return _created(request, existing)
+            # Same key, a different (or differently shaped) request: the store
+            # would answer 409 after we downloaded. Answer it now instead, so a
+            # conflicting request never transfers a byte. The envelope comes
+            # from the frozen error table, so this is the same 409 the store
+            # path produces, not a second error path.
+            raise ApiError("idempotency_conflict")
+
+    # Step 3: only now, once it is known that a new job is (probably) needed, is
+    # the source downloaded. A conflicting request therefore never transfers a
+    # single byte.
+    job_id = "tr_" + _new_job_suffix()
+    stored = _fetch_url_to_storage(url=url, deps=deps, job_id=job_id)
+
+    try:
+        row = database.create_job(
+            client_id=client_id,
+            source_type="url",
+            source_locator_json=json.dumps(stored.locator(), sort_keys=True),
+            model=options.model,
+            metadata_json=metadata_json,
+            outbox_kind=OUTBOX_KIND_SUBMIT,
+            outbox_payload_json=_dispatch_payload(
+                job_id=job_id,
+                rel_path=stored.relative_path,
+                options=options,
+                size_bytes=stored.size_bytes,
+                sha256=stored.sha256,
+                source_type="url",
+            ),
+            filename=stored.filename_hint,
+            size_bytes=stored.size_bytes,
+            input_sha256=stored.sha256,
+            language=options.language,
+            diarize=options.diarize,
+            min_speakers=options.min_speakers,
+            max_speakers=options.max_speakers,
+            idempotency_key=options.idempotency_key,
+            request_fingerprint=fingerprint,
+            job_id=job_id,
+        )
+    except store.IdempotencyConflictError:
+        # Same key, different request: the store rolled back, so the input we
+        # downloaded belongs to no job and must not survive the refusal.
+        _remove_stored_input(deps, stored)
+        raise
+    except BaseException:
+        _remove_stored_input(deps, stored)
+        raise
+
+    if row["id"] != job_id:
+        # A concurrent writer won the idempotent race; our download is an orphan.
+        _remove_stored_input(deps, stored)
+    return _created(request, row)
+
+
+def _remove_stored_input(deps: Any, stored: Any) -> None:
     """Delete a committed input that ended up not being referenced by a job."""
     target = deps.storage_root / stored.relative_path
     try:
@@ -609,12 +975,6 @@ def _remove_stored_input(deps: Any, stored: source_adapters.UploadResult) -> Non
     except OSError:
         pass
 
-
-def _new_job_suffix() -> str:
-    """Lowercase hex suffix for a canonical job id (``contracts.new_job_id``)."""
-    import uuid
-
-    return uuid.uuid4().hex
 
 
 def _created(request: Request, row: Mapping[str, Any]) -> JSONResponse:
@@ -693,3 +1053,33 @@ def create_openai_transcription(
         form=form,
         job_namespace="tr_",
     )
+
+
+@router.post(FROM_URL_PATH)
+def create_transcription_from_url(
+    request: Request,
+    body: dict[str, Any],
+    client: dict[str, Any] = Depends(auth_module.require_client),
+) -> JSONResponse:
+    """``POST /v1/transcriptions/from-url``: JSON URL source, always ``202``.
+
+    The body is ``{"source": {"type": "url", "url": "..."}, "model": ...,
+    "language": ..., "diarize": ..., "min_speakers": ..., "max_speakers": ...,
+    "metadata": ...}``.
+
+    The facade **relays** the bytes into its own storage and submits a
+    facade-managed source. It never forwards the client's URL to the execution
+    plane: M1 does not assume the upstream accepts an arbitrary URL, which is
+    exactly the caution PRD section 4.2 requires.
+
+    Only allowlisted hosts are accepted, every resolved address must be publicly
+    routable, and redirects are followed at most three times with the full set of
+    checks reapplied to each hop. The response is the canonical Job; the source
+    block reports the host and the stored digest, never the URL.
+
+    Declared with ``def`` like every other facade route, so the blocking relay
+    and the SQLite calls run in AnyIO's thread pool rather than on the event
+    loop.
+    """
+    deps = request.app.state.deps
+    return _from_url(request=request, deps=deps, body=body)

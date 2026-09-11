@@ -1,27 +1,38 @@
-"""Unit tests for the upload source adapter (WP2 part 2, A04).
+"""Unit tests for the source adapters (WP2 part 2 upload channel, WP3 part 1 URL
+channel, A04/A05).
 
-Scope: ``stt_hub.source_adapters.store_upload`` and ``safe_suffix`` - the
-streaming copy, the byte limit, the empty-input rejection, the atomic commit and
-the "no client-controlled path" rule.
+Scope: ``stt_hub.source_adapters`` - the streaming copy, the byte limit, the
+empty-input rejection, the atomic commit, the "no client-controlled path" rule
+and, for the URL channel, safe-suffix extraction from a URL path plus the rule
+that the original URL never reaches a log line, an HTTP response or a database
+locator.
 
 No network, no database and no real audio: every payload is a short invented
-byte string and every temporary file lives in ``tmp_path``. The fake stream
-below is a stand-in for Starlette's spooled ``UploadFile.file``; it exists so a
-test can assert *how* the adapter reads (bounded chunks, never ``read()`` with
-no size) without depending on framework internals.
+byte string and every temporary file lives in ``tmp_path``. The URL relay is
+driven through an injected ``httpx.MockTransport`` for the same reason. The fake
+stream below is a stand-in for Starlette's spooled ``UploadFile.file``; it exists
+so a test can assert *how* the adapter reads (bounded chunks, never ``read()``
+with no size) without depending on framework internals.
 """
 
 from __future__ import annotations
 
 import hashlib
 import io
+import ipaddress
+import json
+import logging
 import os
 import stat
 from pathlib import Path
 
+import httpx
 import pytest
+from starlette.testclient import TestClient
 
 from stt_hub import source_adapters
+from stt_hub.config import Settings
+from stt_hub.server.app import create_app
 from stt_hub.source_adapters import (
     CHUNK_SIZE,
     InvalidSourceError,
@@ -30,10 +41,27 @@ from stt_hub.source_adapters import (
     UnsafeSuffixError,
     safe_suffix,
     store_upload,
+    url_filename_hint,
 )
 
 JOB_ID = "tr_" + "a" * 32
 PAYLOAD = b"RIFF-placeholder-audio-bytes" * 100
+
+#: The allowlisted host for the URL channel. It is a **reserved** name (RFC 2606
+#: / RFC 6761 ``.invalid``) that can never resolve, and the settings below hand
+#: the adapter an injected resolver that answers for it. The whole module is
+#: therefore hermetic: the HTTP transport is mocked *and* no name resolution
+#: happens (``tests/conftest.py`` blocks the socket egress points suite-wide).
+URL_HOST = "audio-source.invalid"
+
+#: What the injected resolver answers for every host. Public by construction, so
+#: the address classification branch runs without asking any DNS server.
+RESOLVED_ADDRESSES = ("93.184.216.34", "2606:4700::1111")
+
+
+def _resolver(_host: str) -> tuple[str, ...]:
+    """Deterministic stand-in for ``socket.getaddrinfo`` (never touches a socket)."""
+    return RESOLVED_ADDRESSES
 
 
 # --------------------------------------------------------------------------- #
@@ -683,8 +711,251 @@ def test_safe_suffix_error_alias_is_the_same_exception() -> None:
     assert source_adapters.SafeSuffixError is UnsafeSuffixError
 
 
-def test_module_has_no_network_imports() -> None:
-    """WP2 implements the upload channel only: no URL/SSRF logic, no HTTP client."""
+def test_module_has_no_uncontrolled_network_imports() -> None:
+    """The relay must use the controlled client, never stdlib URL opening.
+
+    WP2 asserted that this module had *no* network code at all; WP3 part 1 adds
+    the URL channel, so the guard is narrowed to what actually matters: the
+    module may only reach the network through ``httpx`` (which the facade
+    configures with explicit timeouts, ``follow_redirects=False`` and a streamed
+    body). ``urllib.request``/``urlopen``/``http.client`` would give none of
+    those three guarantees, so their presence is a regression.
+    """
     source = Path(source_adapters.__file__).read_text(encoding="utf-8")
-    for forbidden in ("urllib", "http.client", "requests", "httpx", "socket"):
-        assert f"import {forbidden}" not in source
+    for forbidden in ("urllib.request", "urlopen(", "http.client", "requests."):
+        assert forbidden not in source
+
+
+# --------------------------------------------------------------------------- #
+# URL source: the stored name is derived from the URL *path* only (WP3 part 1)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        (f"http://{URL_HOST}/a/clip.wav", "clip.wav"),
+        (f"http://{URL_HOST}/clip.mp3?token=PRIVATE", "clip.mp3"),
+        (f"http://{URL_HOST}/clip.flac#frag", "clip.flac"),
+        (f"http://{URL_HOST}/", None),
+        (f"http://{URL_HOST}", None),
+        (f"http://{URL_HOST}/dir/", "dir"),  # a trailing slash names a directory
+        (f"http://{URL_HOST}/dir/..", None),
+        (f"http://{URL_HOST}/%2e%2e", "%2e%2e"),
+    ],
+)
+def test_url_filename_hint_is_only_the_last_path_segment(url: str, expected: str | None) -> None:
+    assert url_filename_hint(url) == expected
+
+
+@pytest.mark.parametrize(
+    "url,expected_suffix",
+    [
+        (f"http://{URL_HOST}/clip.wav", ".wav"),
+        (f"http://{URL_HOST}/clip.wav?token=PRIVATE", ".wav"),
+        (f"http://{URL_HOST}/CLIP.WAV", ""),  # uppercase is dropped, as for uploads
+        (f"http://{URL_HOST}/clip", ""),
+        (f"http://{URL_HOST}/clip.waverington", ""),  # extension too long
+        (f"http://{URL_HOST}/", ""),
+        (f"http://{URL_HOST}/../clip.wav", ".wav"),  # a path can only contribute a suffix
+    ],
+)
+def test_the_url_suffix_follows_the_same_rule_as_an_upload(
+    tmp_path: Path, url: str, expected_suffix: str
+) -> None:
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=PAYLOAD)),
+        follow_redirects=False,
+    )
+    result = source_adapters.fetch_url(
+        url,
+        storage_root=tmp_path,
+        job_id=JOB_ID,
+        max_bytes=10_000_000,
+        allowed_hosts=(URL_HOST,),
+        resolver=_resolver,
+        connect_timeout=1.0,
+        total_timeout=5.0,
+        client=client,
+    )
+    assert result.safe_suffix == expected_suffix
+    assert result.relative_path == f"inputs/{JOB_ID}/source{expected_suffix}"
+
+
+def test_a_url_path_can_never_escape_the_job_directory(tmp_path: Path) -> None:
+    """A traversal-shaped URL path still yields ``inputs/<job_id>/source<suffix>``."""
+    marker = "PRIVATE-RECORDING-NAME"
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, content=PAYLOAD)
+        ),
+        follow_redirects=False,
+    )
+    result = source_adapters.fetch_url(
+        f"http://{URL_HOST}/../../{marker}.wav",
+        storage_root=tmp_path,
+        job_id=JOB_ID,
+        max_bytes=10_000_000,
+        allowed_hosts=(URL_HOST,),
+        resolver=_resolver,
+        connect_timeout=1.0,
+        total_timeout=5.0,
+        client=client,
+    )
+    assert result.relative_path == f"inputs/{JOB_ID}/source.wav"
+    assert ".." not in result.relative_path
+    stored = sorted(
+        str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if path.is_file()
+    )
+    assert stored == [f"inputs/{JOB_ID}/source.wav"]
+    assert marker not in str(stored)
+
+
+# --------------------------------------------------------------------------- #
+# URL source over HTTP: the URL never reaches a log, a response or a locator
+# --------------------------------------------------------------------------- #
+
+TOKEN_ALPHA = "placeholder-token-alpha"
+CLIENT_ALPHA = "client-alpha"
+
+
+def _url_settings(tmp_path: Path, **overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "client_token": TOKEN_ALPHA,
+        "client_id": CLIENT_ALPHA,
+        "db_path": str(tmp_path / "facade.sqlite3"),
+        "storage_root": str(tmp_path / "storage"),
+        "nyralei_base_url": "http://nyralei.invalid",
+        "allowed_source_hosts": (URL_HOST,),
+        # The app-layer injection seam: production leaves this ``None`` and the
+        # adapter then uses the process resolver.
+        "source_resolver": _resolver,
+    }
+    values.update(overrides)
+    return Settings(**values)  # type: ignore[arg-type]
+
+
+@pytest.fixture()
+def url_app(tmp_path: Path):
+    settings = _url_settings(tmp_path)
+    application = create_app(settings)
+    application.state.settings = settings
+    yield application, settings
+    application.state.database.close()
+
+
+def _post_url(app, url: str, *, headers: dict[str, str] | None = None):
+    client = TestClient(app, raise_server_exceptions=False)
+    return client.post(
+        "/v1/transcriptions/from-url",
+        headers=headers or {"Authorization": f"Bearer {TOKEN_ALPHA}"},
+        json={"source": {"type": "url", "url": url}},
+    )
+
+
+def test_the_url_never_appears_in_a_log_record(url_app, caplog: pytest.LogCaptureFixture) -> None:
+    """A15: the source URL (and its query) is client data and stays out of logs."""
+    app, _settings = url_app
+    caplog.set_level(logging.DEBUG, logger="stt_hub")
+    marker = "PRIVATE-SOURCE-SEGMENT"
+    url = f"http://{URL_HOST}/{marker}.wav?X-Amz-" + "Signature=PRIVATE-SIGNATURE"
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=PAYLOAD)),
+        follow_redirects=False,
+    )
+    response = _post_url(app, url)
+    assert response.status_code == 202
+
+    logged = caplog.text
+    assert logged, "the request must produce log records"
+    for secret in (marker, "PRIVATE-SIGNATURE", "X-Amz-" + "Signature", url, URL_HOST):
+        assert secret not in logged, f"logs leaked {secret!r}"
+
+
+def test_a_failed_url_request_also_leaks_nothing(url_app, caplog: pytest.LogCaptureFixture) -> None:
+    app, _settings = url_app
+    caplog.set_level(logging.DEBUG, logger="stt_hub")
+    marker = "PRIVATE-SOURCE-SEGMENT"
+    url = f"http://{URL_HOST}/{marker}.wav?token=PRIVATE-SIGNATURE"
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(404, content=b"nope")),
+        follow_redirects=False,
+    )
+    assert _post_url(app, url).status_code == 502
+
+    logged = caplog.text
+    for secret in (marker, "PRIVATE-SIGNATURE", "token=", url, URL_HOST):
+        assert secret not in logged, f"logs leaked {secret!r}"
+
+
+def test_the_url_never_appears_in_a_response_body(url_app) -> None:
+    app, _settings = url_app
+    url = f"http://{URL_HOST}/clip.wav?X-Amz-" + "Signature=PRIVATE-SIGNATURE"
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=PAYLOAD)),
+        follow_redirects=False,
+    )
+    response = _post_url(app, url)
+    assert response.status_code == 202
+    for secret in (url, "X-Amz-" + "Signature", "PRIVATE-SIGNATURE", "http://", "?X-Amz"):
+        assert secret not in response.text, f"the response leaked {secret!r}"
+
+
+def test_the_url_never_appears_in_the_stored_locator(url_app) -> None:
+    app, _settings = url_app
+    url = f"http://{URL_HOST}/clip.wav?X-Amz-" + "Signature=PRIVATE-SIGNATURE"
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=PAYLOAD)),
+        follow_redirects=False,
+    )
+    created = _post_url(app, url).json()
+    row = app.state.database.get_job(created["id"])
+    locator = json.loads(row["source_locator_json"])
+
+    assert set(locator) == {"rel_path", "size_bytes", "sha256", "host"}
+    assert locator["host"] == URL_HOST
+    assert locator["rel_path"] == f"inputs/{created['id']}/source.wav"
+    assert locator["sha256"] == hashlib.sha256(PAYLOAD).hexdigest()
+    serialized = json.dumps(row)
+    assert "PRIVATE-SIGNATURE" not in serialized
+    assert "X-Amz" not in serialized
+    assert "http://" not in serialized
+
+
+def test_the_outbox_command_carries_no_url(url_app) -> None:
+    """The dispatcher receives a facade-managed relative source, never a URL."""
+    app, _settings = url_app
+    url = f"http://{URL_HOST}/clip.wav?token=PRIVATE-SIGNATURE"
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=PAYLOAD)),
+        follow_redirects=False,
+    )
+    created = _post_url(app, url).json()
+    outbox = app.state.database.list_outbox(created["id"])
+    assert len(outbox) == 1
+    payload = outbox[0]["payload_json"]
+    command = json.loads(payload)
+    assert command["source"]["type"] == "url"
+    assert command["source"]["rel_path"] == f"inputs/{created['id']}/source.wav"
+    assert "PRIVATE-SIGNATURE" not in payload
+    assert "http://" not in payload
+
+
+def test_the_url_source_job_is_owner_scoped_and_canonical(url_app) -> None:
+    app, settings = url_app
+    app.state.deps.source_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=PAYLOAD)),
+        follow_redirects=False,
+    )
+    created = _post_url(app, f"http://{URL_HOST}/clip.wav").json()
+    assert created["object"] == "transcription"
+    assert created["status"] == "queued"
+    assert created["source"] == {
+        "type": "url",
+        "filename": "clip.wav",
+        "size_bytes": len(PAYLOAD),
+        "sha256": hashlib.sha256(PAYLOAD).hexdigest(),
+        "host": URL_HOST,
+    }
+    assert created["dispatch_attempts"] == 0
+    assert created["upstream"] == {"provider": "nyralei", "request_id": None}
