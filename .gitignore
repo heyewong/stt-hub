@@ -47,3 +47,6 @@ private-data/
 # Tooling
 .idea/
 .vscode/
+
+# Local agent access index: paths and credential pointers, never commit it.
+docs/agents/private-context.local.md
