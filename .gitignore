@@ -1,0 +1,49 @@
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+.venv/
+venv/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+!poc/.env.example
+*.pem
+*.key
+
+# Runtime state
+data/
+storage/
+results/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.log
+
+# Private or generated media/results
+private-data/
+*.mp3
+*.m4a
+*.mp4
+*.mov
+*.mkv
+*.flac
+*.aac
+*result*.json
+!poc/golden-results-template.json
+
+# Tooling
+.idea/
+.vscode/
