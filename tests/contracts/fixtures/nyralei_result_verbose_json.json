@@ -1,0 +1,61 @@
+{
+  "fixture": "nyralei_result_verbose_json",
+  "sanitized": true,
+  "notes": "Shape of GET /v1/audio/transcriptions/{request_id}/result?response_format=verbose_json for the pinned commit. The top level of the transcript passthrough uses language/text/segments; 'segments' is an object holding the WhisperX arrays. Trimmed to 2 segments and 1 word_segment; all text is a placeholder.",
+  "pinned": {
+    "repository": "Nyralei/whisperx-api-server",
+    "commit": "5336c217e96f290ef01cdc5cca2cdb6e6c4de640"
+  },
+  "request": {
+    "method": "GET",
+    "path": "/v1/audio/transcriptions/{request_id}/result",
+    "query": {
+      "response_format": "verbose_json"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "language": "zh",
+      "text": "text-1 text-2",
+      "segments": {
+        "segments": [
+          {
+            "id": 0,
+            "seek": 0,
+            "start": 0.0,
+            "end": 1.0,
+            "text": "text-1",
+            "speaker": null,
+            "words": [
+              {
+                "word": "text-1",
+                "start": 0.0,
+                "end": 0.5,
+                "score": 0.5
+              }
+            ]
+          },
+          {
+            "id": 1,
+            "seek": 0,
+            "start": 1.0,
+            "end": 2.0,
+            "text": "text-2",
+            "speaker": "SPEAKER_00",
+            "words": []
+          }
+        ],
+        "word_segments": [
+          {
+            "word": "text-1",
+            "start": 0.0,
+            "end": 0.5,
+            "score": 0.5,
+            "speaker": null
+          }
+        ]
+      }
+    }
+  }
+}

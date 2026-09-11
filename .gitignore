@@ -43,6 +43,10 @@ private-data/
 *.aac
 *result*.json
 !poc/golden-results-template.json
+# Sanitized contract fixtures are hand-written placeholders, not runtime
+# results: without this negation the *result*.json rule would silently drop
+# tests/contracts/fixtures/nyralei_result_*.json from the repository.
+!tests/contracts/fixtures/*.json
 
 # Tooling
 .idea/

@@ -1,0 +1,28 @@
+{
+  "fixture": "nyralei_async_accepted",
+  "sanitized": true,
+  "notes": "Shape of the 202 response body from POST /v1/audio/transcriptions with async=true. Captured from the pinned upstream source contract; values are placeholders.",
+  "pinned": {
+    "repository": "Nyralei/whisperx-api-server",
+    "commit": "5336c217e96f290ef01cdc5cca2cdb6e6c4de640"
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/audio/transcriptions",
+    "content_type": "multipart/form-data",
+    "form_fields": {
+      "audio_url": "https://source.invalid/sample-1",
+      "async": "true",
+      "response_format": "verbose_json"
+    }
+  },
+  "response": {
+    "status": 202,
+    "body": {
+      "request_id": "req-placeholder-1",
+      "status": "accepted",
+      "status_url": "/v1/audio/transcriptions/req-placeholder-1/status",
+      "result_url": "/v1/audio/transcriptions/req-placeholder-1/result"
+    }
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "fixture": "nyralei_submit_source_rules",
+  "sanitized": true,
+  "notes": "Source-selection and audio_url capability facts of the pinned commit. 'mutual_exclusion' is the validated facade-side capability conclusion; the upstream status codes recorded per rule are the upstream's own behaviour.",
+  "pinned": {
+    "repository": "Nyralei/whisperx-api-server",
+    "commit": "5336c217e96f290ef01cdc5cca2cdb6e6c4de640"
+  },
+  "capability": {
+    "multipart_file": true,
+    "multipart_audio_url_form_field": true,
+    "mutual_exclusion": true,
+    "async_form_field": "async",
+    "async_requires_async_mode": true,
+    "status_is_persistent": false,
+    "cancel_endpoint": false,
+    "private_host_url_fetch_default": "denied"
+  },
+  "multipart_audio_url": {
+    "content_type": "multipart/form-data",
+    "field": "audio_url",
+    "value_is_plain_string": true,
+    "garage_usage": "facade may pass a short-lived presigned URL as audio_url for the garage source type"
+  },
+  "source_selection_rules": [
+    {
+      "rule": "neither_file_nor_audio_url",
+      "expected_status": 422,
+      "facade_expectation": "invalid_request"
+    },
+    {
+      "rule": "both_file_and_audio_url",
+      "expected_status": 422,
+      "facade_expectation": "invalid_request"
+    },
+    {
+      "rule": "audio_url_only",
+      "expected_status": 200,
+      "note": "synchronous mode",
+      "facade_expectation": "accepted"
+    },
+    {
+      "rule": "audio_url_only_with_async_true",
+      "expected_status": 202,
+      "facade_expectation": "accepted"
+    }
+  ],
+  "url_validation_policy": {
+    "schemes": [
+      "http",
+      "https"
+    ],
+    "userinfo_forbidden": true,
+    "reject_private_loopback_link_local": true,
+    "allow_private_hosts_flag": "url_fetch_allow_private_hosts",
+    "allow_private_hosts_default": false,
+    "allowed_hosts_list": "url_fetch_allowed_hosts",
+    "allowed_hosts_bypasses_resolution_check": true,
+    "notes": "Facade-side SSRF policy must be at least as strict; the upstream policy is defence in depth, not a substitute for the facade allowlist."
+  }
+}

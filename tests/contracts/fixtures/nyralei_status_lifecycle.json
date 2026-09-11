@@ -1,0 +1,42 @@
+{
+  "fixture": "nyralei_status_lifecycle",
+  "sanitized": true,
+  "notes": "Records the observed status endpoint semantics of the pinned commit. Status is in-memory only: live requests answer 200, unknown/expired requests answer 404. The pinned commit exposes no cancel route, so no cancel fixture exists.",
+  "pinned": {
+    "repository": "Nyralei/whisperx-api-server",
+    "commit": "5336c217e96f290ef01cdc5cca2cdb6e6c4de640"
+  },
+  "status_endpoint": {
+    "path": "/v1/audio/transcriptions/{request_id}/status",
+    "live": {
+      "status": 200,
+      "body_keys": [
+        "request_id",
+        "status",
+        "stages"
+      ],
+      "upstream_states": [
+        "queued",
+        "in_progress",
+        "completed",
+        "failed"
+      ]
+    },
+    "unknown_request_id": {
+      "status": 404
+    },
+    "expired_request_id": {
+      "status": 404,
+      "why": "terminal entries are evicted after request_status.ttl_seconds, and all state is process memory"
+    },
+    "after_upstream_restart": {
+      "status": 404,
+      "why": "no persistence of request state; only the durable result object survives"
+    }
+  },
+  "cancel": {
+    "supported": false,
+    "routes": [],
+    "notes": "No cancel endpoint exists at the pinned commit. Cancellation only happens implicitly when the submitting client disconnects (asyncio.CancelledError inside the request handler)."
+  }
+}

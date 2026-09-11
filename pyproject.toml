@@ -5,9 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "stt-hub"
 version = "0.1.0"
-description = "Provider-neutral transcription control plane"
+description = "Thin northbound facade over the Nyralei transcription execution plane"
 license = "GPL-3.0-only"
 requires-python = ">=3.11"
+# Runtime dependencies are limited to what the M1 facade itself needs. The
+# execution plane (Nyralei API + Kafka + GPU Worker) is external: no queue,
+# broker, cache or S3 client dependency belongs here.
 dependencies = [
   "fastapi>=0.115,<1",
   "python-multipart>=0.0.9,<1",
@@ -22,3 +25,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-q"
+norecursedirs = ["legacy", ".venv", "poc", "data", "docs"]

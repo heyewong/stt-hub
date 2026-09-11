@@ -1,0 +1,33 @@
+{
+  "fixture": "nyralei_result_invalid_timing",
+  "sanitized": true,
+  "notes": "Negative fixture: a nested upstream segment whose timing is missing and whose sibling carries a non-numeric start. The facade must reject this instead of fabricating 0.0, and must never pass it through as canonical.",
+  "pinned": {
+    "repository": "Nyralei/whisperx-api-server",
+    "commit": "5336c217e96f290ef01cdc5cca2cdb6e6c4de640"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "language": "zh",
+      "text": "text-1 text-2",
+      "segments": {
+        "segments": [
+          {
+            "id": 0,
+            "text": "text-1",
+            "speaker": null
+          },
+          {
+            "id": 1,
+            "start": "1.0",
+            "end": 2.0,
+            "text": "text-2",
+            "speaker": null
+          }
+        ],
+        "word_segments": []
+      }
+    }
+  }
+}
