@@ -34,6 +34,7 @@ __all__ = [
     "TRUE_VALUES",
     "FALSE_VALUES",
     "MULTI_PROCESS_ENV_VARS",
+    "DEFAULT_MODEL_NAME",
 ]
 
 
@@ -73,6 +74,16 @@ ENV_ALLOWED_SOURCE_HOSTS = "STT_HUB_ALLOWED_SOURCE_HOSTS"
 ENV_GARAGE_ENDPOINT = "STT_HUB_GARAGE_ENDPOINT"
 ENV_GARAGE_BUCKET = "STT_HUB_GARAGE_BUCKET"
 ENV_SINGLE_PROCESS = "STT_HUB_SINGLE_PROCESS"
+
+#: Not in the PRD section 9 list: PRD section 4.2 makes ``model`` optional on
+#: create without naming a default. This variable supplies that default; the
+#: addition is recorded in ``docs/evidence/m1/wp2.md`` (WP2 part 2).
+ENV_DEFAULT_MODEL = "STT_HUB_DEFAULT_MODEL"
+
+#: Default ``model`` when a create request omits one. Matches the canonical
+#: example in PRD section 4.1, so the documented Job shape is what an omitting
+#: client actually receives.
+DEFAULT_MODEL_NAME = "whisperx-large-v3"
 
 #: Secret-bearing fields. ``repr``/``redacted`` replace their value with a
 #: fingerprint; the plaintext is only reachable through the attribute itself.
@@ -181,6 +192,9 @@ class Settings:
     garage_endpoint: str | None = None
     garage_bucket: str | None = None
     single_process: bool = True
+    #: Default ``model`` for a create request that omits one (PRD 4.2 makes the
+    #: field optional but names no default; see ``ENV_DEFAULT_MODEL``).
+    default_model: str = DEFAULT_MODEL_NAME
 
     # -- construction ------------------------------------------------------- #
 
@@ -260,6 +274,7 @@ class Settings:
             garage_endpoint=_optional(env, ENV_GARAGE_ENDPOINT),
             garage_bucket=_optional(env, ENV_GARAGE_BUCKET),
             single_process=True,
+            default_model=_optional(env, ENV_DEFAULT_MODEL) or DEFAULT_MODEL_NAME,
         )
 
     # -- derived paths ------------------------------------------------------ #
@@ -281,6 +296,11 @@ class Settings:
     def results_dir(self) -> Path:
         """Directory holding canonical result artifacts (WP6 writes here)."""
         return self.storage_dir / "results"
+
+    @property
+    def tmp_dir(self) -> Path:
+        """Directory holding in-progress uploads (``source_adapters`` writes here)."""
+        return self.storage_dir / "tmp"
 
     # -- redaction ---------------------------------------------------------- #
 

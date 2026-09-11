@@ -902,6 +902,53 @@ class Database:
         """
         return self._read(lambda connection: Database._job_row_or_none(connection, job_id))
 
+    def find_job_by_idempotency_key(
+        self, client_id: str, idempotency_key: str | None
+    ) -> dict[str, Any] | None:
+        """Return the stored job for ``(client_id, idempotency_key)``, if any.
+
+        This is a plain idempotency *lookup*, not the arbiter: a different
+        fingerprint is not an error here because a caller may need to read the
+        durable request before it can decide. :meth:`create_job` still raises
+        :class:`IdempotencyConflictError` on the ``jobs_idem`` unique index,
+        which is what makes an application-level "look then write" safe.
+
+        Holds the store lock for exactly one short ``SELECT``: no file I/O and
+        no nested store call happens inside it.
+        """
+        if not isinstance(client_id, str) or not client_id:
+            return None
+        if not isinstance(idempotency_key, str) or not idempotency_key:
+            return None
+
+        def work(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            row = connection.execute(
+                "SELECT * FROM jobs WHERE client_id=? AND idempotency_key=?",
+                (client_id, idempotency_key),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self._read(work)
+
+    def count_jobs_by_status(self) -> dict[str, int]:
+        """Return ``{status: count}`` for every public status, zero-filled.
+
+        One short locked read with no file or network I/O; used by the metrics
+        and readiness paths and by tests that need durable-state counts.
+        """
+        counts = {state: 0 for state in sorted(FACADE_STATES)}
+
+        def work(connection: sqlite3.Connection) -> list[tuple[str, int]]:
+            rows = connection.execute(
+                "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+            ).fetchall()
+            return [(row["status"], int(row["n"])) for row in rows]
+
+        for status, count in self._read(work):
+            if status in counts:
+                counts[status] += count
+        return counts
+
     def get_job_for_client(self, job_id: str, client_id: str) -> dict[str, Any] | None:
         """Owner-scoped read: another client's job is indistinguishable from a
         missing job (returns ``None``, never a partial/403 leak).

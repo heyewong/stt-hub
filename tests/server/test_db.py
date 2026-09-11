@@ -2341,3 +2341,55 @@ def test_this_test_module_is_sanitized():
     text = Path(__file__).read_text(encoding="utf-8")
     for pattern in SECRET_PATTERNS:
         assert pattern.search(text) is None, f"test file matched {pattern.pattern!r}"
+
+
+def test_find_job_by_idempotency_key_is_a_public_locked_read(tmp_path: Path) -> None:
+    """The intake path uses a public store read, never a private attribute.
+
+    WP2 part 2 originally installed this method on ``Database`` from the HTTP
+    layer at import time. It is now a real method so the store stays the single
+    owner of its SQL and the read takes the same lock as every other read.
+    """
+    database = Database(tmp_path / "lookup.sqlite3", migrations_dir=MIGRATIONS_DIR)
+    try:
+        database.ensure_client("c1", "hash-c1")
+        job = database.create_job(
+            client_id="c1",
+            source_type="upload",
+            source_locator_json='{"type":"upload","relative_path":"inputs/x/source.wav"}',
+            model="whisperx-large-v3",
+            outbox_kind="submit",
+            outbox_payload_json="{}",
+            idempotency_key="key-1",
+            request_fingerprint="fp-1",
+        )
+        assert database.find_job_by_idempotency_key("c1", "key-1")["id"] == job["id"]
+        assert database.find_job_by_idempotency_key("c1", "other") is None
+        assert database.find_job_by_idempotency_key("c2", "key-1") is None
+        assert database.find_job_by_idempotency_key("c1", None) is None
+        assert database.find_job_by_idempotency_key("", "key-1") is None
+    finally:
+        database.close()
+
+
+def test_count_jobs_by_status_is_zero_filled_for_every_public_status(
+    tmp_path: Path,
+) -> None:
+    database = Database(tmp_path / "counts.sqlite3", migrations_dir=MIGRATIONS_DIR)
+    try:
+        database.ensure_client("c1", "hash-c1")
+        assert set(database.count_jobs_by_status()) == set(c.FACADE_STATES)
+        assert set(database.count_jobs_by_status().values()) == {0}
+        database.create_job(
+            client_id="c1",
+            source_type="upload",
+            source_locator_json='{"type":"upload","relative_path":"inputs/y/source.wav"}',
+            model="whisperx-large-v3",
+            outbox_kind="submit",
+            outbox_payload_json="{}",
+        )
+        counts = database.count_jobs_by_status()
+        assert counts["queued"] == 1
+        assert sum(counts.values()) == 1
+    finally:
+        database.close()

@@ -1,12 +1,14 @@
-"""WP2 part 1 end-to-end tests: bearer auth, error envelope, request ids,
-listing, cancel, result/artifact, health/metrics and the frozen route set.
+"""WP2 end-to-end tests: bearer auth, error envelope, request ids,
+listing, create (upload + OpenAI-compatible async), cancel, result/artifact,
+health/metrics and the frozen route set.
 
 Scope: the public facade HTTP surface built in
-``stt_hub.server.app``/``auth``/``errors`` plus ``stt_hub.config``. No network
-access of any kind: the app is constructed from injected ``Settings`` over a
-temporary SQLite file and a temporary storage directory, and no Nyralei client
-exists yet (WP4). No upload, idempotency, dispatcher, normalization, cleanup or
-webhook behaviour is exercised here - those are later work packages.
+``stt_hub.server.app``/``auth``/``errors``/``intake`` plus ``stt_hub.config``,
+``stt_hub.idempotency`` and ``stt_hub.source_adapters``. No network access of
+any kind: the app is constructed from injected ``Settings`` over a temporary
+SQLite file and a temporary storage directory, and no Nyralei client exists yet
+(WP4). No dispatcher, normalization, cleanup or webhook behaviour is exercised
+here - those are later work packages.
 
 Every literal in this module is a synthetic placeholder: tokens are short
 invented strings, hosts are ``.invalid`` names, locators are relative paths
@@ -20,6 +22,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -52,15 +55,20 @@ CLIENT_BETA = "client-beta"
 #: The complete public route set this work package implements. The OpenAPI
 #: scan below compares against it, so accidentally registering a new route
 #: (for example an internal worker endpoint) fails this test.
+#:
+#: WP2 part 2 adds the two create entry points (upload + OpenAI-compatible
+#: async); part 1's note that this exact set would have to be updated when they
+#: land is the maintenance point being exercised here.
 EXPECTED_PATHS: dict[str, set[str]] = {
     "/healthz": {"get"},
     "/readyz": {"get"},
     "/metrics": {"get"},
-    "/v1/transcriptions": {"get"},
+    "/v1/transcriptions": {"get", "post"},
     "/v1/transcriptions/{job_id}": {"get"},
     "/v1/transcriptions/{job_id}/cancel": {"post"},
     "/v1/transcriptions/{job_id}/result": {"get"},
     "/v1/transcriptions/{job_id}/artifact/{artifact}": {"get"},
+    "/v1/audio/transcriptions": {"post"},
 }
 
 #: Substrings that must never appear in a public path. A worker protocol in the
@@ -531,7 +539,7 @@ def test_every_facade_route_is_a_sync_endpoint(app) -> None:
         assert route.dependant is not None
         assert not inspect.iscoroutinefunction(route.dependant.call), route.path
         checked += 1
-    assert checked == 5, f"expected 5 /v1 routes, saw {checked}"
+    assert checked == 7, f"expected 7 /v1 routes, saw {checked}"
 
 
 def _assert_error_envelope(
@@ -937,6 +945,361 @@ def test_list_ordering_is_stable_by_created_at_then_id(
     response = client.get("/v1/transcriptions", headers=alpha)
     returned = [item["id"] for item in response.json()["data"]]
     assert returned == sorted(ids)
+
+
+# --------------------------------------------------------------------------- #
+# Create: upload and OpenAI-compatible async (WP2 part 2)
+# --------------------------------------------------------------------------- #
+
+#: A short synthetic payload. Never real audio: A15 forbids recording material.
+UPLOAD_BYTES = b"RIFF-placeholder-audio-bytes"
+
+
+def _upload(
+    client: TestClient,
+    headers: dict[str, str],
+    *,
+    payload: bytes = UPLOAD_BYTES,
+    filename: str = "sample.wav",
+    data: dict[str, str] | None = None,
+    path: str = "/v1/transcriptions",
+    key: str | None = None,
+):
+    request_headers = dict(headers)
+    if key is not None:
+        request_headers["Idempotency-Key"] = key
+    return client.post(
+        path,
+        headers=request_headers,
+        files={"file": (filename, payload, "audio/wav")},
+        data=data or {},
+    )
+
+
+def test_upload_returns_202_with_the_canonical_queued_job(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    response = _upload(client, alpha)
+    assert response.status_code == 202
+    body = response.json()
+
+    assert body["object"] == "transcription"
+    assert body["status"] == "queued"
+    assert body["progress"] == 0.0
+    assert body["source"] == {
+        "type": "upload",
+        "filename": "sample.wav",
+        "size_bytes": len(UPLOAD_BYTES),
+        "sha256": hashlib.sha256(UPLOAD_BYTES).hexdigest(),
+    }
+    assert body["model"] == "whisperx-large-v3"
+    assert body["language"] is None
+    assert body["diarize"] is False
+    assert body["min_speakers"] is None
+    assert body["max_speakers"] is None
+    assert body["dispatch_attempts"] == 0
+    assert body["upstream"] == {"provider": "nyralei", "request_id": None}
+    assert body["result"] == {"json": None, "txt": None, "srt": None}
+    assert body["error"] is None
+    assert body["metadata"] == {}
+    assert re.fullmatch(r".*Z", body["created_at"])
+    assert body["started_at"] is None
+
+
+def test_created_job_is_readable_listable_and_dispatchable(
+    app, client: TestClient, alpha: dict[str, str]
+) -> None:
+    """The 202 Job is a real durable Job: GET, list and outbox all agree."""
+    created = _upload(client, alpha, data={"language": "zh", "diarize": "true"}).json()
+
+    fetched = client.get(f"/v1/transcriptions/{created['id']}", headers=alpha)
+    assert fetched.status_code == 200
+    assert fetched.json() == created
+
+    listing = client.get("/v1/transcriptions", headers=alpha)
+    assert listing.status_code == 200
+    assert [item["id"] for item in listing.json()["data"]] == [created["id"]]
+
+    outbox = app.state.database.list_outbox(created["id"])
+    assert len(outbox) == 1
+    assert outbox[0]["kind"] == "submit"
+    assert outbox[0]["status"] == "pending"
+    payload = json.loads(outbox[0]["payload_json"])
+    assert payload["job_id"] == created["id"]
+    assert payload["source"]["type"] == "upload"
+    assert payload["source"]["rel_path"].startswith("inputs/")
+    assert "size_bytes" in payload and "sha256" in payload
+
+
+def test_created_job_result_and_artifact_are_still_409(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    created = _upload(client, alpha).json()
+    for path in (
+        f"/v1/transcriptions/{created['id']}/result",
+        f"/v1/transcriptions/{created['id']}/artifact/json",
+    ):
+        response = client.get(path, headers=alpha)
+        _assert_error_envelope(response, code="invalid_state", status=409, retryable=False)
+
+
+def test_created_job_can_be_cancelled(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    created = _upload(client, alpha).json()
+    response = client.post(f"/v1/transcriptions/{created['id']}/cancel", headers=alpha)
+    assert response.status_code == 200
+    assert response.json()["status"] == "cancelled"
+
+
+def test_upload_never_leaks_a_storage_path_or_upstream_detail(
+    app, client: TestClient, settings: Settings, alpha: dict[str, str]
+) -> None:
+    created = _upload(client, alpha).json()
+    serialized = json.dumps(created)
+    assert settings.storage_root not in serialized
+    assert settings.db_path not in serialized
+    assert settings.nyralei_base_url not in serialized
+    assert "rel_path" not in serialized
+    assert "sha256" in serialized  # the digest of the input *is* public
+    assert "upstream_phase" not in serialized
+    assert "reconcile_after" not in serialized
+
+
+def test_upload_is_owner_scoped(
+    app, client: TestClient, beta: dict[str, str], alpha: dict[str, str]
+) -> None:
+    created = _upload(client, alpha).json()
+    assert client.get(f"/v1/transcriptions/{created['id']}", headers=beta).status_code == 404
+    assert client.post(
+        f"/v1/transcriptions/{created['id']}/cancel", headers=beta
+    ).status_code == 404
+
+
+def test_upload_requires_authentication(client: TestClient) -> None:
+    response = client.post(
+        "/v1/transcriptions", files={"file": ("sample.wav", UPLOAD_BYTES, "audio/wav")}
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+
+
+def test_upload_with_an_idempotency_key_replays_the_same_job(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    first = _upload(client, alpha, key="e2e-key-1")
+    second = _upload(client, alpha, key="e2e-key-1")
+    assert first.status_code == 202
+    assert second.status_code == 202
+    assert first.json() == second.json()
+
+
+def test_upload_with_the_same_key_and_new_content_is_409(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    _upload(client, alpha, key="e2e-key-2")
+    conflict = _upload(client, alpha, key="e2e-key-2", payload=UPLOAD_BYTES + b"more")
+    _assert_error_envelope(conflict, code="idempotency_conflict", status=409, retryable=False)
+
+
+def test_upload_rejects_an_illegal_idempotency_key(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    for key in ("", "has space", "k" * 201):
+        response = _upload(client, alpha, key=key)
+        _assert_error_envelope(response, code="invalid_request", status=400, retryable=False)
+
+
+def test_upload_without_a_file_is_400(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    response = client.post("/v1/transcriptions", headers=alpha, files={"other": ("x", b"y")})
+    _assert_error_envelope(response, code="invalid_request", status=400, retryable=False)
+
+
+def test_upload_of_an_empty_file_is_400(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    response = _upload(client, alpha, payload=b"")
+    _assert_error_envelope(response, code="invalid_request", status=400, retryable=False)
+
+
+def test_upload_over_the_payload_limit_is_413(
+    tmp_path: Path, alpha: dict[str, str]
+) -> None:
+    settings = _make_settings(tmp_path, max_upload_bytes=8)
+    application = create_app(settings)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        response = _upload(client, alpha, payload=b"x" * 64)
+        _assert_error_envelope(response, code="payload_too_large", status=413, retryable=False)
+        jobs, _cursor = application.state.database.list_jobs(CLIENT_ALPHA)
+        assert jobs == []
+        tmp_dir = settings.storage_dir / "tmp"
+        assert not tmp_dir.exists() or list(tmp_dir.iterdir()) == []
+    finally:
+        application.state.database.close()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"diarize": "maybe"},
+        {"diarize": "2"},
+        {"min_speakers": "abc"},
+        {"min_speakers": "0"},
+        {"max_speakers": "-1"},
+        {"min_speakers": "10", "max_speakers": "2"},
+        {"model": "m" * 129},
+        {"model": " m"},
+        {"model": "m "},
+        {"language": "l" * 33},
+        {"metadata": "[]"},
+        {"metadata": '"text"'},
+        {"metadata": "not json"},
+    ],
+)
+def test_upload_with_an_illegal_option_is_400(
+    client: TestClient, alpha: dict[str, str], data: dict[str, str]
+) -> None:
+    response = _upload(client, alpha, data=data)
+    _assert_error_envelope(response, code="invalid_request", status=400, retryable=False)
+
+
+def test_upload_error_envelope_carries_the_route_template(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    response = _upload(client, alpha, data={"diarize": "maybe"})
+    assert response.headers["x-stt-route"] == "/v1/transcriptions"
+
+
+def test_upload_with_an_unwritable_storage_is_507(
+    tmp_path: Path, alpha: dict[str, str]
+) -> None:
+    settings = _make_settings(tmp_path)
+    settings.storage_dir.mkdir(parents=True, exist_ok=True)
+    # A regular file where the storage root's `tmp` directory belongs: the
+    # adapter cannot create it, which is a storage failure, not a client error.
+    (settings.storage_dir / "tmp").write_bytes(b"not a directory")
+    application = create_app(settings)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        response = _upload(client, alpha)
+        _assert_error_envelope(response, code="storage_full", status=507, retryable=False)
+    finally:
+        application.state.database.close()
+
+
+def test_upload_options_are_persisted_and_returned(
+    app, client: TestClient, metadata: str, alpha: dict[str, str]
+) -> None:
+    body = _upload(
+        client,
+        alpha,
+        data={
+            "model": "whisperx-large-v3",
+            "language": "zh",
+            "diarize": "true",
+            "min_speakers": "1",
+            "max_speakers": "10",
+            "metadata": metadata,
+        },
+    ).json()
+    assert body["model"] == "whisperx-large-v3"
+    assert body["language"] == "zh"
+    assert body["diarize"] is True
+    assert body["min_speakers"] == 1
+    assert body["max_speakers"] == 10
+    assert body["metadata"] == {"source": "cli", "nested": {"b": 2, "a": 1}}
+
+
+@pytest.fixture()
+def metadata() -> str:
+    return json.dumps({"source": "cli", "nested": {"b": 2, "a": 1}})
+
+
+def test_upload_defaults_the_model_from_settings(
+    tmp_path: Path, alpha: dict[str, str]
+) -> None:
+    settings = _make_settings(tmp_path, default_model="whisperx-small")
+    application = create_app(settings)
+    try:
+        client = TestClient(application, raise_server_exceptions=False)
+        body = _upload(client, alpha).json()
+        assert body["model"] == "whisperx-small"
+    finally:
+        application.state.database.close()
+
+
+def test_openai_compatible_route_returns_an_async_canonical_job(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    """PRD section 4.4: the OpenAI entry point is asynchronous and returns a Job."""
+    response = _upload(
+        client, alpha, path="/v1/audio/transcriptions", data={"model": "m", "language": "en"}
+    )
+    assert response.status_code == 202
+    body = response.json()
+    assert body["object"] == "transcription"
+    assert body["status"] == "queued"
+    assert body["model"] == "m"
+    assert body["language"] == "en"
+    assert body["source"]["type"] == "upload"
+    # The OpenAI route accepts `diarize`.
+    assert _upload(
+        client, alpha, path="/v1/audio/transcriptions", data={"diarize": "true"}
+    ).json()["diarize"] is True
+
+
+def test_openai_compatible_route_rejects_an_unknown_format_with_the_facade_envelope(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    """Errors are the facade envelope, never an OpenAI-shaped error object."""
+    response = _upload(client, alpha, path="/v1/audio/transcriptions", payload=b"")
+    _assert_error_envelope(response, code="invalid_request", status=400, retryable=False)
+    assert set(response.json()) == {"error"}
+
+
+def test_openai_compatible_route_ignores_fields_it_does_not_support_yet(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    """``response_format``/``timestamp_granularities[]`` are WP6.
+
+    Until then they must not change the answer: the response stays a canonical
+    queued Job rather than an OpenAI-shaped sync document.
+    """
+    response = _upload(
+        client,
+        alpha,
+        path="/v1/audio/transcriptions",
+        data={"response_format": "verbose_json", "timestamp_granularities[]": "word"},
+    )
+    assert response.status_code == 202
+    assert response.json()["status"] == "queued"
+    assert "segments" not in response.json()
+
+
+def test_upload_stores_no_client_filename_on_disk(
+    app, client: TestClient, settings: Settings, alpha: dict[str, str]
+) -> None:
+    marker = "PRIVATE-RECORDING"
+    body = _upload(client, alpha, filename=f"{marker}.wav").json()
+    assert body["source"]["filename"] == f"{marker}.wav"
+    for path in settings.storage_dir.rglob("*"):
+        assert marker not in path.name
+    assert (settings.storage_dir / "inputs" / body["id"] / "source.wav").is_file()
+
+
+def test_upload_input_is_fully_written_before_the_202(
+    app, client: TestClient, settings: Settings, alpha: dict[str, str]
+) -> None:
+    """PRD 4.2: the input is durable before the response, with a matching hash."""
+    body = _upload(client, alpha).json()
+    stored = settings.storage_dir / "inputs" / body["id"] / "source.wav"
+    assert stored.read_bytes() == UPLOAD_BYTES
+    assert hashlib.sha256(stored.read_bytes()).hexdigest() == body["source"]["sha256"]
+    tmp_dir = settings.storage_dir / "tmp"
+    assert not tmp_dir.exists() or list(tmp_dir.iterdir()) == []
 
 
 # --------------------------------------------------------------------------- #
@@ -1775,6 +2138,114 @@ def test_health_and_metrics_do_not_log_secrets(
     client.get("/metrics")
     assert "Bearer" not in caplog.text
     assert TOKEN_ALPHA not in caplog.text
+
+
+#: Wording that must never appear in an upload request's log records.
+#:
+#: The *header name* ``Idempotency-Key`` is deliberately absent from this list:
+#: it is public vocabulary (it is in the PRD and in the OpenAPI document) and
+#: the frozen store exception for a conflict legitimately names it in its
+#: message, which is recorded as an operator-side traceback. What must never
+#: appear is the *value* - asserted below as ``key`` - and the credential
+#: material, which is asserted directly.
+UPLOAD_LOG_SECRETS = ("Authorization", "Bearer")
+
+
+def test_upload_request_logging_carries_no_secret(
+    app,
+    client: TestClient,
+    settings: Settings,
+    alpha: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A successful upload logs no credential, key, filename or body (A15)."""
+    caplog.set_level(logging.DEBUG, logger="stt_hub")
+    filename = "PRIVATE-CORPUS-NAME.wav"
+    key = "PRIVATE-IDEMPOTENCY-KEY"
+    response = _upload(client, alpha, filename=filename, key=key)
+    assert response.status_code == 202
+
+    logged = caplog.text
+    assert logged, "the upload path must produce log records"
+    for secret in (
+        *UPLOAD_LOG_SECRETS,
+        TOKEN_ALPHA,
+        filename,
+        "PRIVATE-CORPUS-NAME",
+        key,
+        settings.storage_root,
+        settings.db_path,
+        settings.nyralei_base_url,
+        UPLOAD_BYTES.decode("ascii"),
+    ):
+        assert secret not in logged, f"logs leaked {secret!r}"
+
+
+def test_failed_upload_request_logging_carries_no_secret(
+    app,
+    client: TestClient,
+    settings: Settings,
+    alpha: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every upload failure path is equally quiet (400/409/413/507)."""
+    caplog.set_level(logging.DEBUG, logger="stt_hub")
+    filename = "PRIVATE-CORPUS-NAME.wav"
+    key = "PRIVATE-IDEMPOTENCY-KEY"
+
+    assert _upload(client, alpha, filename=filename, key="").status_code == 400
+    assert _upload(client, alpha, filename=filename, payload=b"").status_code == 400
+    assert _upload(client, alpha, filename=filename, data={"diarize": "maybe"}).status_code == 400
+    assert _upload(client, alpha, filename=filename, key=key).status_code == 202
+    assert (
+        _upload(client, alpha, filename=filename, key=key, payload=UPLOAD_BYTES + b"x").status_code
+        == 409
+    )
+    assert client.post(
+        "/v1/transcriptions", headers=alpha, files={"other": ("x", b"y")}
+    ).status_code == 400
+
+    logged = caplog.text
+    assert logged
+    for secret in (
+        *UPLOAD_LOG_SECRETS,
+        TOKEN_ALPHA,
+        filename,
+        "PRIVATE-CORPUS-NAME",
+        key,
+        settings.storage_root,
+        settings.db_path,
+        settings.nyralei_base_url,
+        UPLOAD_BYTES.decode("ascii"),
+    ):
+        assert secret not in logged, f"logs leaked {secret!r}"
+
+
+def test_upload_never_logs_the_fingerprint(
+    app,
+    client: TestClient,
+    alpha: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The fingerprint lives in the database only (PRD section 5)."""
+    caplog.set_level(logging.DEBUG, logger="stt_hub")
+    body = _upload(client, alpha, key="fingerprint-probe").json()
+    row = app.state.database.get_job(body["id"])
+    assert row["request_fingerprint"]
+    assert row["request_fingerprint"] not in caplog.text
+    assert row["request_fingerprint"] not in json.dumps(body)
+
+
+def test_upload_input_bytes_never_reach_a_log_record(
+    app, client: TestClient, alpha: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The audio body is not text: assert its bytes are not logged verbatim."""
+    caplog.set_level(logging.DEBUG, logger="stt_hub")
+    payload = os.urandom(256)
+    assert _upload(client, alpha, payload=payload).status_code == 202
+    logged = caplog.text
+    assert payload.hex() not in logged
+    assert repr(payload) not in logged
 
 
 # --------------------------------------------------------------------------- #

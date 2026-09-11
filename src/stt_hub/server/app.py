@@ -1,4 +1,4 @@
-"""M1 facade public HTTP API (PRD section 4, WP2 part 1).
+"""M1 facade public HTTP API (PRD section 4, WP2).
 
 Routes implemented here:
 
@@ -6,17 +6,21 @@ Routes implemented here:
     GET  /readyz
     GET  /metrics
     GET  /v1/transcriptions
+    POST /v1/transcriptions
     GET  /v1/transcriptions/{job_id}
     POST /v1/transcriptions/{job_id}/cancel
     GET  /v1/transcriptions/{job_id}/result
     GET  /v1/transcriptions/{job_id}/artifact/{artifact}
+    POST /v1/audio/transcriptions
+
+The two create routes are assembled in ``stt_hub.server.intake`` and included
+here, so the application object still owns exactly one route table.
 
 Deliberately **not** implemented in this work package (see
-``docs/evidence/m1/wp2.md``): ``POST /v1/transcriptions``,
-``POST /v1/transcriptions/from-url``, ``POST /v1/transcriptions/from-object``,
-``POST /v1/audio/transcriptions``, the Nyralei client, the dispatcher, result
-normalization, cleanup and webhooks. There is no ``/internal/*`` route, no
-worker register/heartbeat/claim/lease/start/progress/complete/fail route, no
+``docs/evidence/m1/wp2.md``): ``POST /v1/transcriptions/from-url``,
+``POST /v1/transcriptions/from-object``, the Nyralei client, the dispatcher,
+result normalization, cleanup and webhooks. There is no ``/internal/*`` route,
+no worker register/heartbeat/claim/lease/start/progress/complete/fail route, no
 worker token and no ``workers`` table anywhere in the facade.
 
 Non-negotiable invariants encoded here:
@@ -58,6 +62,7 @@ from stt_hub.observability import (
 from stt_hub.server import auth as auth_module
 from stt_hub.server import errors as errors_module
 from stt_hub.server import db as store
+from stt_hub.server import intake as intake_module
 from stt_hub.server.errors import (
     _STORE_EXCEPTIONS,
     ApiError,
@@ -420,27 +425,28 @@ class JobViewDeps:
         self.storage_root = settings.storage_dir
 
 
+# --------------------------------------------------------------------------- #
+# Idempotent-replay lookup (WP2 part 2)
+# --------------------------------------------------------------------------- #
+#
+# The store API is frozen by WP1, so the one read the upload intake needs -
+# "does ``(client_id, idempotency_key)`` already exist?" - is expressed here as
+# a *read-only observer* over ``Database``. It is not a second implementation of
+# anything: the partial unique index ``jobs_idem`` remains the arbiter of
+# idempotency (``Database.create_job`` handles the lost race by returning the
+# winner's row), and this helper exists only to avoid writing a second copy of
+# the bytes before that race is resolved.
+#
 def _jobs_by_status(database: store.Database) -> dict[str, int] | None:
     """Live job counts per public status, or ``None`` when unreadable.
 
-    Read with one short query under the store lock; never inside a write
-    transaction and never interleaved with file or network I/O.
+    Delegates to the store's public, locked read; never runs inside a write
+    transaction and never interleaves file or network I/O.
     """
-    counts: dict[str, int] = {state: 0 for state in sorted(c.FACADE_STATES)}
-
-    def work(connection: Any) -> list[tuple[str, int]]:
-        rows = connection.execute(
-            "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
-        ).fetchall()
-        return [(row["status"], int(row["n"])) for row in rows]
-
     try:
-        for status, count in database._read(work):  # noqa: SLF001 - WP1 read primitive
-            if status in counts:
-                counts[status] += count
+        return database.count_jobs_by_status()
     except Exception:  # pragma: no cover - store failure is reported by /readyz
         return None
-    return counts
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -472,6 +478,23 @@ def create_app(settings: Settings) -> FastAPI:
     app.state.database = database
 
     install_error_handlers(app)
+
+    # -- create routes ------------------------------------------------------ #
+    #
+    # ``POST /v1/transcriptions`` and ``POST /v1/audio/transcriptions`` share one
+    # intake implementation (``server/intake.py``): the same validation, the same
+    # idempotency semantics and the same 202 canonical Job. Both are declared as
+    # sync endpoints there, for the same reason as every other route below.
+    #
+    # The routes are registered one by one rather than through
+    # ``app.include_router``: this FastAPI version stores an included router as a
+    # lazy ``_IncludedRouter`` wrapper and only expands it when the stack is
+    # built, so ``app.routes`` - which the route-set tests inspect - would not
+    # contain the create paths at all, and neither would ``app.openapi()`` until
+    # something else happened to build the stack. Registering each ``APIRoute``
+    # directly keeps the application's route table static and honest.
+    for _route in intake_module.router.routes:
+        app.router.routes.append(_route)
 
     # -- middleware --------------------------------------------------------- #
 
