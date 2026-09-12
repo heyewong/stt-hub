@@ -89,7 +89,17 @@ services:
       STT_HUB_SINGLE_PROCESS: "true"
       # Optional: extra non-secret configuration as a strict KEY=VALUE file.
       # Leave it unset to configure entirely through the environment below.
-      STT_HUB_ENV_FILE: ${STT_HUB_ENV_FILE:-}
+      #
+      # The bare-key form (`KEY:` with no value) is how this file expresses an
+      # **unset optional** variable. Compose renders it as YAML `null`, which
+      # `docker run` turns into "this variable is not set" - the container never
+      # sees an entry at all. That is deliberate and is the only representation
+      # the facade accepts for "unset": an empty *string* is a malformed
+      # explicit value and refuses start-up, because a deployment that names a
+      # variable and passes nothing is indistinguishable from a stale
+      # lower-precedence source (M1-R4-001). `${VAR:-}` and `${VAR-}` both
+      # render as `""`, so neither may be used for an optional pass-through.
+      STT_HUB_ENV_FILE:
 
       # -- durable state (PRD section 9) ------------------------------------ #
       STT_HUB_DB: "/var/lib/stt-hub/jobs.db"
@@ -128,7 +138,9 @@ services:
       STT_HUB_DEFAULT_MODEL: ${STT_HUB_DEFAULT_MODEL:-whisperx-large-v3}
 
       # -- URL source allowlist and timeouts --------------------------------- #
-      STT_HUB_ALLOWED_SOURCE_HOSTS: ${STT_HUB_ALLOWED_SOURCE_HOSTS:-}
+      # Unset optional: an empty allowlist is expressed by the variable being
+      # absent, never by `""` (see the note under STT_HUB_ENV_FILE).
+      STT_HUB_ALLOWED_SOURCE_HOSTS:
       STT_HUB_SOURCE_CONNECT_TIMEOUT_SECONDS: "10"
       STT_HUB_SOURCE_TIMEOUT_SECONDS: "120"
 
@@ -160,12 +172,13 @@ services:
       # treats Garage as disabled and reads no Garage credential (see
       # `src/stt_hub/config.py`); once an endpoint and a bucket are both set,
       # the access key and the secret key are REQUIRED and only the session
-      # token is optional. All six variables below are therefore plain
-      # pass-throughs that render as an empty entry when the operator supplies
-      # nothing - the value a Compose renderer uses for an unset optional
-      # entry, which the settings loader accepts as "unset".
-      STT_HUB_GARAGE_ENDPOINT: ${STT_HUB_GARAGE_ENDPOINT:-}
-      STT_HUB_GARAGE_BUCKET: ${STT_HUB_GARAGE_BUCKET:-}
+      # token is optional. The endpoint and the bucket are therefore plain
+      # pass-throughs expressed as bare `null` keys: an operator who supplies
+      # nothing gets no entry at all, which is the only representation the
+      # settings loader accepts for "Garage disabled" (M1-R4-001). The two
+      # non-secret defaults below keep their documented values.
+      STT_HUB_GARAGE_ENDPOINT:
+      STT_HUB_GARAGE_BUCKET:
       STT_HUB_GARAGE_MODE: ${STT_HUB_GARAGE_MODE:-passthrough}
       STT_HUB_GARAGE_REGION: ${STT_HUB_GARAGE_REGION:-garage}
       STT_HUB_GARAGE_PRESIGN_TTL_SECONDS: "900"

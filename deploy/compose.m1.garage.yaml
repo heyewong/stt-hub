@@ -1,13 +1,18 @@
 # M1 facade deployment unit (WP8) - Garage object source override.
 #
-# This file is an **override**, not a second deployment unit. It is applied on
-# top of the base artifact, and only for the two Garage-enabled shapes
-# documented in docs/m1/runbook.md section 2.3:
+# This file is an **override**, not a second deployment unit, and it is an
+# **enabled-shape artifact**: applying it asserts that this deployment has a
+# Garage, so it requires its three enablement inputs (endpoint, bucket and the
+# credential document path) at render time. It is applied on top of the base
+# artifact, and only for the two Garage-enabled shapes documented in
+# docs/m1/runbook.md section 2.3:
 #
 #   (b) long-lived key     - the mounted document names the access key and the
 #                            secret key and stops there;
 #   (c) temporary creds    - the same document also names the session token.
 #
+#   STT_HUB_GARAGE_ENDPOINT=... STT_HUB_GARAGE_BUCKET=... \
+#   STT_HUB_GARAGE_SECRET_FILE=... \
 #   docker compose -f deploy/compose.m1.yaml \
 #                  -f deploy/compose.m1.garage.yaml config
 #   docker compose -f deploy/compose.m1.yaml \
@@ -17,11 +22,13 @@
 # file must therefore not declare the Garage secret, must not mount it, and must
 # not name a `/run/secrets/...` Garage path - a base deployment that runs on a
 # host with no Garage credential file at all is the ordinary shape (a), and it
-# has to render and start without one. Everything Garage-specific lives here.
+# has to render and start without one. Everything Garage-specific lives here,
+# and this file does not need to render a disabled deployment: shape (a) is the
+# base file alone (M1-R4-001).
 #
 # It still defines exactly one service, the facade, and does not introduce a
 # second replica, a Worker, Kafka, a consumer or a second queue: it adds one
-# secret declaration, one read-only mount and six environment entries to the
+# secret declaration, one read-only mount and five environment entries to the
 # service the base file already declares. Compose merges the two files by
 # service name; `secrets:` at the service level is merged by source name and
 # `environment:`/top-level `secrets:` by key.
@@ -48,34 +55,35 @@ services:
       - stt_hub_garage_secret
 
     environment:
-      # The switch that selects the capability. These two are plain
-      # pass-throughs: the settings loader treats an endpoint or a bucket that
-      # renders as an empty entry as "Garage disabled", and only a deployment
-      # that sets both of them is held to the credential contract below.
-      STT_HUB_GARAGE_ENDPOINT: ${STT_HUB_GARAGE_ENDPOINT:-}
-      STT_HUB_GARAGE_BUCKET: ${STT_HUB_GARAGE_BUCKET:-}
+      # This file is an **enabled-shape** artifact (M1-R4-001): applying it is
+      # the operator's statement "this deployment has a Garage", so its three
+      # enablement inputs are required *at render time* with `${VAR:?}`. A
+      # render that does not supply them fails immediately and names the missing
+      # variable, instead of quietly producing a disabled deployment that looks
+      # enabled. The base file - not this one - is what expresses shape (a).
+      #
+      # Per-key `_FILE` overrides are deliberately not offered here. All three
+      # credential variables read the ONE mounted document, so the render-time
+      # input is the document itself; accepting a per-key override as well would
+      # mean the same credential could be declared in two places with no rule
+      # for which wins.
+      STT_HUB_GARAGE_ENDPOINT: ${STT_HUB_GARAGE_ENDPOINT:?set STT_HUB_GARAGE_ENDPOINT to the Garage S3 endpoint}
+      STT_HUB_GARAGE_BUCKET: ${STT_HUB_GARAGE_BUCKET:?set STT_HUB_GARAGE_BUCKET to the bucket the facade reads}
       # All three credential variables read the ONE mounted document. The
       # access key and the secret key are required once Garage is selected, so a
       # document that half-fills them refuses start-up naming the missing
-      # variable; the session token is the single optional member, and its
-      # absence (or an empty `_FILE` entry) is the ordinary long-lived-key
-      # deployment rather than an error.
-      #
-      # The `_FILE` paths follow the same endpoint switch as the capability
-      # itself: a render that supplies no endpoint sets no Garage path at all,
-      # and the operator may still override each path individually with
-      # `STT_HUB_GARAGE_*_KEY_SECRET_FILE`.
-      STT_HUB_GARAGE_ACCESS_KEY_FILE: ${STT_HUB_GARAGE_ENDPOINT:+${STT_HUB_GARAGE_ACCESS_KEY_SECRET_FILE:-/run/secrets/stt_hub_garage_secret}}
-      STT_HUB_GARAGE_SECRET_KEY_FILE: ${STT_HUB_GARAGE_ENDPOINT:+${STT_HUB_GARAGE_SECRET_KEY_SECRET_FILE:-/run/secrets/stt_hub_garage_secret}}
-      STT_HUB_GARAGE_SESSION_TOKEN_FILE: ${STT_HUB_GARAGE_ENDPOINT:+${STT_HUB_GARAGE_SESSION_TOKEN_SECRET_FILE:-/run/secrets/stt_hub_garage_secret}}
+      # variable; the session token is the single optional member, and omitting
+      # its line is the ordinary long-lived-key deployment rather than an error.
+      STT_HUB_GARAGE_ACCESS_KEY_FILE: /run/secrets/stt_hub_garage_secret
+      STT_HUB_GARAGE_SECRET_KEY_FILE: /run/secrets/stt_hub_garage_secret
+      STT_HUB_GARAGE_SESSION_TOKEN_FILE: /run/secrets/stt_hub_garage_secret
 
 secrets:
   # The Garage credential document. It is a file on the deployment host, mode
   # 0600, owned by the service account, and it never lives in git, in the image
-  # or in this compose file. The interpolation has a **default** (`:-`), not a
-  # required value: rendering the Garage override without naming a document is
-  # still legal - that deployment simply renders the service with an empty
-  # Garage endpoint and no Garage credential is read, exactly as in shape (a).
-  # A *selected* Garage is what requires the document to exist on the host.
+  # or in this compose file. Naming it is required, exactly like the endpoint
+  # and the bucket: an override render that does not say where the credential
+  # material is must fail rather than start a Garage-enabled facade with no
+  # credential.
   stt_hub_garage_secret:
-    file: ${STT_HUB_GARAGE_SECRET_FILE:-/etc/stt-hub/garage.secret}
+    file: ${STT_HUB_GARAGE_SECRET_FILE:?set STT_HUB_GARAGE_SECRET_FILE to the 0600 Garage credential document}

@@ -55,9 +55,8 @@ COMPOSE_PATH = REPO_ROOT / "deploy" / "compose.m1.yaml"
 #: The narrow Garage-only Compose override (M1-R3-002). It is not a second
 #: deployment unit: shapes (b)/(c) are the base file plus this one.
 GARAGE_OVERRIDE_PATH = REPO_ROOT / "deploy" / "compose.m1.garage.yaml"
-#: The systemd Garage capability drop-in, installed only on a host with Garage.
-GARAGE_DROPIN_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub-garage.conf"
 UNIT_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub.service"
+SYSTEMD_DIR = REPO_ROOT / "deploy" / "systemd"
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
 RUNBOOK_PATH = REPO_ROOT / "docs" / "m1" / "runbook.md"
 CONFIG_PATH = REPO_ROOT / "src" / "stt_hub" / "config.py"
@@ -1763,16 +1762,63 @@ def test_a_session_token_remains_optional_and_is_used_when_present(
     assert settings.garage_session_token == "placeholder-session"
 
 
-def test_an_empty_rendered_optional_entry_is_unset_not_a_refusal(
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "STT_HUB_ALLOWED_SOURCE_HOSTS",
+        "STT_HUB_CLIENT_ID",
+        "STT_HUB_DEFAULT_MODEL",
+        "STT_HUB_NYRALEI_TOKEN",
+        "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
+    ],
+)
+def test_an_empty_present_value_is_refused_not_treated_as_unset(
+    tmp_path: Path, variable: str
+) -> None:
+    """M1-R4-001: "optional" means *absent*, not *blank*.
+
+    R3 made every generic blank value mean "unset" so a rendered ``KEY: ""``
+    would start the facade. That was the wrong end of the fix: it silently
+    collapsed an explicit-but-empty client identity to ``default``, turned an
+    explicit-but-empty allowlist into "no URL source", and let a blank
+    ``<VAR>_FILE`` fall through to an older credential. The rendered artifact now
+    expresses "unset" as YAML ``null`` (or omits the key), and every one of these
+    blank entries is a start-up refusal that names its variable.
+
+    ``STT_HUB_NYRALEI_TOKEN`` is included on purpose: it is an *optional* secret,
+    and it is still refused when it is present and blank. Only an **absent** key
+    - or a multi-key *document* that omits the one documented-optional member -
+    means "unset" for it.
+    """
+    document = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+    )
+    overrides: dict[str, str] = {
+        "STT_HUB_GARAGE_ACCESS_KEY_FILE": str(document),
+        "STT_HUB_GARAGE_SECRET_KEY_FILE": str(document),
+        "STT_HUB_GARAGE_SESSION_TOKEN_FILE": str(document),
+        variable: "",
+        **_SELECTED_GARAGE,
+    }
+    with pytest.raises(ConfigError) as excinfo:
+        Settings.from_env(_garage_settings_env(tmp_path, **overrides))
+    message = str(excinfo.value)
+    assert variable in message
+    # The refusal names the variable and carries no value.
+    assert "<garage-fixture-key-b>" not in message
+    assert "placeholder-secret" not in message
+
+
+def test_an_absent_optional_value_is_still_unset_not_a_refusal(
     tmp_path: Path,
 ) -> None:
-    """M1-R3-001: what a Compose renderer writes for an unset variable.
+    """The complement of the test above: *absence* is what means "unset".
 
-    A rendered Compose document represents an unset optional environment entry
-    as an empty string (``KEY: ""``), and that string is what `docker run` puts
-    in the container. For the *optional* variables that is the correct meaning -
-    the operator supplied nothing - so the loader accepts it as unset. Required
-    values keep failing closed; see the tests below.
+    A selected Garage with a two-key document omits the session token, and an
+    optional string that is simply not set falls back to its documented default.
+    Neither is a blank explicit value, so neither may refuse.
     """
     document = _garage_document(
         tmp_path,
@@ -1784,14 +1830,7 @@ def test_an_empty_rendered_optional_entry_is_unset_not_a_refusal(
             tmp_path,
             STT_HUB_GARAGE_ACCESS_KEY_FILE=str(document),
             STT_HUB_GARAGE_SECRET_KEY_FILE=str(document),
-            # What the enabled shapes render when the deployment supplies no
-            # session token, no source allowlist and no client id/model, and
-            # what the base shape renders for its unset optionals.
-            STT_HUB_GARAGE_SESSION_TOKEN_FILE="",
-            STT_HUB_ALLOWED_SOURCE_HOSTS="",
-            STT_HUB_DEFAULT_MODEL="",
-            STT_HUB_CLIENT_ID="",
-            STT_HUB_NYRALEI_TOKEN="",
+            STT_HUB_GARAGE_SESSION_TOKEN_FILE=str(document),
             **_SELECTED_GARAGE,
         )
     )
@@ -1800,8 +1839,6 @@ def test_an_empty_rendered_optional_entry_is_unset_not_a_refusal(
     assert settings.default_model == DEFAULT_MODEL_NAME
     assert settings.client_id == "default"
     assert settings.nyralei_token is None
-    # The capability is still fully configured: accepting the empty *optional*
-    # entry did not weaken anything the deployment actually supplied.
     assert settings.garage_configured is True
     assert settings.garage_access_key == "<garage-fixture-key-b>"
 
@@ -1848,58 +1885,78 @@ def test_the_environment_file_still_refuses_an_empty_assignment(
 
 
 # --------------------------------------------------------------------------- #
-# 8. The systemd Garage capability drop-in
+# 8. The systemd Garage workflow has one owner: the operator's own fragment
 # --------------------------------------------------------------------------- #
 #
-# The tracked environment template deliberately leaves the Garage switch
-# commented out, so the documented systemd deployment is shape (a). A host with a
-# Garage turns the capability on with the drop-in; the two halves have to be
-# turned on together, because the settings loader holds a *selected* Garage to
-# the full credential contract.
+# M1-R4-002 removed `deploy/systemd/stt-hub-garage.conf`. The tracked systemd
+# surface is now exactly one unit, and the only owner of the Garage endpoint,
+# bucket and credential material on a systemd host is the operator's own
+# non-tracked `/etc/systemd/system/stt-hub.service.d/*.conf` fragment (or an
+# operator-owned `EnvironmentFile`), documented in runbook section 2.2. Two
+# properties are pinned below: no tracked Garage unit/drop-in exists, and the
+# tracked environment template still installs Garage-disabled.
 
 
-def test_the_garage_dropin_is_a_service_fragment_not_a_unit() -> None:
-    """It must be a drop-in: one ``[Service]`` section, no unit of its own."""
-    assert GARAGE_DROPIN_PATH.is_file(), "the Garage drop-in is missing"
-    text = GARAGE_DROPIN_PATH.read_text(encoding="utf-8")
-    sections = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip().startswith("[") and not line.strip().startswith("#")
-    ]
-    assert sections == ["[Service]"], (
-        f"the drop-in must declare exactly one [Service] section; got {sections}"
+def test_no_tracked_systemd_artifact_enables_garage() -> None:
+    """The tracked systemd directory holds one unit and no Garage fragment.
+
+    A second tracked artifact is what made the R3 workflow ambiguous: it told the
+    operator both to edit the fragment and to add the same declarations to the
+    main unit. The unit is the whole tracked surface; Garage is expressed in the
+    operator's own non-tracked file (runbook section 2.2), so a credential is
+    never declared in two places and never appears in a tracked file.
+    """
+    tracked = sorted(path.name for path in SYSTEMD_DIR.iterdir() if path.is_file())
+    assert tracked == [UNIT_PATH.name], (
+        "the only tracked systemd artifact must be the facade unit; found "
+        f"{tracked}"
     )
-    for forbidden in ("ExecStart", "User=", "Restart="):
-        for line in _directive_lines(text):
-            assert not line.startswith(forbidden), (
-                f"the drop-in must not redeclare {forbidden!r}: it is a "
-                "capability fragment, not a second unit"
+    assert not (SYSTEMD_DIR / "stt-hub-garage.conf").exists(), (
+        "the Garage drop-in was removed in M1-R4-002; Garage belongs to the "
+        "operator's own service fragment, not to a tracked artifact"
+    )
+    # Nothing tracked may ship a live Garage switch or credential assignment.
+    for path in SYSTEMD_DIR.iterdir():
+        if not path.is_file():
+            continue
+        for line in _directive_lines(path.read_text(encoding="utf-8")):
+            assert "STT_HUB_GARAGE" not in line, (
+                f"{path.name} configures Garage ({line!r}); the tracked unit "
+                "must stay Garage-disabled"
             )
 
 
-def test_the_garage_dropin_assigns_no_secret_value() -> None:
-    """Every credential line is commented out; the switch is opt-in.
+def test_the_runbook_documents_one_owner_for_the_systemd_garage_workflow() -> None:
+    """Runbook 2.2 must name exactly one place the operator declares Garage.
 
-    The installed-but-unedited drop-in must leave the deployment in the disabled
-    shape: a live ``Environment=STT_HUB_GARAGE_ENDPOINT`` here would select a
-    capability whose credentials do not exist, and a live credential assignment
-    would put a secret in `systemctl show`.
+    The removed drop-in is described in the rejection record as "neither an
+    installed enabled configuration nor a single clear template workflow". The
+    replacement has to be a single procedure: the operator's own fragment under
+    ``/etc/systemd/system/stt-hub.service.d/``, pointing ``_FILE`` variables at
+    one 0600 document. The tracked unit is never edited for Garage.
     """
-    text = GARAGE_DROPIN_PATH.read_text(encoding="utf-8")
-    live = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip().startswith("Environment=")
-    ]
-    assert not live, (
-        "every Environment= line in the drop-in must be a commented example; "
-        f"found live directives {live}"
+    text = RUNBOOK_PATH.read_text(encoding="utf-8")
+    assert "stt-hub-garage.conf" not in text, (
+        "the runbook still installs the removed Garage drop-in"
     )
-    for variable in SECRET_ASSIGNMENT_VARIABLES:
-        assert f"Environment={variable}=" not in text, (
-            f"the drop-in assigns {variable} as a systemd environment value"
+    assert "/etc/systemd/system/stt-hub.service.d/" in text, (
+        "runbook 2.2 must name the operator-owned fragment directory"
+    )
+    for fragment in (
+        "Environment=STT_HUB_GARAGE_ENDPOINT=",
+        "Environment=STT_HUB_GARAGE_BUCKET=",
+        "Environment=STT_HUB_GARAGE_ACCESS_KEY_FILE=",
+        "Environment=STT_HUB_GARAGE_SECRET_KEY_FILE=",
+        "Environment=STT_HUB_GARAGE_SESSION_TOKEN_FILE=",
+    ):
+        assert fragment in text, (
+            f"runbook 2.2 must show the fragment declaration {fragment!r}"
         )
+    # The procedure must not require editing the tracked unit as well.
+    assert "add them to the main unit" not in text, (
+        "the runbook must not tell the operator to mirror a Garage credential "
+        "declaration into the tracked unit"
+    )
 
 
 def test_the_tracked_env_template_leaves_garage_disabled() -> None:
@@ -1924,6 +1981,15 @@ def test_the_tracked_env_template_leaves_garage_disabled() -> None:
         "source; the settings loader would then require the access key and the "
         "secret key and the documented deployment would refuse start-up"
     )
+    # Neither may any live `_FILE` Garage path be assigned by the template: the
+    # credential paths are the operator fragment's business (runbook 2.2).
+    for key in values:
+        assert not key.startswith("STT_HUB_GARAGE_") or key in (
+            "STT_HUB_GARAGE_MODE",
+            "STT_HUB_GARAGE_REGION",
+            "STT_HUB_GARAGE_PRESIGN_TTL_SECONDS",
+            "STT_HUB_GARAGE_PATH_STYLE",
+        ), f"the tracked template assigns the Garage variable {key}"
     # And the template really does start through the production loader.
     env = dict(values)
     env["STT_HUB_DB"] = "/placeholder/jobs.db"

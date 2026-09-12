@@ -43,10 +43,20 @@ here rather than by each caller:
 * an **optional** secret (the Garage session token, whose absence is the normal
   long-lived-credential deployment) resolves to ``None`` when nothing supplies
   it, and "nothing supplies it" includes a multi-key document that simply does
-  not name it. ``Variable=`` is treated the same way for those variables only -
-  "omitted" and "present but empty" mean the same thing for a value whose
-  documented meaning is "no temporary session", so refusing one and accepting
-  the other would be an arbitrary distinction an operator cannot see.
+  not name it. ``Variable=`` inside such a *document* is treated the same way
+  for those variables only - "omitted" and "present but empty" mean the same
+  thing for a value whose documented meaning is "no temporary session", so
+  refusing one and accepting the other would be an arbitrary distinction an
+  operator cannot see. That is a property of the *document* branch and of no
+  other source.
+* a source that is **present but blank** anywhere else is a refusal rather than
+  an absence: an empty ``<VAR>``, an empty ``<VAR>_FILE`` and an empty entry in
+  the process environment all say "this deployment names the variable and
+  supplied nothing". A blank ``_FILE`` in particular must never be read as "no
+  file named", because that would let a lower-precedence credential directory
+  supply a *stale* value during an operator change (M1-R4-001). Deployment
+  mechanisms express "unset" by omission, or by a YAML ``null`` entry - never by
+  an empty string.
 
 :func:`load_secret` therefore takes ``required``, and
 :meth:`stt_hub.config.Settings.from_env` passes it through instead of catching a
@@ -490,6 +500,14 @@ def load_secret(
     4. ``None`` - leave the variable unset so :meth:`Settings.from_env` applies
        its own default (or its own "required" refusal).
 
+    Sources 1 and 2 are *present* or *absent*, and "present but blank" is a
+    refusal in both: a deployment that named an explicit value or a file path
+    and supplied nothing is malformed, not unconfigured. Because those refusals
+    are raised before the next branch runs, a blank higher-precedence source can
+    never resolve through a lower one (M1-R4-001). Only a genuinely absent key
+    (`None`) steps down the rank, which is what keeps the documented rotation
+    path - replace ``$CREDENTIALS_DIRECTORY/<credential>`` and restart - working.
+
     ``credential`` is the name the unit used in ``LoadCredential=`` and defaults
     to the mapping in :data:`CREDENTIAL_NAMES`, so the caller never has to
     repeat the spelling. The file's contents are used minus a single trailing
@@ -498,12 +516,13 @@ def load_secret(
     client token would either refuse every request or (worse) authenticate
     against a default that should not exist.
 
-    A ``_FILE`` value that is set but **blank** is treated as unset, not as a
-    hard error: a blank path names no file, and it is the representation a
-    Compose renderer produces for an unset optional entry
-    (``STT_HUB_GARAGE_ACCESS_KEY_FILE: ""``). An explicit non-blank path whose
-    *file* is empty or missing remains a refusal - that is a deployment that
-    pointed at something broken.
+    A ``_FILE`` value that is set but **blank** is a hard error: the deployment
+    said "read this variable from a file" and did not say which. It is refused
+    *before* the credential-directory branch is considered, so a malformed
+    higher-precedence source can never fall through to an older credential
+    (M1-R4-001). An explicit non-blank path whose *file* is empty or missing
+    remains a refusal too: that is a deployment that pointed at something
+    broken.
 
     ``required`` carries the source's own required/optional contract into the
     file and credential branches rather than leaving it to the caller:
@@ -524,17 +543,23 @@ def load_secret(
     direct = env.get(variable)
     if direct is not None and direct.strip():
         return direct
+    if direct is not None:
+        # Present but blank: the deployment named the variable and supplied
+        # nothing. It is refused **here**, before the ``_FILE`` and
+        # credential-directory branches run, so a blank explicit value can never
+        # silently fall through to a stale lower-precedence credential (a
+        # rotation that looks applied and was not). Absence - the key not being
+        # in the mapping at all - is the only thing that steps down the rank.
+        raise ConfigError(f"{variable} must be a non-empty string")
 
     file_var = variable + FILE_SUFFIX
     file_path = env.get(file_var)
-    if file_path is not None:
-        if not file_path.strip():
-            # A blank ``_FILE`` means the same thing as an absent one: the
-            # variable is unset. This is the Compose case - an unset optional
-            # entry renders as ``KEY: ""`` - and it is safe because an explicit
-            # path is what selects the file branch; an empty one selects
-            # nothing and leaves ``required`` to decide the outcome below.
-            file_path = None
+    if file_path is not None and not file_path.strip():
+        # Present but blank is not the same statement as absent: the deployment
+        # selected the file source and named no file. Refusing here - before the
+        # credential directory is consulted - is what stops a blank explicit
+        # source from silently resolving to a stale credential-directory value.
+        raise ConfigError(f"{file_var} must not be empty when it is set")
     if file_path is not None:
         name = Path(file_path).name
         text = _read_text_file(Path(file_path), what=f"secret file {name}")
@@ -558,13 +583,4 @@ def load_secret(
                     text, variable, what=f"credential {name}", required=required
                 )
 
-    if direct is not None:
-        # Present but blank. For a **required** secret this is a deployment
-        # that forgot the value, and it stays a refusal (the client token must
-        # keep failing closed). For an optional secret it is the same "unset"
-        # statement as an omitted key, which is how a Compose renderer writes an
-        # unset optional entry (``STT_HUB_NYRALEI_TOKEN: ""``).
-        if required:
-            raise ConfigError(f"{variable} must be a non-empty string")
-        return None
     return None

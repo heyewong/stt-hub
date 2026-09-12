@@ -3478,34 +3478,20 @@ def test_missing_required_variable_refuses_startup(missing: str) -> None:
         ("STT_HUB_DISPATCH_INTERVAL_SECONDS", "0"),
         ("STT_HUB_DISPATCH_INTERVAL_SECONDS", "nan"),
         ("STT_HUB_UNCERTAINTY_TTL_SECONDS", "-1"),
-        # An empty value for an *optional* string is "unset", not an illegal
-        # value: a Compose renderer writes an unset optional entry as exactly
-        # this, and M1-R3-001 requires the rendered environment to be accepted.
-        # The two variables below are asserted that way in
-        # `test_an_empty_optional_string_is_unset_not_an_illegal_value`, and the
-        # strict *environment-file* grammar still refuses `KEY=` for every key.
+        # An empty value for an optional *string* is a malformed explicit value,
+        # not "unset" (M1-R4-001): a deployment that names the variable and
+        # supplies nothing is refused, naming the variable, rather than silently
+        # collapsing a client identity to `default` or an allowlist to "no URL
+        # source". The published Compose artifact expresses "unset" as YAML
+        # `null`, which the container never sees as an entry at all.
+        ("STT_HUB_CLIENT_ID", ""),
+        ("STT_HUB_ALLOWED_SOURCE_HOSTS", ""),
     ],
 )
 def test_illegal_value_refuses_startup(key: str, value: str) -> None:
     with pytest.raises(ConfigError) as excinfo:
         Settings.from_env(_env(**{key: value}))
     assert key in str(excinfo.value)
-
-
-@pytest.mark.parametrize("key", ["STT_HUB_CLIENT_ID", "STT_HUB_ALLOWED_SOURCE_HOSTS"])
-def test_an_empty_optional_string_is_unset_not_an_illegal_value(key: str) -> None:
-    """`KEY=""` for an optional string means "the operator configured nothing".
-
-    This is the representation a Compose renderer produces for an unset optional
-    environment entry, so it has to be accepted for the published artifact to
-    start (M1-R3-001). Required variables are unaffected - an empty
-    `STT_HUB_CLIENT_TOKEN` still refuses, which the neighbouring tests assert.
-    """
-    settings = Settings.from_env(_env(**{key: ""}))
-    if key == "STT_HUB_CLIENT_ID":
-        assert settings.client_id == "default"
-    else:
-        assert settings.allowed_source_hosts == ()
 
 
 @pytest.mark.parametrize("value", ["false", "False", "0", "no", "yes", "", "1"])

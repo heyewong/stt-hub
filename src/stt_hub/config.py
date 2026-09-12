@@ -251,32 +251,40 @@ def _require(env: Mapping[str, str], name: str) -> str:
 def _optional(env: Mapping[str, str], name: str) -> str | None:
     """Read an optional string variable.
 
-    ``None`` (absent), ``""`` and a whitespace-only value all mean *unset*.
-    That is a statement about this process's own environment, not a relaxation
-    of a deployment's contract:
+    "Optional" means **absent**, not *blank*. ``None`` - the key is not in the
+    mapping at all - is the one and only representation of "the operator
+    configured nothing". A key that is present with an empty or whitespace-only
+    value is a malformed explicit value and refuses start-up.
 
-    * an operator who ``export``s a variable from an unset shell variable
-      exports an **empty string** - the value is present in ``os.environ`` and
-      is indistinguishable from "not configured", which is exactly what it
-      means;
-    * one environment slice deliberately uses the empty string as the
-      *omitted* representation: a Compose renderer prints an unset optional
-      environment entry as ``KEY: ""``. Refusing it would make a rendered
-      artifact unstartable, and the alternative - filtering the empty entries
-      out of the render before handing it to this loader - would mean testing a
-      configuration that differs from the published one (M1-R3-001).
+    That strictness is deliberate: it is what keeps a higher-precedence source
+    fail-closed. A deployment mechanism that wants to express "unset" must leave
+    the key out, or render it as YAML ``null`` (which docker turns into "no
+    value"); it must not pass ``""``. The published base Compose file does
+    exactly that, so a rendered artifact never has to be filtered before the
+    loader sees it (M1-R3-001) and ``STT_HUB_CLIENT_ID=""`` /
+    ``STT_HUB_ALLOWED_SOURCE_HOSTS=""`` are refusals again (M1-R4-001).
 
-    Required values keep failing closed: they go through :func:`_require`,
-    which refuses both absent and empty. The strict *empty assignment* rule of
-    the environment-file grammar is likewise unchanged - ``read_env_file``
-    still refuses ``KEY=`` in ``STT_HUB_ENV_FILE``/``/etc/stt-hub/stt-hub.env``
-    because omitting the line is how that file expresses "use the default".
+    Required values fail closed too, through :func:`_require`, which refuses
+    absent *and* empty. The strict *empty assignment* rule of the
+    environment-file grammar is likewise unchanged - ``read_env_file`` refuses
+    ``KEY=`` in ``STT_HUB_ENV_FILE``/``/etc/stt-hub/stt-hub.env`` because
+    omitting the line is how that file expresses "use the default".
+
+    The one place "present but empty" means *unset* is a **multi-key secret
+    document** that omits, or writes empty, the single documented-optional
+    member (the Garage session token). That rule lives in
+    :func:`stt_hub.secrets.load_secret` behind ``required=False`` and is not a
+    property of generic optional strings.
     """
     raw = env.get(name)
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
-        return None
+        # An empty value is unambiguous here: the operator wrote the variable
+        # and supplied nothing. Treating it as unset would silently change
+        # behaviour (a client identity collapsing to `default`, an allowlist
+        # collapsing to "no URL source"), so it is refused.
+        raise ConfigError(f"{name} must not be empty when it is set")
     return raw.strip()
 
 
