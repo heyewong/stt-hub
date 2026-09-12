@@ -900,6 +900,13 @@ def create_app(
     app.state.deps = deps
     app.state.settings = settings
     app.state.database = database
+    # Top-level mirrors of the two loop switches. The authoritative flags live on
+    # ``deps`` (the lifespan and /readyz consult those), but a release check or an
+    # operator must be able to ask the app itself whether it was asked to run the
+    # dispatcher and the cleanup loop without knowing the internal container, so
+    # the same booleans are published here too.
+    app.state.dispatcher_enabled = bool(run_dispatcher)
+    app.state.cleanup_enabled = bool(run_cleanup)
     # An eager dispatcher is exposed on the state even when the lifespan has not
     # run yet (``TestClient`` without a context manager, for instance), so a test
     # always has one object to call ``run_once`` on.

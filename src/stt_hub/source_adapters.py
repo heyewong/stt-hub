@@ -61,6 +61,7 @@ import ipaddress
 import os
 import re
 import socket
+import ssl
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -726,6 +727,358 @@ def validate_source_url(
     return normalise_source_url(url)
 
 
+def resolve_validated_addresses(
+    url: Any,
+    *,
+    allowed_hosts: Sequence[str] | None,
+    resolver: Any = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Validate ``url`` **and return the exact addresses it was validated against**.
+
+    This is the resolution half of the anti-rebinding design, and the reason it
+    returns both the canonical URL and the address tuple is that the caller must
+    connect to *one of those addresses* rather than let the HTTP stack resolve
+    the host name a second time.
+
+    The rebinding window this closes is the whole point: ``validate_source_url``
+    resolving a name to a public address proves nothing if the socket layer then
+    performs its own, independent lookup - an attacker-controlled name can
+    answer "public" to the first lookup and "``127.0.0.1``" to the second, and
+    the facade connects to loopback having "validated" a public address. So the
+    resolution performed here is the *only* one for this hop, and its result is
+    handed to the transport, which is forbidden from resolving anything.
+
+    Raises :class:`UrlNotAllowedError` for every syntactic or address refusal,
+    with exactly the rules (and messages) of :func:`validate_source_url`; the
+    empty answer and any non-public address are still hard refusals, and the
+    allowlist is still consulted first. There is no "skip the address check"
+    path: ``resolver`` replaces *which* lookup runs, never whether its answer is
+    checked.
+    """
+    canonical = validate_source_url(url, allowed_hosts=allowed_hosts, resolve=False)
+    parsed = urlsplit(canonical)
+    host, _port = _host_port(parsed)
+    lookup = resolver if resolver is not None else _resolve_host_addresses
+
+    addresses: list[str] = []
+    for address in lookup(host.lower()):
+        text = str(address)
+        if text.startswith("[") and text.endswith("]"):  # bracketed IPv6
+            text = text[1:-1]
+        if "%" in text:  # scoped address: link-local by definition
+            raise _url_failure("host resolves to a non-public address")
+        try:
+            allowed = _public_host(text)
+        except ValueError as exc:
+            raise _url_failure("host did not resolve") from exc
+        if not allowed:
+            raise _url_failure("host resolves to a non-public address")
+        if text not in addresses:
+            addresses.append(text)
+
+    if not addresses:
+        # An empty answer is not permission to connect: several platforms return
+        # an empty list for "no records", and a facade that proceeded would be
+        # guessing at the address.
+        raise _url_failure("host did not resolve")
+
+    return canonical, tuple(addresses)
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    """``(scheme, host, port)`` of a validated absolute URL.
+
+    The port is explicit (``80``/``443`` when the URL omits it) because the
+    pinned transport needs a concrete port to connect to, and the host is the
+    *name* the URL used - it is what the origin, the ``Host`` header and the TLS
+    SNI/certificate check must all agree on.
+    """
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host, port = _host_port(parsed)
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+class _PinnedNetworkBackend:
+    """A ``httpcore`` network backend that only ever connects to given IPs.
+
+    This is the enforcement point of "resolve once, then bind". The class
+    implements ``httpcore.NetworkBackend`` and connects to the **address
+    literal** it is handed, so no name resolution happens below this line - not
+    by this code, and not by ``httpcore``, which passes the origin host straight
+    through to the backend for exactly this reason.
+
+    ``allowed`` is the set of addresses the *current hop* was validated against.
+    A connection attempt to anything outside it is refused rather than
+    attempted, which is what makes a redirect to a new host a hard failure
+    unless that host went through its own validation. Addresses are tried in the
+    resolver's order, so a multi-A/AAAA host still behaves like a normal client
+    while staying inside the validated set.
+    """
+
+    def __init__(self, allowed: Iterable[str], *, connect_timeout: float | None = None) -> None:
+        self._allowed: tuple[str, ...] = tuple(dict.fromkeys(str(a) for a in allowed))
+        self._timeout = connect_timeout
+
+    @property
+    def allowed(self) -> tuple[str, ...]:
+        """The addresses this backend is permitted to reach, in resolver order."""
+        return self._allowed
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        """Open a TCP connection to a literal address inside the validated set.
+
+        Deliberately *not* a name lookup: ``host`` must already be one of the
+        validated addresses. Anything else raises ``httpcore.ConnectError`` so
+        the failure is indistinguishable, to the caller, from an ordinary
+        unreachable origin - the refusal is a transport failure, not a new error
+        class the HTTP layer would have to know about.
+        """
+        import httpcore
+        from httpcore._backends.sync import SyncStream
+
+        candidate = str(host).strip().strip("[]")
+        if "%" in candidate:
+            candidate = candidate.split("%", 1)[0]
+        if candidate not in self._allowed:
+            raise httpcore.ConnectError(
+                "refusing to connect to an address that was not validated for this hop"
+            )
+
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError as exc:  # pragma: no cover - validated upstream
+            raise httpcore.ConnectError("refusing to connect to a non-address") from exc
+
+        family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout if timeout is not None else self._timeout)
+            if local_address:
+                sock.bind((local_address, 0))
+            # The literal address, never a name: this call cannot trigger a
+            # second DNS lookup, which is the property the whole class exists
+            # for.
+            sock.connect((candidate, port))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if socket_options:
+                for option in socket_options:  # pragma: no cover - unused today
+                    sock.setsockopt(*option)
+        except BaseException:
+            sock.close()
+            raise
+        return SyncStream(sock)
+
+    def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:  # pragma: no cover
+        import httpcore
+
+        raise httpcore.ConnectError("unix sockets are not a supported source origin")
+
+    def sleep(self, seconds: float) -> None:
+        import time
+
+        time.sleep(seconds)
+
+
+def _source_tls_context() -> ssl.SSLContext:
+    """The TLS context used for an ``https`` source hop.
+
+    Created through :func:`ssl.create_default_context` so that certificate
+    verification and hostname checking are **on** (``verify_mode`` is
+    ``CERT_REQUIRED`` and ``check_hostname`` is ``True``); the facade never
+    passes ``verify=False`` and never installs a context that disables either.
+    The context is what proves the peer is the host named in the URL, because
+    the transport supplies that host name as the SNI/``server_hostname`` even
+    though the socket itself is pinned to an IP.
+    """
+    context = ssl.create_default_context()
+    if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+        # Defensive: a platform default that disabled verification would make
+        # pinning pointless (any peer could impersonate the host). Refuse rather
+        # than continue with an unverified connection.
+        raise FetchFailedError("source could not be retrieved")
+    return context
+
+
+def _pinned_transport(url: str, addresses: Sequence[str]) -> Any:
+    """Build the production transport for one validated hop.
+
+    The transport is an ``httpx.HTTPTransport`` whose pool is given
+
+    * a network backend restricted to ``addresses`` - so the socket goes to an
+      address this hop was validated against and nowhere else;
+    * the real ``https`` origin host as the SNI/``server_hostname``, so TLS
+      still authenticates the *name* even though the socket is pinned to an IP;
+    * ``trust_env=False``, so an unreviewed ``HTTP_PROXY``/``HTTPS_PROXY``/
+      ``ALL_PROXY``/``NO_PROXY`` inherited from the environment can never
+      re-route a source fetch. The production source client therefore has
+      exactly one egress path: the validated address.
+
+    ``follow_redirects=False`` is a property of the client/request, not of this
+    function, and is asserted at the call sites.
+    """
+    import httpcore
+    import httpx
+
+    scheme, _host, port = _url_origin(url)
+    ssl_context = _source_tls_context() if scheme == "https" else None
+    backend = _PinnedNetworkBackend(addresses)
+    pool = httpcore.ConnectionPool(
+        ssl_context=ssl_context,
+        max_connections=1,
+        max_keepalive_connections=0,
+        http1=True,
+        http2=False,
+        retries=0,
+        network_backend=backend,
+    )
+    transport = httpx.HTTPTransport(
+        trust_env=False, http1=True, http2=False, retries=0
+    )
+    # ``HTTPTransport`` builds its own pool in ``__init__``; replacing it with
+    # the pinned one is what installs the restriction. The original pool holds
+    # no socket yet, so closing it here leaks nothing.
+    try:
+        transport._pool.close()
+    except Exception:  # pragma: no cover - defensive
+        pass
+    transport._pool = pool
+    return transport
+
+
+def _transport_of(client: Any) -> Any:
+    """The transport an ``httpx.Client`` would use for an absolute URL.
+
+    ``httpx`` picks a transport per request through ``_transport_for_url``;
+    calling it directly avoids guessing at mounts and is the same decision the
+    client itself would make.
+    """
+    resolver = getattr(client, "_transport_for_url", None)
+    if callable(resolver):
+        try:
+            return resolver(_httpx().URL("http://example.invalid/"))
+        except Exception:  # pragma: no cover - defensive
+            return None
+    return None
+
+
+def _is_network_transport(transport: Any) -> bool:
+    """True when ``transport`` really opens sockets and must therefore be pinned.
+
+    An ``httpx.HTTPTransport`` (and its subclasses) is the only transport that
+    performs network I/O. Anything else - most importantly ``MockTransport`` -
+    answers in-process, so there is no socket to bind and no rebinding window to
+    close; the pinning seam exists precisely so those pure-logic tests keep
+    working unchanged. The distinction is made structurally, not by name: a
+    transport is "network" if it is an ``HTTPTransport`` instance.
+    """
+    httpx = _httpx()
+    network = getattr(httpx, "HTTPTransport", None)
+    if network is not None and isinstance(transport, network):
+        return True
+    # Any transport exposing an httpcore pool is a network transport even if it
+    # is not a plain HTTPTransport (e.g. an HTTPProxy wrapper).
+    return hasattr(transport, "_pool")
+
+
+def _pinned_send(client: Any, url: str, addresses: Sequence[str]) -> Any:
+    """Send one ``GET`` for ``url``, connecting only to a validated address.
+
+    Three things must be true at once for this to be both safe and correct, and
+    ``httpcore``'s ``Origin`` is what makes them compatible:
+
+    * **which socket** - the request URL's host is rewritten to one *address
+      literal* from ``addresses``, so ``httpcore`` hands that literal to the
+      transport backend, which refuses anything outside the validated set. No
+      name resolution can happen below this line.
+    * **which name is authenticated** - ``sni_hostname`` is the original URL
+      host, which ``httpcore`` passes as ``server_hostname`` to ``start_tls``.
+      Certificate verification therefore still checks the *name* from the URL
+      (``check_hostname`` stays on), even though the socket went to an IP.
+    * **which ``Host`` the origin sees** - the ``Host`` header is set from the
+      original host (and non-default port), so a virtual-hosting origin routes
+      the request exactly as it would for a normal client.
+
+    Each address in ``addresses`` is tried in resolver order, which is what makes
+    a multi-A/AAAA host behave like an ordinary client while staying strictly
+    inside the validated set. A connection failure is *not* an excuse to resolve
+    again: when the set is exhausted the fetch fails.
+
+    The production client's network transport is rebuilt per attempt with the
+    pinned backend, so a redirect to another host cannot inherit this hop's
+    pinned set - it gets its own, built from its own validated addresses. An
+    explicitly injected **non-network** transport (``MockTransport``) is used as
+    it is: it opens no socket, so there is nothing to pin, and the seam that
+    keeps pure-logic tests offline stays intact. That seam can never be used to
+    reach a real host, and no production path constructs a mock.
+    """
+    httpx = _httpx()
+    scheme, host, port = _url_origin(url)
+    default_port = 443 if scheme == "https" else 80
+    host_header = host if port == default_port else f"{host}:{port}"
+    parsed = urlsplit(url)
+
+    injected = _transport_of(client)
+    if injected is not None and not _is_network_transport(injected):
+        # In-process transport (mock): no socket, so no pinning to apply. The
+        # Host header and SNI extension are still set, so a test asserts the
+        # same request shape the production transport would send.
+        request = client.build_request("GET", url)
+        request.headers["host"] = host_header
+        request.extensions["sni_hostname"] = host
+        return injected.handle_request(request)
+
+    last_error: BaseException | None = None
+    for address in addresses:
+        literal = f"[{address}]" if ":" in address else address
+        pinned_url = urlunsplit(
+            (scheme, f"{literal}:{port}", parsed.path, parsed.query, "")
+        )
+        transport = _pinned_transport(url, addresses)
+        request = client.build_request("GET", pinned_url)
+        # The origin must see the real host, and TLS must authenticate it.
+        request.headers["host"] = host_header
+        request.extensions["sni_hostname"] = host
+        try:
+            response = transport.handle_request(request)
+        except BaseException as exc:
+            _close_transport(transport)
+            last_error = exc
+            continue
+        # The transport owns the connection the response streams from, so it is
+        # attached to the response and closed when the response is closed.
+        try:
+            response.extensions["stt_transport"] = transport
+        except Exception:  # pragma: no cover - defensive
+            _close_transport(transport)
+        return response
+
+    if last_error is not None:
+        raise last_error
+    # No addresses at all: ``resolve_validated_addresses`` refuses this case, so
+    # reaching here would mean the caller skipped it.
+    raise _url_failure("host did not resolve")
+
+
+def _close_transport(transport: Any) -> None:
+    """Close a pinned transport; never raise (cleanup must not mask)."""
+    close = getattr(transport, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+
 def normalise_source_url(url: str) -> str:
     """Canonical spelling of a source URL, used for identity and de-duplication.
 
@@ -843,6 +1196,15 @@ class UrlResult:
     url: str
     filename_hint: str | None
     redirects: int
+    #: Addresses the connection was permitted to use, in hop order (the
+    #: *validated* set, one entry per address per hop). Diagnostic only: it is
+    #: what lets a test prove that the socket was bound to a validated address
+    #: and that no other address was reachable. Never stored, never logged.
+    pinned_addresses: tuple[str, ...] = ()
+    #: Number of name resolutions the relay performed. It is exactly the number
+    #: of hops (plus the pre-check) - a value that grows super-linearly with
+    #: hops is the rebinding defect.
+    resolutions: int = 0
 
     def __post_init__(self) -> None:
         if self.relative_path.startswith("/") or "\\" in self.relative_path:
@@ -908,7 +1270,13 @@ def fetch_url(
     ``url`` must already have passed :func:`validate_source_url`; this function
     validates it *again* anyway, because the HTTP layer's earlier check is not a
     reason for the adapter to trust its input - and every redirect target is
-    validated from scratch here.
+    validated **and re-resolved** from scratch here.
+
+    The connection is **bound to the addresses this hop was validated against**:
+    see :func:`resolve_validated_addresses` and :class:`_response_stream`. The
+    HTTP stack is never allowed to resolve the host name itself, which is what
+    closes the DNS-rebinding window between "the address looked public" and "the
+    socket was opened".
 
     Failure mapping (all after removing the temporary file):
 
@@ -922,11 +1290,17 @@ def fetch_url(
     * :class:`InvalidSourceError` - the response body was empty; public ``400``.
     * :class:`StorageWriteError` - the local filesystem failed; public ``507``.
 
-    ``client`` is an injected ``httpx.Client`` (used by tests with an
-    ``httpx.MockTransport``); when omitted, a dedicated client is built from the
-    two timeouts and closed before returning. The blocking HTTP work happens in
-    whatever thread calls this function - never on the event loop, and never
-    while a store transaction is open.
+    ``client`` is an injected ``httpx.Client`` used by tests; when omitted, a
+    dedicated client is built from the two timeouts, with ``trust_env=False`` so
+    no environment proxy can re-route the fetch, and closed before returning.
+    Either way each hop's socket is opened by the pinned transport, so an
+    injected client changes which *client* is used, never whether the connection
+    is bound to a validated address. ``resolver`` is the address-lookup seam:
+    it replaces *which* lookup produces the candidate addresses, and those
+    addresses are still all checked and still the only ones connectable.
+
+    The blocking HTTP work happens in whatever thread calls this function -
+    never on the event loop, and never while a store transaction is open.
     """
     if not isinstance(job_id, str) or not job_id:
         raise ValueError("job_id must be a non-empty string")
@@ -938,7 +1312,16 @@ def fetch_url(
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
         raise ValueError("max_bytes must be a positive integer")
 
-    current = validate_source_url(url, allowed_hosts=allowed_hosts, resolver=resolver)
+    # A *syntactic* pre-check only, before any storage or network work: it
+    # normalises the URL (which the stored suffix is derived from) and refuses a
+    # bad scheme/host/length early. The **address** check is deliberately *not*
+    # done here: the transfer below resolves and validates each hop exactly
+    # once, and doing it here too would mean two lookups for one hop - which is
+    # the shape of the rebinding defect, and would also make the set the socket
+    # uses a different lookup from the one that was checked.
+    current = validate_source_url(
+        url, allowed_hosts=allowed_hosts, resolve=False
+    )
     suffix = _source_suffix(current)
 
     root = Path(storage_root)
@@ -955,7 +1338,7 @@ def fetch_url(
     redirects = 0
 
     try:
-        with _response_stream(
+        stream = _response_stream(
             current,
             client=client,
             connect_timeout=connect_timeout,
@@ -964,7 +1347,8 @@ def fetch_url(
             allowed_hosts=allowed_hosts,
             max_redirects=max_redirects,
             resolver=resolver,
-        ) as (response, final_url):
+        )
+        with stream as (response, final_url):
             redirects = int(getattr(response, "extensions", {}).get("stt_redirects", 0))
             digest = hashlib.sha256()
             size = 0
@@ -1031,16 +1415,35 @@ def fetch_url(
         url=final_url,
         filename_hint=url_filename_hint(final_url),
         redirects=redirects,
+        pinned_addresses=tuple(stream.attempted),
+        resolutions=stream.resolutions,
     )
 
 
 class _response_stream:
     """Context manager yielding ``(response, final_url)`` for one relay.
 
-    Owns the whole "open, follow at most ``max_redirects`` hops, re-validate
-    every hop" dance so that :func:`fetch_url` only ever sees a 2xx response or
-    an exception. The client (when injected) is *not* closed here - the caller
-    owns it; a client built internally is closed on exit.
+    Owns the whole "resolve once, connect to a validated address, follow at most
+    ``max_redirects`` hops, re-validate and **re-resolve** every hop" dance so
+    that :func:`fetch_url` only ever sees a 2xx response or an exception.
+
+    The anti-rebinding property is structural here: for each hop this class
+
+    1. resolves the host name **once** (:func:`resolve_validated_addresses`) and
+       keeps the resulting address set;
+    2. refuses the hop outright if any address in that set is not public;
+    3. hands that same set to :func:`_pinned_send`, whose transport may only
+       connect to an address inside it.
+
+    No layer below performs a second lookup: the HTTP stack is given an address
+    literal, so a name that answers "public" to the check and "loopback" to the
+    connection cannot reach loopback. A redirect starts a fresh hop, so its
+    target is resolved, checked and pinned on its own - the previous hop's
+    addresses are not carried over.
+
+    The client (when injected) is *not* closed here - the caller owns it; a
+    client built internally is closed on exit. Each hop's pinned transport is
+    attached to its response and closed with it.
     """
 
     def __init__(
@@ -1064,12 +1467,25 @@ class _response_stream:
         self._max_redirects = max_redirects
         self._resolver = resolver
         self._owned: Any = None
+        #: Observability for tests/evidence: the addresses actually handed to
+        #: the transport, per hop, in order. Never a URL and never a body.
+        self.attempted: list[str] = []
+        #: How many times this relay resolved a name. Always one per hop, and
+        #: never more - a second resolution for one hop is the rebinding bug.
+        self.resolutions: int = 0
 
     def __enter__(self) -> tuple[Any, str]:
         httpx = _httpx()
         timeout = httpx.Timeout(self._total_timeout, connect=self._connect_timeout)
         if self._client is None:
-            client = httpx.Client(timeout=timeout, follow_redirects=False)
+            client = httpx.Client(
+                timeout=timeout,
+                follow_redirects=False,
+                # The production source client never inherits a proxy or CA
+                # bundle from the environment: an unreviewed HTTP_PROXY could
+                # otherwise re-route a validated fetch to a different host.
+                trust_env=False,
+            )
             self._owned = client
         else:
             client = self._client
@@ -1078,12 +1494,17 @@ class _response_stream:
         redirects = 0
         try:
             while True:
-                # The client is built (or injected) with follow_redirects=False.
-                # The flag is also passed explicitly to ``send`` so an injected
-                # client *cannot* re-enable blind redirect following: every hop
-                # must come back through this loop, where it is validated.
-                request = client.build_request("GET", current)
-                response = self._send(client, request)
+                # The hop's single resolution. Everything below is bound to
+                # exactly these addresses.
+                current, addresses = resolve_validated_addresses(
+                    current,
+                    allowed_hosts=self._allowed_hosts,
+                    resolver=self._resolver,
+                )
+                self.resolutions += 1
+                self.attempted.extend(addresses)
+
+                response = self._send(client, current, addresses)
                 status = int(getattr(response, "status_code", 0))
                 if status in REDIRECT_STATUSES:
                     location = response.headers.get("location")
@@ -1097,11 +1518,10 @@ class _response_stream:
                         current = urljoin(current, location)
                     except ValueError as exc:  # pragma: no cover - exotic location
                         raise _url_failure("redirect location could not be parsed") from exc
-                    # Full re-validation of the hop: scheme, userinfo, allowlist
-                    # and every resolved address, exactly as for the original.
-                    current = validate_source_url(
-                        current, allowed_hosts=self._allowed_hosts, resolver=self._resolver
-                    )
+                    # The next loop iteration re-validates *and re-resolves* the
+                    # hop from scratch: scheme, userinfo, allowlist, every
+                    # address, and its own pinned transport. Nothing about the
+                    # previous hop is reused - in particular not its addresses.
                     continue
 
                 if status < 200 or status >= 300:
@@ -1128,13 +1548,14 @@ class _response_stream:
         self._close_owned()
         return False
 
-    def _send(self, client: Any, request: Any) -> Any:
+    def _send(self, client: Any, url: str, addresses: Sequence[str]) -> Any:
         httpx = _httpx()
         try:
-            # ``follow_redirects=False`` is passed per call, so the SSRF
-            # re-validation in the caller is not bypassable by a client whose
-            # own configuration enables redirect following.
-            return client.send(request, stream=True, follow_redirects=False)
+            # One request over a transport pinned to this hop's validated
+            # addresses. ``follow_redirects`` is irrelevant here because the
+            # transport is driven directly: this loop is the only redirect
+            # handler on the path, and every hop comes back through it.
+            return _pinned_send(client, url, addresses)
         except httpx.TooManyRedirects as exc:  # pragma: no cover - disabled by default
             raise FetchFailedError("source redirected too many times") from exc
         except (httpx.HTTPError, OSError) as exc:
@@ -1160,13 +1581,25 @@ def _httpx() -> Any:
 
 
 def _close_response(response: Any) -> None:
-    """Close a streamed response we are not going to read."""
+    """Close a streamed response we are not going to read.
+
+    Also closes the per-hop pinned transport attached by :func:`_pinned_send`,
+    because the socket the response streams from is owned by that transport's
+    pool: closing only the response would leave the connection (and its pool)
+    alive for the rest of the request.
+    """
     close = getattr(response, "close", None)
     if callable(close):
         try:
             close()
         except Exception:  # pragma: no cover - best effort
             pass
+    transport = None
+    extensions = getattr(response, "extensions", None)
+    if isinstance(extensions, Mapping):
+        transport = extensions.get("stt_transport")
+    if transport is not None:
+        _close_transport(transport)
 
 
 def _declared_length(response: Any) -> int | None:

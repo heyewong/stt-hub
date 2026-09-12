@@ -259,6 +259,35 @@ def _optional(env: Mapping[str, str], name: str) -> str | None:
     return raw.strip()
 
 
+def _require_secret(env: Mapping[str, str], name: str) -> str:
+    """Resolve a **required** secret through the ranked secret contract.
+
+    A secret may arrive as an explicit ``<VAR>``, as ``<VAR>_FILE``, or (for
+    systemd) from ``$CREDENTIALS_DIRECTORY``; :func:`stt_hub.secrets.load_secret`
+    is the one implementation of that order, so the deployment mechanisms cannot
+    drift apart. The import is local because ``stt_hub.secrets`` imports
+    :class:`ConfigError` from this module.
+    """
+    from stt_hub import secrets as secrets_module
+
+    value = secrets_module.load_secret(name, env)
+    if value is None or not value.strip():
+        raise ConfigError(f"{name} is required but not set")
+    return value.strip()
+
+
+def _optional_secret(env: Mapping[str, str], name: str) -> str | None:
+    """Resolve an optional secret through the same ranked contract."""
+    from stt_hub import secrets as secrets_module
+
+    value = secrets_module.load_secret(name, env)
+    if value is None:
+        return None
+    if not value.strip():
+        raise ConfigError(f"{name} must not be empty when it is set")
+    return value.strip()
+
+
 def _flag(env: Mapping[str, str], name: str, *, default: bool) -> bool:
     raw = env.get(name)
     if raw is None:
@@ -477,12 +506,12 @@ class Settings:
                 "supported with multiple processes or replicas"
             )
 
-        client_token = _require(env, ENV_CLIENT_TOKEN)
+        client_token = _require_secret(env, ENV_CLIENT_TOKEN)
         client_id = _optional(env, ENV_CLIENT_ID) or "default"
         db_path = _require(env, ENV_DB)
         storage_root = _require(env, ENV_STORAGE)
         nyralei_base_url = _require(env, ENV_NYRALEI_BASE_URL)
-        nyralei_token = _optional(env, ENV_NYRALEI_TOKEN)
+        nyralei_token = _optional_secret(env, ENV_NYRALEI_TOKEN)
         nyralei_version = _optional(env, ENV_NYRALEI_VERSION)
 
         allowed_hosts_raw = _optional(env, ENV_ALLOWED_SOURCE_HOSTS)
@@ -550,9 +579,9 @@ class Settings:
             garage_path_style=_flag(
                 env, ENV_GARAGE_PATH_STYLE, default=DEFAULT_GARAGE_PATH_STYLE
             ),
-            garage_access_key=_optional(env, ENV_GARAGE_ACCESS_KEY),
-            garage_secret_key=_optional(env, ENV_GARAGE_SECRET_KEY),
-            garage_session_token=_optional(env, ENV_GARAGE_SESSION_TOKEN),
+            garage_access_key=_optional_secret(env, ENV_GARAGE_ACCESS_KEY),
+            garage_secret_key=_optional_secret(env, ENV_GARAGE_SECRET_KEY),
+            garage_session_token=_optional_secret(env, ENV_GARAGE_SESSION_TOKEN),
             single_process=True,
             default_model=_optional(env, ENV_DEFAULT_MODEL) or DEFAULT_MODEL_NAME,
             source_connect_timeout_seconds=_positive_float(

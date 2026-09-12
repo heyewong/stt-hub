@@ -454,20 +454,31 @@ def test_compose_does_not_restate_garage_binding_or_tailscale(compose_text: str)
 
 
 def test_compose_encodes_the_prd_required_variables(compose: dict):
-    """The deployment unit must set the required PRD section 9 variables."""
+    """The deployment unit must set the required PRD section 9 variables.
+
+    Secrets are asserted in their ``_FILE`` form, not as inline values: the
+    compose deployment reaches every credential through a mounted docker secret
+    (see ``test_compose_passes_no_secret_as_an_environment_value``), so
+    ``STT_HUB_CLIENT_TOKEN`` is expected to be *absent* and
+    ``STT_HUB_CLIENT_TOKEN_FILE`` present. Asserting the secret variable here
+    would re-introduce exactly the leak this remediation removed.
+    """
     environment = compose["services"]["facade"]["environment"]
     for variable in (
         "STT_HUB_SINGLE_PROCESS",
         "STT_HUB_DB",
         "STT_HUB_STORAGE",
         "STT_HUB_NYRALEI_BASE_URL",
-        "STT_HUB_NYRALEI_TOKEN",
         "STT_HUB_NYRALEI_VERSION",
-        "STT_HUB_CLIENT_TOKEN",
         "STT_HUB_GARAGE_MODE",
         "STT_HUB_DISPATCH_MAX_ATTEMPTS",
         "STT_HUB_RECONCILE_INTERVAL_SECONDS",
         "STT_HUB_OUTBOX_PROCESSING_STALE_SECONDS",
+        # Secret indirections: the compose file carries the *path*, not the value.
+        "STT_HUB_CLIENT_TOKEN_FILE",
+        "STT_HUB_NYRALEI_TOKEN_FILE",
+        "STT_HUB_GARAGE_ACCESS_KEY_FILE",
+        "STT_HUB_GARAGE_SECRET_KEY_FILE",
     ):
         assert variable in environment, f"compose is missing {variable}"
 
@@ -506,9 +517,43 @@ def _unit_directives(unit_text: str) -> dict[str, list[str]]:
     return directives
 
 
+def _unit_sections(unit_text: str) -> list[str]:
+    """Every real section header in a unit file, ignoring commented-out lines.
+
+    ``[Service]`` appearing inside a ``#`` comment is documentation, not a
+    section: counting raw occurrences would make an explanatory comment look
+    like a second service. systemd itself ignores comment lines, so the test
+    must too.
+    """
+    return [
+        line.strip()
+        for line in unit_text.splitlines()
+        if line.strip().startswith("[") and not line.strip().startswith("#")
+    ]
+
+
 def test_unit_is_a_single_service_not_a_template(unit_text: str):
     directives = _unit_directives(unit_text)
-    assert unit_text.count("[Service]") == 1
+    sections = _unit_sections(unit_text)
+    assert sections.count("[Service]") == 1, (
+        f"the unit declares {sections.count('[Service]')} service sections; "
+        "M1 runs exactly one facade service"
+    )
+    assert sections[0] == "[Unit]"
+    # `LoadCredential` is a service-section directive: putting it in `[Unit]`
+    # makes systemd ignore it, which is how the client token would silently go
+    # missing. The section layout is asserted rather than assumed.
+    for directive in ("LoadCredential", "EnvironmentFile", "ExecStart"):
+        assert directives.get(directive), f"the unit is missing {directive}="
+    service_start = unit_text.index("[Service]")
+    service_end = (
+        unit_text.index("[Install]") if "[Install]" in unit_text else len(unit_text)
+    )
+    service_body = unit_text[service_start:service_end]
+    assert "LoadCredential=" in service_body, (
+        "LoadCredential must be inside the service section; systemd ignores it "
+        "in [Unit] and the service then starts without a client token"
+    )
     # A template unit (`stt-hub@.service`) or a `%i` reference is exactly how a
     # second instance gets started by accident.
     assert "@" not in UNIT_PATH.name

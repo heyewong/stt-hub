@@ -27,10 +27,15 @@
 # where it applies: the secret is copied into a per-unit, per-boot tmpfs
 # directory readable only by the service user, and its path arrives as
 # `$CREDENTIALS_DIRECTORY`, so it never appears in `systemctl show`, in
-# `ps e` output or in `/proc/<pid>/environ`. The facade entrypoint reads
-# `STT_HUB_CLIENT_TOKEN_FILE` when it is set, so the token can be sourced from
-# the credential directory. Rotation for both files is in
-# docs/m1/runbook.md ("secret injection and rotation").
+# `ps e` output or in `/proc/<pid>/environ`. The facade entrypoint
+# (`stt_hub.asgi`) reads the credential directory by credential *name* - this
+# unit's name is `stt_hub_client_token` - so the token is consumed from the
+# tmpfs mount and never has to exist in the unit environment at all. Rotation
+# for both files is in docs/m1/runbook.md ("secret injection and rotation").
+#
+# Every secret follows one ranked contract (src/stt_hub/secrets.py):
+#   explicit `<VAR>` environment value  >  `<VAR>_FILE`  >  credential file  >  default
+# so the mechanisms are alternatives, not a per-secret special case.
 
 [Unit]
 Description=stt-hub transcription facade (M1, single process)
@@ -53,8 +58,13 @@ WorkingDirectory=/var/lib/stt-hub
 EnvironmentFile=/etc/stt-hub/stt-hub.env
 
 # Client token via a systemd credential rather than an environment value.
-# The entrypoint prefers `STT_HUB_CLIENT_TOKEN` and falls back to
-# `$CREDENTIALS_DIRECTORY/stt_hub_client_token`.
+# `LoadCredential` is a service-section directive (it belongs with the other
+# `[Service]` settings below, not in `[Unit]`). The name on the left of `:` is
+# what the entrypoint looks for in `$CREDENTIALS_DIRECTORY`, so it must match
+# `stt_hub_client_token` in `stt_hub.secrets.CREDENTIAL_NAMES`;
+# `tests/deploy/test_config.py` asserts the pair. It is consumed *by name* - no
+# `STT_HUB_CLIENT_TOKEN_FILE` is set here, because the credential directory is
+# the whole point.
 LoadCredential=stt_hub_client_token:/etc/stt-hub/stt-hub.token
 
 # Explicit, and deliberately not a knob that can be raised per deployment:
