@@ -277,10 +277,20 @@ def _require_secret(env: Mapping[str, str], name: str) -> str:
 
 
 def _optional_secret(env: Mapping[str, str], name: str) -> str | None:
-    """Resolve an optional secret through the same ranked contract."""
+    """Resolve an optional secret through the same ranked contract.
+
+    ``required=False`` is what makes "optional" mean one thing instead of being
+    re-derived by this caller from an error message: the contract itself decides
+    that a multi-key secret document which does not name this variable (or names
+    it with an empty value) means *unset* rather than *broken*. That is the
+    documented meaning of the only optional secrets M1 has - the Garage session
+    token, and the upstream token on a Nyralei build that does not authenticate
+    the facade-facing routes. Required secrets keep failing closed: they never
+    reach this function.
+    """
     from stt_hub import secrets as secrets_module
 
-    value = secrets_module.load_secret(name, env)
+    value = secrets_module.load_secret(name, env, required=False)
     if value is None:
         return None
     if not value.strip():

@@ -13,25 +13,38 @@
 #     4070 Worker are the execution plane and are owned by their own deployment;
 #     this unit never starts, stops or supervises them.
 #
-# Secrets: two files, both mode 0600, both owned by the service account.
+# Secrets: one credential, plus a template that carries no secret assignment.
 #
-#   /etc/stt-hub/stt-hub.env      - `EnvironmentFile` with the non-secret
-#                                   configuration and the secret values that
-#                                   systemd cannot express as credentials.
-#   /etc/stt-hub/stt-hub.token    - `LoadCredential` for the client token.
+#   /etc/stt-hub/stt-hub.env      - `EnvironmentFile`, installed from the
+#                                   tracked, non-secret template
+#                                   `deploy/env.example`. It carries the
+#                                   configuration and **no** secret value.
+#   /etc/stt-hub/stt-hub.token    - `LoadCredential` for the client token. This
+#                                   is the only source of the client token in
+#                                   this unit.
 #
-# `EnvironmentFile` is read by systemd (PID 1) as root and the values are
-# passed in the unit's environment, so the file itself must be 0600 - systemd
-# emits a warning but still reads a world-readable one, which is exactly the
-# mistake this unit must not invite. `LoadCredential` is the stronger mechanism
-# where it applies: the secret is copied into a per-unit, per-boot tmpfs
-# directory readable only by the service user, and its path arrives as
-# `$CREDENTIALS_DIRECTORY`, so it never appears in `systemctl show`, in
-# `ps e` output or in `/proc/<pid>/environ`. The facade entrypoint
-# (`stt_hub.asgi`) reads the credential directory by credential *name* - this
-# unit's name is `stt_hub_client_token` - so the token is consumed from the
-# tmpfs mount and never has to exist in the unit environment at all. Rotation
-# for both files is in docs/m1/runbook.md ("secret injection and rotation").
+# The split is the point, not an accident. A direct `<SECRET>=value` line in the
+# environment file outranks both `_FILE` and the credential directory in the
+# ranked contract below, so a placeholder client-token line left in the template
+# would shadow this unit's `LoadCredential` and the documented rotation (replace
+# the credential file, restart) would restart successfully with the *old*
+# effective token. `deploy/env.example` therefore documents every secret as a
+# commented-out example and must never be edited to add a live secret
+# assignment; `tests/deploy/test_entrypoint.py` installs the template the way
+# this unit does and fails if one appears.
+#
+# `EnvironmentFile` is read by systemd (PID 1) as root and the values are passed
+# in the unit's environment, so the file itself must be 0600 - systemd emits a
+# warning but still reads a world-readable one, which is exactly the mistake
+# this unit must not invite. `LoadCredential` is the stronger mechanism: the
+# secret is copied into a per-unit, per-boot tmpfs directory readable only by
+# the service user, and its path arrives as `$CREDENTIALS_DIRECTORY`, so it
+# never appears in `systemctl show`, in `ps e` output or in
+# `/proc/<pid>/environ`. The facade entrypoint (`stt_hub.asgi`) reads the
+# credential directory by credential *name* - this unit's name is
+# `stt_hub_client_token` - so the token is consumed from the tmpfs mount and
+# never has to exist in the unit environment at all. Rotation for both files is
+# in docs/m1/runbook.md ("secret injection and rotation").
 #
 # Every secret follows one ranked contract (src/stt_hub/secrets.py):
 #   explicit `<VAR>` environment value  >  `<VAR>_FILE`  >  credential file  >  default
@@ -44,6 +57,13 @@ Wants=network-online.target
 After=network-online.target
 # A facade with no durable state directory is not a duplicate of this unit;
 # starting one instance is the whole point, so no `Wants=` on a peer unit.
+#
+# The crash-loop limiter belongs to `[Unit]`: `StartLimitIntervalSec=` and
+# `StartLimitBurst=` are generic unit settings (systemd.unit(5)), and systemd
+# ignores them - with a warning - when they are placed in `[Service]`. The
+# `Restart=` policy that these limits apply to stays in `[Service]` below.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -51,10 +71,12 @@ User=stt-hub
 Group=stt-hub
 WorkingDirectory=/var/lib/stt-hub
 
-# Non-secret configuration plus the values injected as an environment file.
-# Mode 0600, owner stt-hub (see runbook). `-` would make the file optional and
-# is deliberately NOT used: a missing environment file must fail the start,
-# not silently produce a facade with a missing required variable.
+# Non-secret configuration. Mode 0600, owner stt-hub (see runbook); the tracked
+# template `deploy/env.example` is what the runbook installs here, and the
+# deployment tests parse *that* file with the production parser. `-` would make
+# the file optional and is deliberately NOT used: a missing environment file
+# must fail the start, not silently produce a facade with a missing required
+# variable.
 EnvironmentFile=/etc/stt-hub/stt-hub.env
 
 # Client token via a systemd credential rather than an environment value.
@@ -73,11 +95,12 @@ ExecStart=/usr/bin/env python3 -m uvicorn stt_hub.asgi:app --host 127.0.0.1 --po
 
 # Restart policy: a facade that exits is restarted, but not forever and not
 # instantly - a crash loop against a broken database or a bad secret file must
-# become visible rather than a tight fork loop.
+# become visible rather than a tight fork loop. The restart *limiter* itself
+# (`StartLimitIntervalSec=`, `StartLimitBurst=`) is set in `[Unit]` above:
+# systemd.unit(5) documents both as generic unit settings, and a `[Service]`
+# placement is ignored with a warning.
 Restart=on-failure
 RestartSec=10
-StartLimitIntervalSec=300
-StartLimitBurst=5
 # Long enough for the dispatcher and cleanup threads to finish their current
 # pass and for SQLite to close cleanly (`stop()` joins the loops).
 TimeoutStopSec=30

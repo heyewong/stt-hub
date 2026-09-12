@@ -48,6 +48,8 @@ from pathlib import Path
 
 import pytest
 
+from stt_hub.config import ConfigError, Settings
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_PATH = REPO_ROOT / "deploy" / "compose.m1.yaml"
 UNIT_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub.service"
@@ -229,6 +231,52 @@ def env_example() -> dict[str, str]:
         name, _, value = line.partition("=")
         variables[name.strip()] = value.strip()
     return variables
+
+
+@pytest.fixture(scope="module")
+def env_example_text() -> str:
+    """``.env.example`` as text, including its commented-out examples.
+
+    A secret may legitimately appear *commented out* (that is how the template
+    documents an optional value and how it shows an override form without
+    activating it), so the "is this variable documented?" question and the "is
+    this variable assigned?" question are asked of different views of the file.
+    """
+    return ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+
+
+def _documented_names(text: str) -> set[str]:
+    """Every ``STT_*`` variable name the template mentions, assigned or not.
+
+    A secret is documented by a *commented-out* example, so the names are
+    collected from the whole file by pattern rather than only from live
+    assignments.
+    """
+    names = set(re.findall(r"\bSTT_[A-Z0-9_]+\b", text))
+    # The trailing ``_FILE`` form (``STT_HUB_CLIENT_TOKEN_FILE``) documents the
+    # base variable too; the coverage question is about the variable a
+    # deployment sets, not about which form the template shows.
+    for name in list(names):
+        if name.endswith("_FILE"):
+            names.add(name[: -len("_FILE")])
+    names.discard("STT_")
+    return names
+
+
+def _commented_assignments(text: str) -> set[str]:
+    """Names that appear in a commented-out assignment (``# NAME=...``)."""
+    names: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith("#"):
+            continue
+        body = line.lstrip("#").strip()
+        if "=" not in body:
+            continue
+        name = body.partition("=")[0].strip()
+        if name:
+            names.add(name)
+    return names
 
 
 @pytest.fixture(scope="module")
@@ -743,12 +791,25 @@ TASK_REQUIRED_EXTRA_VARIABLES = {
 }
 
 
-def test_env_example_covers_every_variable_config_reads(env_example: dict[str, str]):
-    missing = sorted(_config_env_names() - set(env_example))
-    assert not missing, f".env.example is missing variables read by config.py: {missing}"
+def test_env_example_covers_every_variable_config_reads(
+    env_example_text: str,
+) -> None:
+    """Every variable the source reads is at least *documented* in the template.
+
+    "Documented" includes a commented-out example, which is deliberately how the
+    template shows the secret variables: a live assignment for a secret would
+    outrank the `_FILE`/credential sources and break rotation (see
+    `test_env_example_never_assigns_a_secret_variable` below). So this check is
+    about coverage of the variable *names*, while the assignment rule is a
+    separate, stricter assertion.
+    """
+    documented = _documented_names(env_example_text)
+    missing = sorted(_config_env_names() - documented)
+    assert not missing, f".env.example does not document variables read by config.py: {missing}"
 
 
-def test_env_example_covers_the_task_book_variable_list(env_example: dict[str, str]):
+def test_env_example_covers_the_task_book_variable_list(env_example_text: str) -> None:
+    documented = _documented_names(env_example_text)
     required = {
         # PRD section 9 core list.
         "STT_HUB_CLIENT_TOKEN",
@@ -785,9 +846,78 @@ def test_env_example_covers_the_task_book_variable_list(env_example: dict[str, s
         "STT_OPENAI_SYNC_ENABLED",
         "STT_HUB_CLIENT_ID",
     }
-    missing = sorted(required - set(env_example))
-    assert not missing, f".env.example is missing required variables: {missing}"
-    assert required - set(env_example) == set()
+    missing = sorted(required - documented)
+    assert not missing, f".env.example does not document required variables: {missing}"
+
+
+#: Variables that carry credential material. A *live* assignment for any of
+#: these in the tracked systemd template is the M1-R2-001 defect: it outranks
+#: `_FILE` and `$CREDENTIALS_DIRECTORY`, so it shadows `LoadCredential` and the
+#: documented rotation restarts with the old effective token.
+SECRET_ASSIGNMENT_VARIABLES = (
+    "STT_HUB_CLIENT_TOKEN",
+    "STT_HUB_NYRALEI_TOKEN",
+    "STT_HUB_GARAGE_ACCESS_KEY",
+    "STT_HUB_GARAGE_SECRET_KEY",
+    "STT_HUB_GARAGE_SESSION_TOKEN",
+)
+
+
+def test_env_example_never_assigns_a_secret_variable(env_example: dict[str, str]) -> None:
+    """The tracked template must assign **no** secret value, not even a placeholder.
+
+    This is the assertion M1-R2-001 turns on. The runbook installs this exact
+    file as the unit's `EnvironmentFile` and the unit supplies the client token
+    through `LoadCredential`; a direct `STT_HUB_CLIENT_TOKEN=` line here would
+    win over the credential, and `systemctl restart` after a token rotation
+    would come back up with the *old* token while reporting success.
+
+    "Not even a placeholder": the defect is the *precedence*, not the value, so
+    a `REPLACE_WITH_...` placeholder is exactly as harmful as a real token.
+    """
+    for variable in SECRET_ASSIGNMENT_VARIABLES:
+        assert variable not in env_example, (
+            f"{ENV_EXAMPLE_PATH.name} assigns {variable}. A direct assignment "
+            "outranks <VAR>_FILE and $CREDENTIALS_DIRECTORY, so it shadows the "
+            "unit's LoadCredential and makes token rotation ineffective. "
+            "Document the variable as a commented-out example instead."
+        )
+
+
+def test_env_example_never_assigns_an_empty_value(env_example: dict[str, str]) -> None:
+    """An optional value is expressed by omission, never by `NAME=`.
+
+    An empty assignment is not a legal way to say "unset": `read_env_file`
+    refuses it (a deployment that wants the default should omit the line), so a
+    template containing one is a file the documented systemd deployment cannot
+    load at all.
+    """
+    empty = sorted(name for name, value in env_example.items() if not value.strip())
+    assert not empty, (
+        f"{ENV_EXAMPLE_PATH.name} contains empty assignments: {empty}. Represent "
+        "an optional value by omitting the line or commenting it out."
+    )
+
+
+def test_env_example_is_directly_loadable_by_the_production_parser(
+    env_example_text: str,
+) -> None:
+    """The installed template must parse with the *production* parser.
+
+    Not a string check: `read_env_file` is the function `stt_hub.asgi` uses to
+    load `STT_HUB_ENV_FILE`, and it refuses unknown keys, duplicate keys,
+    NUL bytes and empty values. Parsing the real artifact is what proves the
+    file the runbook installs as `/etc/stt-hub/stt-hub.env` is loadable.
+    """
+    from stt_hub.secrets import read_env_file
+
+    values = read_env_file(ENV_EXAMPLE_PATH)
+    assert values, "the template parsed to no assignments"
+    for variable in SECRET_ASSIGNMENT_VARIABLES:
+        assert variable not in values
+    # The non-secret configuration the systemd deployment depends on is present.
+    assert values["STT_HUB_SINGLE_PROCESS"] == "true"
+    assert values["STT_HUB_DB"].startswith("/var/lib/stt-hub")
 
 
 def test_env_example_never_mentions_a_multi_process_variable(env_example: dict[str, str]):
@@ -1045,3 +1175,290 @@ def test_deployment_artifacts_do_not_reference_secret_material_by_content():
         assert not re.search(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.", text), (
             f"{path} contains a JWT-shaped literal"
         )
+
+
+# --------------------------------------------------------------------------- #
+# 6. The required/optional secret contract (M1-R2-002)
+# --------------------------------------------------------------------------- #
+#
+# One coherent design, implemented once in `secrets.load_secret(required=...)`
+# and consumed by `Settings.from_env`:
+#
+#   * a REQUIRED secret must resolve to a non-empty value from some source; a
+#     multi-key document that does not name it is a refusal;
+#   * an OPTIONAL secret resolves to "unset" when nothing supplies it, and for a
+#     multi-key document that includes the key simply being omitted.
+#
+# These tests assert the contract through the loader *and* through the
+# settings-level behavior a deployment observes.
+
+
+def _garage_document(tmp_path: Path, **variables: str) -> Path:
+    path = tmp_path / "garage.secret"
+    path.write_text(
+        "".join(f"{name}={value}\n" for name, value in variables.items()),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_the_garage_session_token_is_optional_in_a_multi_key_document(
+    tmp_path: Path,
+) -> None:
+    """A documented two-key Garage file must resolve, not raise.
+
+    This is the M1-R2-002 reproduction: the session token is optional, so a
+    document that omits it is the ordinary long-lived-credential deployment.
+    """
+    from stt_hub.secrets import load_secret
+
+    document = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+    )
+    env = {
+        "STT_HUB_GARAGE_ACCESS_KEY_FILE": str(document),
+        "STT_HUB_GARAGE_SECRET_KEY_FILE": str(document),
+        "STT_HUB_GARAGE_SESSION_TOKEN_FILE": str(document),
+    }
+    assert load_secret("STT_HUB_GARAGE_ACCESS_KEY", env) == "<garage-fixture-key-b>"
+    assert load_secret("STT_HUB_GARAGE_SECRET_KEY", env) == "placeholder-secret"
+    assert load_secret("STT_HUB_GARAGE_SESSION_TOKEN", env, required=False) is None
+    # The required form is unchanged: an omitted *required* variable still fails.
+    with pytest.raises(ConfigError):
+        load_secret("STT_HUB_GARAGE_SESSION_TOKEN", env)
+
+
+def test_an_optional_secret_may_be_absent_or_explicitly_empty(tmp_path: Path) -> None:
+    """Omitted and `KEY=` mean the same thing *for an optional* variable.
+
+    Both are the statement "no temporary session". The empty form is accepted
+    only here - for a variable whose documented meaning is that absence is
+    normal - which is why an empty assignment for a required variable below
+    still refuses.
+    """
+    from stt_hub.secrets import load_secret
+
+    omitted = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+    )
+    empty = tmp_path / "empty.secret"
+    empty.write_text(
+        "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
+        "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
+        "STT_HUB_GARAGE_SESSION_TOKEN=\n",
+        encoding="utf-8",
+    )
+    for path in (omitted, empty):
+        assert (
+            load_secret(
+                "STT_HUB_GARAGE_SESSION_TOKEN",
+                {"STT_HUB_GARAGE_SESSION_TOKEN_FILE": str(path)},
+                required=False,
+            )
+            is None
+        )
+
+
+def test_a_required_secret_omitted_from_a_document_still_refuses(
+    tmp_path: Path,
+) -> None:
+    """Half a credential is a broken deployment, not a configuration."""
+    from stt_hub.secrets import load_secret
+
+    document = _garage_document(
+        tmp_path, STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>"
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        load_secret(
+            "STT_HUB_GARAGE_SECRET_KEY",
+            {"STT_HUB_GARAGE_SECRET_KEY_FILE": str(document)},
+        )
+    assert "STT_HUB_GARAGE_SECRET_KEY" in str(excinfo.value)
+
+
+def test_an_empty_required_secret_in_a_document_still_refuses(tmp_path: Path) -> None:
+    """`KEY=` for a *required* variable stays a start-up refusal."""
+    from stt_hub.secrets import load_secret
+
+    document = tmp_path / "partial.secret"
+    document.write_text(
+        "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
+        "STT_HUB_GARAGE_SECRET_KEY=\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        load_secret(
+            "STT_HUB_GARAGE_SECRET_KEY",
+            {"STT_HUB_GARAGE_SECRET_KEY_FILE": str(document)},
+        )
+    assert "STT_HUB_GARAGE_SECRET_KEY" in str(excinfo.value)
+
+
+def test_an_empty_secret_file_is_still_refused_for_an_optional_secret(
+    tmp_path: Path,
+) -> None:
+    """A zero-byte file is a broken deployment even for an optional value.
+
+    The optional rule is about a *document that does not name the key*, not
+    about accepting a file that carries nothing at all.
+    """
+    from stt_hub.secrets import load_secret
+
+    empty_file = tmp_path / "empty-file.secret"
+    empty_file.write_text("", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_secret(
+            "STT_HUB_GARAGE_SESSION_TOKEN",
+            {"STT_HUB_GARAGE_SESSION_TOKEN_FILE": str(empty_file)},
+            required=False,
+        )
+
+
+def test_the_empty_value_rule_in_env_files_is_unchanged(tmp_path: Path) -> None:
+    """`STT_HUB_ENV_FILE` still refuses an empty assignment for any key.
+
+    The optional-secret rule above applies to a *secret document*, and it does
+    not soften the environment-file grammar: omitting the line is how an
+    environment file expresses "use the default".
+    """
+    from stt_hub.secrets import read_env_file
+
+    for key in ("STT_HUB_GARAGE_SESSION_TOKEN", "STT_HUB_DB"):
+        path = tmp_path / f"{key}.env"
+        path.write_text(f"{key}=\n", encoding="utf-8")
+        with pytest.raises(ConfigError) as excinfo:
+            read_env_file(path)
+        assert key in str(excinfo.value)
+
+
+def test_settings_resolve_the_three_garage_shapes(tmp_path: Path) -> None:
+    """The three documented shapes build the settings they promise.
+
+    (a) Garage disabled; (b) access + secret without a session token;
+    (c) access + secret + session token. All three must build, which is the
+    acceptance criterion M1-R2-002 states.
+    """
+    base = {
+        "STT_HUB_SINGLE_PROCESS": "true",
+        "STT_HUB_CLIENT_TOKEN": "placeholder-client",
+        "STT_HUB_DB": str(tmp_path / "jobs.db"),
+        "STT_HUB_STORAGE": str(tmp_path / "storage"),
+        "STT_HUB_NYRALEI_BASE_URL": "http://127.0.0.1:9",
+    }
+
+    # (a) disabled
+    disabled = Settings.from_env(dict(base))
+    assert disabled.garage_configured is False
+    assert disabled.garage_session_token is None
+
+    two_key = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+    )
+    # (b) long-lived key
+    long_lived = Settings.from_env(
+        {
+            **base,
+            "STT_HUB_GARAGE_ENDPOINT": "http://garage.example.invalid:3900",
+            "STT_HUB_GARAGE_BUCKET": "placeholder-bucket",
+            "STT_HUB_GARAGE_ACCESS_KEY_FILE": str(two_key),
+            "STT_HUB_GARAGE_SECRET_KEY_FILE": str(two_key),
+            "STT_HUB_GARAGE_SESSION_TOKEN_FILE": str(two_key),
+        }
+    )
+    assert long_lived.garage_configured is True
+    assert long_lived.garage_access_key == "<garage-fixture-key-b>"
+    assert long_lived.garage_session_token is None
+
+    # (c) temporary credentials
+    three_key = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+        STT_HUB_GARAGE_SESSION_TOKEN="placeholder-session",
+    )
+    temporary = Settings.from_env(
+        {
+            **base,
+            "STT_HUB_GARAGE_ENDPOINT": "http://garage.example.invalid:3900",
+            "STT_HUB_GARAGE_BUCKET": "placeholder-bucket",
+            "STT_HUB_GARAGE_ACCESS_KEY_FILE": str(three_key),
+            "STT_HUB_GARAGE_SECRET_KEY_FILE": str(three_key),
+            "STT_HUB_GARAGE_SESSION_TOKEN_FILE": str(three_key),
+        }
+    )
+    assert temporary.garage_session_token == "placeholder-session"
+
+
+def test_a_missing_client_token_still_fails_closed_in_every_shape(
+    tmp_path: Path,
+) -> None:
+    """The required client token must never be weakened by the optional rule.
+
+    The optional semantics apply to the Garage session token only. A missing
+    client token is a refusal in the Garage-disabled shape and in both
+    Garage-enabled shapes.
+    """
+    document = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+    )
+    garage_pieces = {
+        "STT_HUB_GARAGE_ENDPOINT": "http://garage.example.invalid:3900",
+        "STT_HUB_GARAGE_BUCKET": "placeholder-bucket",
+        "STT_HUB_GARAGE_ACCESS_KEY_FILE": str(document),
+        "STT_HUB_GARAGE_SECRET_KEY_FILE": str(document),
+        "STT_HUB_GARAGE_SESSION_TOKEN_FILE": str(document),
+    }
+    for extra in ({}, garage_pieces):
+        env = {
+            "STT_HUB_SINGLE_PROCESS": "true",
+            "STT_HUB_DB": str(tmp_path / "jobs.db"),
+            "STT_HUB_STORAGE": str(tmp_path / "storage"),
+            "STT_HUB_NYRALEI_BASE_URL": "http://127.0.0.1:9",
+            **extra,
+        }
+        with pytest.raises(ConfigError) as excinfo:
+            Settings.from_env(env)
+        assert "STT_HUB_CLIENT_TOKEN" in str(excinfo.value)
+
+
+def test_the_unit_puts_the_crash_loop_limiter_in_the_unit_section() -> None:
+    """`StartLimitIntervalSec`/`StartLimitBurst` are `[Unit]` settings.
+
+    systemd.unit(5) documents both as generic unit settings; a `[Service]`
+    placement is ignored with a warning, so a crash-loop limit written there is
+    a limit that does not exist.
+    """
+    text = UNIT_PATH.read_text(encoding="utf-8")
+    sections: dict[str, list[str]] = {}
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line
+            sections.setdefault(current, [])
+            continue
+        if current is not None:
+            sections[current].append(line)
+
+    unit_body = "\n".join(sections.get("[Unit]", []))
+    service_body = "\n".join(sections.get("[Service]", []))
+    for directive in ("StartLimitIntervalSec", "StartLimitBurst"):
+        assert f"{directive}=" in unit_body, (
+            f"{directive} must be in [Unit]; systemd ignores it in [Service]"
+        )
+        assert f"{directive}=" not in service_body, (
+            f"{directive} is in [Service], where systemd ignores it with a warning"
+        )
+    # The restart policy the limiter applies to belongs to [Service].
+    assert "Restart=" in service_body
+    assert "Restart=" not in unit_body

@@ -33,6 +33,25 @@ Two properties are load-bearing and are why this is not just ``os.environ.get``:
 
 Every refusal names the *variable* or the *line number* and never a value, so a
 start-up error can be pasted into a ticket (A15).
+
+Required versus optional is part of the same contract, and it is implemented
+here rather than by each caller:
+
+* a **required** secret (the client token, the upstream token, the Garage access
+  key) must resolve to a non-empty value from *some* source; a file or document
+  that omits it is a refusal, and so is ``KEY=``;
+* an **optional** secret (the Garage session token, whose absence is the normal
+  long-lived-credential deployment) resolves to ``None`` when nothing supplies
+  it, and "nothing supplies it" includes a multi-key document that simply does
+  not name it. ``Variable=`` is treated the same way for those variables only -
+  "omitted" and "present but empty" mean the same thing for a value whose
+  documented meaning is "no temporary session", so refusing one and accepting
+  the other would be an arbitrary distinction an operator cannot see.
+
+:func:`load_secret` therefore takes ``required``, and
+:meth:`stt_hub.config.Settings.from_env` passes it through instead of catching a
+refusal and re-interpreting it. Nothing else decides what "optional" means, and
+Compose, the systemd template and the runbook are written to the same rule.
 """
 
 from __future__ import annotations
@@ -364,7 +383,9 @@ def secret_sources(env: Mapping[str, str]) -> list[str]:
     return warnings
 
 
-def _value_from_file(text: str, variable: str, *, what: str) -> str:
+def _value_from_file(
+    text: str, variable: str, *, what: str, required: bool = True
+) -> str | None:
     """Extract ``variable``'s value from a secret file's contents.
 
     A secret file has two legitimate shapes, and both are supported so an
@@ -385,6 +406,27 @@ def _value_from_file(text: str, variable: str, *, what: str) -> str:
     treated as a document only when its first non-comment line looks like an
     assignment for a known variable. A bare token therefore stays a bare token,
     even if it happens to contain an ``=`` sign.
+
+    ``required`` decides what "the document does not name this variable" and
+    "the document names it with an empty value" mean, and this is the one place
+    the required/optional distinction is implemented:
+
+    * ``required=True`` (the client token, the upstream token, the Garage
+      **access key**): the variable is expected here, so a document that omits
+      it - or writes ``KEY=`` - is a deployment that forgot half a credential.
+      Both are refusals.
+    * ``required=False`` (the optional **Garage session token**, whose literal
+      meaning is "no temporary session"): a document that omits it means
+      *unset*, and ``KEY=`` means *unset* as well. They are the same statement,
+      and neither is a byte-error. A document that *does* name a non-empty
+      value still returns that value, so temporary credentials keep working.
+
+    Returning ``None`` for the optional case is what lets a single mounted
+    multi-key document serve a credential set whose members are not all present,
+    which the Compose deployment needs (access key + secret key, no session
+    token). It is also the one place ``KEY=`` is accepted rather than refused,
+    and only for a variable whose contract explicitly says "omitted means
+    unset"; every other empty assignment stays a start-up refusal.
     """
     stripped = text.strip()
     if not stripped:
@@ -417,8 +459,12 @@ def _value_from_file(text: str, variable: str, *, what: str) -> str:
         if variable in found:
             value = found[variable]
             if not value.strip():
-                raise ConfigError(f"{what} sets {variable} to an empty value")
+                if required:
+                    raise ConfigError(f"{what} sets {variable} to an empty value")
+                return None
             return value
+        if not required:
+            return None
         raise ConfigError(f"{what} does not set {variable}")
 
     value = strip_line_ending(text)
@@ -432,6 +478,7 @@ def load_secret(
     env: Mapping[str, str],
     *,
     credential: str | None = None,
+    required: bool = True,
 ) -> str | None:
     """Resolve one secret through the ranked contract, or ``None`` when unset.
 
@@ -453,6 +500,22 @@ def load_secret(
 
     A ``_FILE`` value that is set but empty is likewise a hard error: the
     deployment said "read the token from a file" and did not say which.
+
+    ``required`` carries the source's own required/optional contract into the
+    file and credential branches rather than leaving it to the caller:
+
+    * ``required=True`` (client token, upstream token, Garage access key): a
+      multi-key document that does not name the variable is a refusal. Half a
+      credential is a broken deployment, not a configuration.
+    * ``required=False`` (Garage session token, whose absence is the normal
+      "long-lived credentials" deployment): a multi-key document that does not
+      name the variable means *unset*, and so does an empty value for it. Both
+      are the same statement and both return ``None``.
+
+    This is the loader-side half of the required/optional contract documented in
+    ``docs/m1/runbook.md`` section 3.1; ``Settings.from_env`` passes the flag
+    through instead of catching an error and re-interpreting it, so the meaning
+    of "optional" has exactly one implementation.
     """
     direct = env.get(variable)
     if direct is not None and direct.strip():
@@ -465,7 +528,9 @@ def load_secret(
             raise ConfigError(f"{file_var} must not be empty when it is set")
         name = Path(file_path).name
         text = _read_text_file(Path(file_path), what=f"secret file {name}")
-        return _value_from_file(text, variable, what=f"secret file {name}")
+        return _value_from_file(
+            text, variable, what=f"secret file {name}", required=required
+        )
 
     credentials_dir = env.get(CREDENTIALS_DIR_VAR)
     if credentials_dir:
@@ -479,7 +544,9 @@ def load_secret(
             candidate = Path(credentials_dir) / name
             if candidate.exists():
                 text = _read_text_file(candidate, what=f"credential {name}")
-                return _value_from_file(text, variable, what=f"credential {name}")
+                return _value_from_file(
+                    text, variable, what=f"credential {name}", required=required
+                )
 
     if direct is not None:
         # Set but blank: the same "present but unusable" case the file branch
