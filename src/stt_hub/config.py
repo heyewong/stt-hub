@@ -249,13 +249,34 @@ def _require(env: Mapping[str, str], name: str) -> str:
 
 
 def _optional(env: Mapping[str, str], name: str) -> str | None:
+    """Read an optional string variable.
+
+    ``None`` (absent), ``""`` and a whitespace-only value all mean *unset*.
+    That is a statement about this process's own environment, not a relaxation
+    of a deployment's contract:
+
+    * an operator who ``export``s a variable from an unset shell variable
+      exports an **empty string** - the value is present in ``os.environ`` and
+      is indistinguishable from "not configured", which is exactly what it
+      means;
+    * one environment slice deliberately uses the empty string as the
+      *omitted* representation: a Compose renderer prints an unset optional
+      environment entry as ``KEY: ""``. Refusing it would make a rendered
+      artifact unstartable, and the alternative - filtering the empty entries
+      out of the render before handing it to this loader - would mean testing a
+      configuration that differs from the published one (M1-R3-001).
+
+    Required values keep failing closed: they go through :func:`_require`,
+    which refuses both absent and empty. The strict *empty assignment* rule of
+    the environment-file grammar is likewise unchanged - ``read_env_file``
+    still refuses ``KEY=`` in ``STT_HUB_ENV_FILE``/``/etc/stt-hub/stt-hub.env``
+    because omitting the line is how that file expresses "use the default".
+    """
     raw = env.get(name)
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
-        # An empty value is indistinguishable from "unset" in most deployment
-        # systems, and treating it as unset would silently change behaviour.
-        raise ConfigError(f"{name} must not be empty when it is set")
+        return None
     return raw.strip()
 
 
@@ -533,6 +554,38 @@ class Settings:
                 if host.strip()
             )
 
+        # -- Garage: resolve the *switch* before the credential material ------ #
+        # The endpoint decides whether this deployment has a Garage object
+        # source at all (docs/m1/runbook.md section 2.3). While it is unset the
+        # capability is disabled and **no** Garage credential is read: not the
+        # environment value, not a ``_FILE``, not a credential-directory entry.
+        # A disabled deployment therefore cannot be broken by Garage material
+        # that does not exist, which is what makes the base Compose shape work
+        # on a host that has no Garage at all.
+        garage_endpoint = _optional(env, ENV_GARAGE_ENDPOINT)
+        garage_bucket = _optional(env, ENV_GARAGE_BUCKET)
+        garage_selected = bool(garage_endpoint and garage_bucket)
+
+        if not garage_selected:
+            # A half-set switch (endpoint without bucket, or the reverse) is
+            # treated as "not selected" and stays a *disabled* capability, as
+            # ``garage_configured`` has always documented. Only a fully selected
+            # deployment is a promise that a working object source exists, and
+            # only that promise can be broken by a missing credential.
+            garage_access_key: str | None = None
+            garage_secret_key: str | None = None
+            garage_session_token: str | None = None
+        else:
+            # The required/optional split is a property of the *deployment*, not
+            # of the variable: with the switch on, a document that half-fills
+            # the credential set is a broken deployment (fail closed, naming
+            # only the missing variable), and the session token is the single
+            # optional member - its absence is the ordinary long-lived-key
+            # deployment.
+            garage_access_key = _require_secret(env, ENV_GARAGE_ACCESS_KEY)
+            garage_secret_key = _require_secret(env, ENV_GARAGE_SECRET_KEY)
+            garage_session_token = _optional_secret(env, ENV_GARAGE_SESSION_TOKEN)
+
         return cls(
             client_token=client_token,
             client_id=client_id,
@@ -579,8 +632,8 @@ class Settings:
                 env, ENV_STORAGE_HIGH_WATER_FLOOR_BYTES, default=0
             ),
             allowed_source_hosts=allowed_hosts,
-            garage_endpoint=_optional(env, ENV_GARAGE_ENDPOINT),
-            garage_bucket=_optional(env, ENV_GARAGE_BUCKET),
+            garage_endpoint=garage_endpoint,
+            garage_bucket=garage_bucket,
             garage_mode=_garage_mode(env),
             garage_region=_optional(env, ENV_GARAGE_REGION) or DEFAULT_GARAGE_REGION,
             garage_presign_ttl_seconds=_positive_int(
@@ -589,9 +642,11 @@ class Settings:
             garage_path_style=_flag(
                 env, ENV_GARAGE_PATH_STYLE, default=DEFAULT_GARAGE_PATH_STYLE
             ),
-            garage_access_key=_optional_secret(env, ENV_GARAGE_ACCESS_KEY),
-            garage_secret_key=_optional_secret(env, ENV_GARAGE_SECRET_KEY),
-            garage_session_token=_optional_secret(env, ENV_GARAGE_SESSION_TOKEN),
+            # Resolved above from the switch: required when Garage is selected,
+            # untouched (and unread) when it is not. See M1-R3-003.
+            garage_access_key=garage_access_key,
+            garage_secret_key=garage_secret_key,
+            garage_session_token=garage_session_token,
             single_process=True,
             default_model=_optional(env, ENV_DEFAULT_MODEL) or DEFAULT_MODEL_NAME,
             source_connect_timeout_seconds=_positive_float(

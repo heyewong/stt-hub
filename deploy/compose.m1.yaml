@@ -59,20 +59,20 @@ services:
     # on this container shows no token - it shows a path. The non-secret
     # configuration stays in `environment:` where an operator can read it.
     #
-    # The Garage credential file is deliberately NOT the same as the two tokens
-    # above, because Garage is an optional capability:
+    # The Garage credential document is deliberately NOT part of the base file:
+    # Garage is an optional capability, and shape (a) - the ordinary base
+    # deployment, documented in docs/m1/runbook.md section 2.3 - runs on a host
+    # that has no Garage at all. Its declaration, its service mount and its
+    # three credential `_FILE` entries live in the narrow override
+    # `deploy/compose.m1.garage.yaml`, which shapes (b) and (c) add explicitly:
     #
-    #   * `stt_hub_client_token` / `stt_hub_nyralei_token` - declared by the base
-    #     form with a required `${VAR:?}` file, so a base render that has not
-    #     been told where they are fails loudly instead of starting a facade
-    #     with no way to authenticate.
-    #   * `stt_hub_garage_secret` - optional material. Its `_FILE` paths and its
-    #     file default are what make the three Garage shapes below renderable;
-    #     the base form sets no Garage path at all and needs no Garage file.
+    #   docker compose -f deploy/compose.m1.yaml \
+    #                  -f deploy/compose.m1.garage.yaml config
     #
-    # See the "Garage shapes" note in the environment block below, which is the
-    # normative description of the three shapes and of the optional-value rule
-    # they share with `src/stt_hub/secrets.py`.
+    # `stt_hub_client_token` / `stt_hub_nyralei_token` are declared by the base
+    # form with a required `${VAR:?}` file, so a base render that has not been
+    # told where they are fails loudly instead of starting a facade with no way
+    # to authenticate.
     #
     # `stt_hub_config` is an optional `KEY=VALUE` file parsed by the entrypoint
     # when `STT_HUB_ENV_FILE` names it (strict parse: no shell, no expansion,
@@ -82,8 +82,6 @@ services:
     secrets:
       - stt_hub_client_token
       - stt_hub_nyralei_token
-      # Read only when the Garage `_FILE` paths below are set (shape b/c).
-      - stt_hub_garage_secret
 
     environment:
       # -- process shape ---------------------------------------------------- #
@@ -136,56 +134,57 @@ services:
 
       # -- Garage object source (OPTIONAL CAPABILITY, off by default) -------- #
       # Garage is optional, so its material must not become a mandatory secret
-      # of the base deployment. The three shapes this file expresses, and the
-      # one switch that selects between them:
+      # of the base deployment. The three shapes this pair of files expresses:
       #
-      #   (a) Garage DISABLED - the base form, and the default. Nothing about
-      #       Garage is configured: `STT_HUB_GARAGE_ENDPOINT` is empty, and
-      #       because the two credential `_FILE` paths are *derived from it*
-      #       they are empty too. `Settings.garage_configured` is False, no
-      #       Garage credential is read at all, and `/readyz` reports
-      #       `garage_config` as informational - readiness does not gate on an
-      #       optional capability. Uploads and URL sources keep working.
-      #   (b) Garage with a LONG-LIVED key - set `STT_HUB_GARAGE_ENDPOINT` and
-      #       `STT_HUB_GARAGE_BUCKET` (plus `STT_HUB_GARAGE_SECRET_FILE`). The
-      #       mounted document names only `STT_HUB_GARAGE_ACCESS_KEY` and
-      #       `STT_HUB_GARAGE_SECRET_KEY`. Omitting the session token is the
-      #       normal shape and must not be worked around with a dummy value.
-      #   (c) Garage with TEMPORARY credentials - the same as (b), with the
+      #   (a) Garage DISABLED - this base file alone, and the default. Nothing
+      #       about Garage is *declared* or *mounted* here: there is no Garage
+      #       secret, no `/run/secrets/stt_hub_garage_secret`, and no Garage
+      #       credential `_FILE` entry. `Settings.garage_configured` is False,
+      #       no Garage credential is read at all (the settings loader resolves
+      #       the endpoint/bucket switch before it touches any Garage secret),
+      #       and `/readyz` reports `garage_config` as informational - readiness
+      #       does not gate on an optional capability. Uploads and URL sources
+      #       keep working.
+      #   (b) Garage with a LONG-LIVED key - the base file plus
+      #       `deploy/compose.m1.garage.yaml`. The override adds the Garage
+      #       secret declaration, read-only mount it, the endpoint/bucket
+      #       pass-throughs and the credential `_FILE` paths, which all point at
+      #       the one mounted document. That document names only
+      #       `STT_HUB_GARAGE_ACCESS_KEY` and `STT_HUB_GARAGE_SECRET_KEY`.
+      #       Omitting the session token is the normal shape and must not be
+      #       worked around with a dummy value.
+      #   (c) Garage with TEMPORARY credentials - the same two files, with the
       #       document also naming `STT_HUB_GARAGE_SESSION_TOKEN`.
       #
-      # The switch is the endpoint, and the credential `_FILE` paths follow it
-      # rather than being hardcoded: a single `${STT_HUB_GARAGE_ENDPOINT:+...}`
-      # makes shape (a) set NO Garage path, so the container has no Garage
-      # configuration to fail on, and makes (b)/(c) set both paths to the one
-      # mounted multi-key document.
+      # The switch is the endpoint. While it is unset, `Settings.from_env`
+      # treats Garage as disabled and reads no Garage credential (see
+      # `src/stt_hub/config.py`); once an endpoint and a bucket are both set,
+      # the access key and the secret key are REQUIRED and only the session
+      # token is optional. All six variables below are therefore plain
+      # pass-throughs that render as an empty entry when the operator supplies
+      # nothing - the value a Compose renderer uses for an unset optional
+      # entry, which the settings loader accepts as "unset".
       STT_HUB_GARAGE_ENDPOINT: ${STT_HUB_GARAGE_ENDPOINT:-}
       STT_HUB_GARAGE_BUCKET: ${STT_HUB_GARAGE_BUCKET:-}
       STT_HUB_GARAGE_MODE: ${STT_HUB_GARAGE_MODE:-passthrough}
       STT_HUB_GARAGE_REGION: ${STT_HUB_GARAGE_REGION:-garage}
       STT_HUB_GARAGE_PRESIGN_TTL_SECONDS: "900"
       STT_HUB_GARAGE_PATH_STYLE: "true"
-      STT_HUB_GARAGE_ACCESS_KEY_FILE: ${STT_HUB_GARAGE_ENDPOINT:+${STT_HUB_GARAGE_ACCESS_KEY_SECRET_FILE:-/run/secrets/stt_hub_garage_secret}}
-      STT_HUB_GARAGE_SECRET_KEY_FILE: ${STT_HUB_GARAGE_ENDPOINT:+${STT_HUB_GARAGE_SECRET_KEY_SECRET_FILE:-/run/secrets/stt_hub_garage_secret}}
-      # `STT_HUB_GARAGE_SESSION_TOKEN_FILE` follows the same switch as the two
-      # paths above, and it must be *present*: the loader resolves the optional
-      # session token from whatever `_FILE` points at, so a version that omitted
-      # the variable entirely in shape (c) would silently drop the temporary
-      # credential the operator supplied. Setting it to the same mounted
-      # document is what makes (c) work, and in (b) it is empty - the same
-      # "unset" statement the source contract gives for an optional value that
-      # nothing supplies.
-      STT_HUB_GARAGE_SESSION_TOKEN_FILE: ${STT_HUB_GARAGE_ENDPOINT:+${STT_HUB_GARAGE_SESSION_TOKEN_SECRET_FILE:-/run/secrets/stt_hub_garage_secret}}
+      # The credential paths are set by `deploy/compose.m1.garage.yaml`, which
+      # is also the file that mounts the document they point at: the base form
+      # must not name a `/run/secrets/...` path that does not exist.
       #
-      # The mounted secret is a strict `KEY=VALUE` document read through the
-      # `_FILE` paths above: unknown or duplicate keys are refused, a document
-      # that omits a *required* credential (the access key or the secret key) is
-      # a start-up refusal, and an omitted or empty session token simply means
-      # "no temporary credentials". There is no shell expansion, and a value is
-      # verbatim text minus one trailing newline. The file is mounted read-only
-      # and is the only place these credentials exist inside the container -
-      # none of them is an `environment:` entry, so `docker inspect` cannot show
-      # them.
+      # The mounted document is a strict `KEY=VALUE` list for the Garage
+      # credentials:
+      #
+      #   STT_HUB_GARAGE_ACCESS_KEY=...            (required when Garage is on)
+      #   STT_HUB_GARAGE_SECRET_KEY=...            (required when Garage is on)
+      #   STT_HUB_GARAGE_SESSION_TOKEN=...         (optional: omit for long-lived keys)
+      #
+      # There is no shell expansion, and a value is verbatim text minus one
+      # trailing newline. The file is mounted read-only and is the only place
+      # these credentials exist inside the container - none of them is an
+      # `environment:` entry, so `docker inspect` cannot show them.
 
       # -- Extended, off in M1 (WP9 webhook is a separate work package) ------ #
       STT_OPENAI_SYNC_ENABLED: "false"
@@ -254,36 +253,9 @@ secrets:
     file: ${STT_HUB_CLIENT_TOKEN_SECRET_FILE:?set STT_HUB_CLIENT_TOKEN_SECRET_FILE to the 0600 client token file}
   stt_hub_nyralei_token:
     file: ${STT_HUB_NYRALEI_TOKEN_SECRET_FILE:?set STT_HUB_NYRALEI_TOKEN_SECRET_FILE to the 0600 upstream token file}
-  # The Garage credential document is OPTIONAL MATERIAL, and this declaration is
-  # what lets the base form start on a host that has no Garage:
-  #
-  #   * the file has a *default* (`:-`), not a required value (`:?`). The
-  #     compose-spec schema has no `profiles:` key on a secret declaration (only
-  #     name/environment/file/external/labels/driver/driver_opts/
-  #     template_driver, plus `x-` extensions), so the optionality is expressed
-  #     through the file default plus the service's Garage `_FILE` paths, which
-  #     are also defaulted. Nothing here interpolates a credential and nothing
-  #     requires `STT_HUB_GARAGE_SECRET_FILE` to render the base form.
-  #   * Compose only *checks* a secret's file when the secret is actually
-  #     referenced. The base service never references it - the Garage `_FILE`
-  #     environment variables are empty and the mount is resolved only when
-  #     `--profile garage` selects the top-level declaration's profile. See the
-  #     "Garage shapes" note in the environment block, which is the normative
-  #     description of the three shapes.
-  #
-  # No value from this file ever reaches the container environment - only the
-  # `/run/secrets/...` path does.
-  #
-  # The document is a strict `KEY=VALUE` list for the Garage credentials:
-  #
-  #   STT_HUB_GARAGE_ACCESS_KEY=...            (required by the source contract)
-  #   STT_HUB_GARAGE_SECRET_KEY=...            (required by the source contract)
-  #   STT_HUB_GARAGE_SESSION_TOKEN=...         (optional: omit for long-lived keys)
-  #
-  # Omitting the session-token line is how a long-lived Garage key is expressed.
-  # Do NOT write `STT_HUB_GARAGE_SESSION_TOKEN=` and do NOT invent a dummy
-  # token: the file may omit only the optional key, because the source contract
-  # refuses a document that does not name a *required* credential, and a fake
-  # short-lived credential would produce URLs Garage rejects at runtime.
-  stt_hub_garage_secret:
-    file: ${STT_HUB_GARAGE_SECRET_FILE:-/etc/stt-hub/garage.secret}
+  # There is deliberately NO Garage secret here. Garage is an optional
+  # capability, and the base file must render, mount nothing extra and start on
+  # a host that has no Garage credential file at all. The declaration, the
+  # service mount and the three credential `_FILE` entries live in
+  # `deploy/compose.m1.garage.yaml`; see the "Garage shapes" note in the
+  # environment block above and docs/m1/runbook.md section 2.3.

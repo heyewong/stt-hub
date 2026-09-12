@@ -48,10 +48,15 @@ from pathlib import Path
 
 import pytest
 
-from stt_hub.config import ConfigError, Settings
+from stt_hub.config import DEFAULT_MODEL_NAME, ConfigError, Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_PATH = REPO_ROOT / "deploy" / "compose.m1.yaml"
+#: The narrow Garage-only Compose override (M1-R3-002). It is not a second
+#: deployment unit: shapes (b)/(c) are the base file plus this one.
+GARAGE_OVERRIDE_PATH = REPO_ROOT / "deploy" / "compose.m1.garage.yaml"
+#: The systemd Garage capability drop-in, installed only on a host with Garage.
+GARAGE_DROPIN_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub-garage.conf"
 UNIT_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub.service"
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
 RUNBOOK_PATH = REPO_ROOT / "docs" / "m1" / "runbook.md"
@@ -216,6 +221,11 @@ def compose(compose_text: str) -> dict:
 
 
 @pytest.fixture(scope="module")
+def garage_override() -> dict:
+    return _parse_yaml_subset(GARAGE_OVERRIDE_PATH.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
 def unit_text() -> str:
     return UNIT_PATH.read_text(encoding="utf-8")
 
@@ -290,7 +300,13 @@ def runbook() -> str:
 
 
 def test_every_work_package_artifact_exists():
-    for path in (COMPOSE_PATH, UNIT_PATH, ENV_EXAMPLE_PATH, RUNBOOK_PATH):
+    for path in (
+        COMPOSE_PATH,
+        GARAGE_OVERRIDE_PATH,
+        UNIT_PATH,
+        ENV_EXAMPLE_PATH,
+        RUNBOOK_PATH,
+    ):
         assert path.is_file(), f"missing WP8 artifact: {path}"
 
 
@@ -425,20 +441,34 @@ def test_compose_does_not_override_the_single_process_shape(compose: dict):
         )
 
 
-def test_compose_keeps_secrets_in_files_not_inline(compose: dict):
-    facade = compose["services"]["facade"]
-    secrets = facade.get("secrets")
-    assert secrets, "facade must mount its secrets as files, not as inline values"
-    names = [entry if isinstance(entry, str) else entry.get("source") for entry in secrets]
-    assert names, "no secret source declared"
-    declared = compose.get("secrets", {})
-    for name in names:
-        assert name in declared, f"secret {name!r} is not declared at the top level"
-        entry = declared[name]
-        assert isinstance(entry, dict) and "file" in entry, (
-            f"secret {name!r} must come from a file (docker/compose secret), "
-            "not from an inline value"
-        )
+def test_compose_keeps_secrets_in_files_not_inline(compose: dict, garage_override: dict):
+    """Both files declare their secrets as files, and nothing inline.
+
+    The base file declares the two tokens; the Garage override declares the one
+    Garage document (M1-R3-002). A secret declared but supplied inline would be
+    visible to `docker inspect`.
+    """
+    for label, document in (
+        ("deploy/compose.m1.yaml", compose),
+        ("deploy/compose.m1.garage.yaml", garage_override),
+    ):
+        facade = document["services"]["facade"]
+        secrets = facade.get("secrets")
+        assert secrets, f"{label} must mount its secrets as files, not as inline values"
+        names = [
+            entry if isinstance(entry, str) else entry.get("source") for entry in secrets
+        ]
+        assert names, f"{label} declares no secret source"
+        declared = document.get("secrets", {})
+        for name in names:
+            assert name in declared, (
+                f"{label}: secret {name!r} is not declared at the top level"
+            )
+            entry = declared[name]
+            assert isinstance(entry, dict) and "file" in entry, (
+                f"{label}: secret {name!r} must come from a file (docker/compose "
+                "secret), not from an inline value"
+            )
 
 
 def test_compose_binds_only_the_state_directory_writable(compose: dict, compose_text: str):
@@ -510,6 +540,11 @@ def test_compose_encodes_the_prd_required_variables(compose: dict):
     ``STT_HUB_CLIENT_TOKEN`` is expected to be *absent* and
     ``STT_HUB_CLIENT_TOKEN_FILE`` present. Asserting the secret variable here
     would re-introduce exactly the leak this remediation removed.
+
+    The Garage credential ``_FILE`` entries are deliberately **not** listed: the
+    base file must name no Garage path at all (M1-R3-002), and
+    ``test_the_garage_override_adds_the_credential_paths`` asserts the override
+    that does.
     """
     environment = compose["services"]["facade"]["environment"]
     for variable in (
@@ -525,10 +560,94 @@ def test_compose_encodes_the_prd_required_variables(compose: dict):
         # Secret indirections: the compose file carries the *path*, not the value.
         "STT_HUB_CLIENT_TOKEN_FILE",
         "STT_HUB_NYRALEI_TOKEN_FILE",
-        "STT_HUB_GARAGE_ACCESS_KEY_FILE",
-        "STT_HUB_GARAGE_SECRET_KEY_FILE",
     ):
         assert variable in environment, f"compose is missing {variable}"
+
+
+def test_the_base_compose_declares_and_names_no_garage_material(compose: dict):
+    """M1-R3-002: shape (a) must not require, declare or mount Garage material.
+
+    Garage is an optional capability, so the base artifact must render and start
+    on a host that has no Garage credential file, and the base service must not
+    carry a secret mount whose file does not exist there.
+    """
+    facade = compose["services"]["facade"]
+    declared = {
+        entry if isinstance(entry, str) else entry.get("source")
+        for entry in facade.get("secrets") or []
+    }
+    assert "stt_hub_garage_secret" not in declared, (
+        "the base Compose service must not mount the Garage secret"
+    )
+    assert "stt_hub_garage_secret" not in set(compose.get("secrets") or {}), (
+        "the base Compose file must not declare the Garage secret"
+    )
+    assert set(compose.get("secrets") or {}) == {
+        "stt_hub_client_token",
+        "stt_hub_nyralei_token",
+    }
+    environment = facade["environment"]
+    for key in (
+        "STT_HUB_GARAGE_ACCESS_KEY_FILE",
+        "STT_HUB_GARAGE_SECRET_KEY_FILE",
+        "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
+    ):
+        assert key not in environment, (
+            f"the base Compose file must not name {key}: a Garage path in the "
+            "base shape points at a mount that shape (a) never creates"
+        )
+    # The endpoint and bucket stay, as plain pass-throughs: an operator reading
+    # the base file must be able to see which switch turns the capability on.
+    for key in ("STT_HUB_GARAGE_ENDPOINT", "STT_HUB_GARAGE_BUCKET"):
+        assert key in environment, f"the base Compose file must document {key}"
+
+
+def test_the_garage_override_adds_the_mount_and_the_credential_paths(
+    garage_override: dict,
+):
+    """The override is the only place Garage material is declared or mounted."""
+    facade = garage_override["services"]["facade"]
+    mounted = {
+        entry if isinstance(entry, str) else entry.get("source")
+        for entry in facade.get("secrets") or []
+    }
+    assert mounted == {"stt_hub_garage_secret"}, (
+        f"the Garage override must add exactly the Garage mount; got {mounted}"
+    )
+    declared = garage_override.get("secrets") or {}
+    assert set(declared) == {"stt_hub_garage_secret"}
+    entry = declared["stt_hub_garage_secret"]
+    assert isinstance(entry, dict) and "file" in entry
+    environment = facade["environment"]
+    for key in (
+        "STT_HUB_GARAGE_ENDPOINT",
+        "STT_HUB_GARAGE_BUCKET",
+        "STT_HUB_GARAGE_ACCESS_KEY_FILE",
+        "STT_HUB_GARAGE_SECRET_KEY_FILE",
+        "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
+    ):
+        assert key in environment, f"the Garage override is missing {key}"
+    for key in (
+        "STT_HUB_GARAGE_ACCESS_KEY_FILE",
+        "STT_HUB_GARAGE_SECRET_KEY_FILE",
+        "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
+    ):
+        assert "stt_hub_garage_secret" in environment[key]
+    # The override adds no service: it decorates the one the base file declares.
+    assert list(garage_override["services"]) == ["facade"]
+
+
+def test_the_garage_override_defines_no_execution_plane_service(garage_override: dict):
+    """An override is a tempting place to smuggle in a second deployable unit."""
+    for name in garage_override["services"]:
+        lowered = str(name).lower()
+        for forbidden in FORBIDDEN_COMPOSE_SERVICE_NAMES:
+            assert forbidden not in lowered, (
+                f"the Garage override defines service {name!r}"
+            )
+    facade = garage_override["services"]["facade"]
+    for key in ("scale", "replicas"):
+        assert key not in facade, f"the override must not carry a {key!r} knob"
 
 
 def test_compose_uses_only_placeholder_hosts(compose_text: str):
@@ -1462,3 +1581,355 @@ def test_the_unit_puts_the_crash_loop_limiter_in_the_unit_section() -> None:
     # The restart policy the limiter applies to belongs to [Service].
     assert "Restart=" in service_body
     assert "Restart=" not in unit_body
+
+
+# --------------------------------------------------------------------------- #
+# 7. M1-R3-003: the Garage credential contract at the Settings level
+# --------------------------------------------------------------------------- #
+#
+# R2's evidence claimed that the Garage access key and secret key are required
+# and that a document missing one of them refuses start-up. The settings loader
+# did not enforce that: it called `_optional_secret` for all three Garage
+# credentials, so `endpoint + bucket + access-key-only` produced a `Settings`
+# with `garage_configured=False` instead of a refusal.
+#
+# The contract is now a property of the *deployment*: the endpoint/bucket switch
+# is resolved first, and while it is off **no** Garage credential is read at
+# all. Once it is on, the access key and the secret key are required and fail
+# closed, and only the session token is optional. The assertions below are made
+# through `Settings.from_env`, which is the call path an entrypoint really uses -
+# not through `load_secret` in isolation.
+
+
+def _garage_settings_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
+    """A minimal valid deployment environment, plus the caller's overrides."""
+    env = {
+        "STT_HUB_SINGLE_PROCESS": "true",
+        "STT_HUB_CLIENT_TOKEN": "placeholder-client",
+        "STT_HUB_DB": str(tmp_path / "jobs.db"),
+        "STT_HUB_STORAGE": str(tmp_path / "storage"),
+        "STT_HUB_NYRALEI_BASE_URL": "http://127.0.0.1:9",
+    }
+    env.update(overrides)
+    return env
+
+
+_SELECTED_GARAGE = {
+    "STT_HUB_GARAGE_ENDPOINT": "http://garage.example.invalid:3900",
+    "STT_HUB_GARAGE_BUCKET": "placeholder-bucket",
+}
+
+
+def test_a_disabled_garage_deployment_reads_no_garage_secret(tmp_path: Path) -> None:
+    """Shape (a): nothing about Garage is read, not even a file that is there.
+
+    Each Garage credential `_FILE` points at a path that does **not** exist. If
+    the loader read them the deployment would fail, so this asserts the stronger
+    property: while the capability is disabled the credential material is not
+    touched at all.
+    """
+    missing = tmp_path / "not-a-real-garage-document"
+    env = _garage_settings_env(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY_FILE=str(missing),
+        STT_HUB_GARAGE_SECRET_KEY_FILE=str(missing),
+        STT_HUB_GARAGE_SESSION_TOKEN_FILE=str(missing),
+    )
+    settings = Settings.from_env(env)
+    assert settings.garage_configured is False
+    assert settings.garage_access_key is None
+    assert settings.garage_secret_key is None
+    assert settings.garage_session_token is None
+
+
+def test_a_half_selected_garage_stays_a_disabled_capability(tmp_path: Path) -> None:
+    """Endpoint without bucket (or the reverse) is "not selected", not "broken".
+
+    The switch is the pair; `garage_configured` has always documented that a
+    partial switch is "not configured". What it must not do is read credential
+    material for a capability the deployment has not selected.
+    """
+    missing = tmp_path / "not-a-real-garage-document"
+    for partial in (
+        {"STT_HUB_GARAGE_ENDPOINT": "http://garage.example.invalid:3900"},
+        {"STT_HUB_GARAGE_BUCKET": "placeholder-bucket"},
+    ):
+        settings = Settings.from_env(
+            _garage_settings_env(
+                tmp_path,
+                STT_HUB_GARAGE_ACCESS_KEY_FILE=str(missing),
+                STT_HUB_GARAGE_SECRET_KEY_FILE=str(missing),
+                **partial,
+            )
+        )
+        assert settings.garage_configured is False
+
+
+def test_a_selected_garage_requires_the_access_key(tmp_path: Path) -> None:
+    """Endpoint + bucket + a document naming only the secret key refuses."""
+    document = _garage_document(
+        tmp_path, STT_HUB_GARAGE_SECRET_KEY="placeholder-secret"
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        Settings.from_env(
+            _garage_settings_env(
+                tmp_path,
+                STT_HUB_GARAGE_ACCESS_KEY_FILE=str(document),
+                STT_HUB_GARAGE_SECRET_KEY_FILE=str(document),
+                **_SELECTED_GARAGE,
+            )
+        )
+    message = str(excinfo.value)
+    assert "STT_HUB_GARAGE_ACCESS_KEY" in message
+    # The refusal names only the variable that is missing: no value, and no
+    # mention of the credential that *was* supplied.
+    assert "placeholder-secret" not in message
+    assert "STT_HUB_GARAGE_SECRET_KEY" not in message
+
+
+def test_a_selected_garage_requires_the_secret_key(tmp_path: Path) -> None:
+    """Endpoint + bucket + a document naming only the access key refuses."""
+    document = _garage_document(
+        tmp_path, STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>"
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        Settings.from_env(
+            _garage_settings_env(
+                tmp_path,
+                STT_HUB_GARAGE_ACCESS_KEY_FILE=str(document),
+                STT_HUB_GARAGE_SECRET_KEY_FILE=str(document),
+                **_SELECTED_GARAGE,
+            )
+        )
+    message = str(excinfo.value)
+    assert "STT_HUB_GARAGE_SECRET_KEY" in message
+    assert "<garage-fixture-key-b>" not in message
+    assert "STT_HUB_GARAGE_ACCESS_KEY" not in message
+
+
+def test_a_selected_garage_requires_both_keys_when_nothing_is_supplied(
+    tmp_path: Path,
+) -> None:
+    """A Garage with no credential source at all is a refusal, not a facade."""
+    with pytest.raises(ConfigError) as excinfo:
+        Settings.from_env(_garage_settings_env(tmp_path, **_SELECTED_GARAGE))
+    assert "STT_HUB_GARAGE_ACCESS_KEY" in str(excinfo.value)
+
+
+def test_a_selected_garage_accepts_both_keys_without_a_session_token(
+    tmp_path: Path,
+) -> None:
+    """The ordinary long-lived-key deployment: two keys, no session token."""
+    document = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+    )
+    settings = Settings.from_env(
+        _garage_settings_env(
+            tmp_path,
+            STT_HUB_GARAGE_ACCESS_KEY_FILE=str(document),
+            STT_HUB_GARAGE_SECRET_KEY_FILE=str(document),
+            STT_HUB_GARAGE_SESSION_TOKEN_FILE=str(document),
+            **_SELECTED_GARAGE,
+        )
+    )
+    assert settings.garage_configured is True
+    assert settings.garage_access_key == "<garage-fixture-key-b>"
+    assert settings.garage_secret_key == "placeholder-secret"
+    assert settings.garage_session_token is None
+
+
+def test_a_session_token_remains_optional_and_is_used_when_present(
+    tmp_path: Path,
+) -> None:
+    """Temporary credentials keep working: only the session token may be absent."""
+    document = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+        STT_HUB_GARAGE_SESSION_TOKEN="placeholder-session",
+    )
+    settings = Settings.from_env(
+        _garage_settings_env(
+            tmp_path,
+            STT_HUB_GARAGE_ACCESS_KEY_FILE=str(document),
+            STT_HUB_GARAGE_SECRET_KEY_FILE=str(document),
+            STT_HUB_GARAGE_SESSION_TOKEN_FILE=str(document),
+            **_SELECTED_GARAGE,
+        )
+    )
+    assert settings.garage_configured is True
+    assert settings.garage_session_token == "placeholder-session"
+
+
+def test_an_empty_rendered_optional_entry_is_unset_not_a_refusal(
+    tmp_path: Path,
+) -> None:
+    """M1-R3-001: what a Compose renderer writes for an unset variable.
+
+    A rendered Compose document represents an unset optional environment entry
+    as an empty string (``KEY: ""``), and that string is what `docker run` puts
+    in the container. For the *optional* variables that is the correct meaning -
+    the operator supplied nothing - so the loader accepts it as unset. Required
+    values keep failing closed; see the tests below.
+    """
+    document = _garage_document(
+        tmp_path,
+        STT_HUB_GARAGE_ACCESS_KEY="<garage-fixture-key-b>",
+        STT_HUB_GARAGE_SECRET_KEY="placeholder-secret",
+    )
+    settings = Settings.from_env(
+        _garage_settings_env(
+            tmp_path,
+            STT_HUB_GARAGE_ACCESS_KEY_FILE=str(document),
+            STT_HUB_GARAGE_SECRET_KEY_FILE=str(document),
+            # What the enabled shapes render when the deployment supplies no
+            # session token, no source allowlist and no client id/model, and
+            # what the base shape renders for its unset optionals.
+            STT_HUB_GARAGE_SESSION_TOKEN_FILE="",
+            STT_HUB_ALLOWED_SOURCE_HOSTS="",
+            STT_HUB_DEFAULT_MODEL="",
+            STT_HUB_CLIENT_ID="",
+            STT_HUB_NYRALEI_TOKEN="",
+            **_SELECTED_GARAGE,
+        )
+    )
+    assert settings.garage_session_token is None
+    assert settings.allowed_source_hosts == ()
+    assert settings.default_model == DEFAULT_MODEL_NAME
+    assert settings.client_id == "default"
+    assert settings.nyralei_token is None
+    # The capability is still fully configured: accepting the empty *optional*
+    # entry did not weaken anything the deployment actually supplied.
+    assert settings.garage_configured is True
+    assert settings.garage_access_key == "<garage-fixture-key-b>"
+
+
+def test_an_empty_required_secret_still_fails_closed(tmp_path: Path) -> None:
+    """The client token keeps refusing an empty value in every shape.
+
+    The render rule above is about *optional* variables. A blank client token is
+    a facade that cannot authenticate anybody, so it stays a start-up refusal -
+    in the disabled shape and in a selected Garage alike - and so does a blank
+    credential *file* path.
+    """
+    for extra in ({}, _SELECTED_GARAGE):
+        env = _garage_settings_env(tmp_path, **extra)
+        env["STT_HUB_CLIENT_TOKEN"] = ""
+        with pytest.raises(ConfigError) as excinfo:
+            Settings.from_env(env)
+        assert "STT_HUB_CLIENT_TOKEN" in str(excinfo.value)
+    env = _garage_settings_env(tmp_path)
+    del env["STT_HUB_CLIENT_TOKEN"]
+    env["STT_HUB_CLIENT_TOKEN_FILE"] = ""
+    with pytest.raises(ConfigError) as excinfo:
+        Settings.from_env(env)
+    assert "STT_HUB_CLIENT_TOKEN" in str(excinfo.value)
+
+
+def test_the_environment_file_still_refuses_an_empty_assignment(
+    tmp_path: Path,
+) -> None:
+    """`/etc/stt-hub/stt-hub.env` did not get softer.
+
+    The empty-string *render* rule is about a container's environment. The
+    strict `KEY=VALUE` grammar the installed systemd template is parsed with is
+    a different mechanism and keeps refusing `KEY=` for every key.
+    """
+    from stt_hub.secrets import read_env_file
+
+    for key in ("STT_HUB_ALLOWED_SOURCE_HOSTS", "STT_HUB_CLIENT_ID", "STT_HUB_DB"):
+        path = tmp_path / f"{key}.env"
+        path.write_text(f"{key}=\n", encoding="utf-8")
+        with pytest.raises(ConfigError) as excinfo:
+            read_env_file(path)
+        assert key in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- #
+# 8. The systemd Garage capability drop-in
+# --------------------------------------------------------------------------- #
+#
+# The tracked environment template deliberately leaves the Garage switch
+# commented out, so the documented systemd deployment is shape (a). A host with a
+# Garage turns the capability on with the drop-in; the two halves have to be
+# turned on together, because the settings loader holds a *selected* Garage to
+# the full credential contract.
+
+
+def test_the_garage_dropin_is_a_service_fragment_not_a_unit() -> None:
+    """It must be a drop-in: one ``[Service]`` section, no unit of its own."""
+    assert GARAGE_DROPIN_PATH.is_file(), "the Garage drop-in is missing"
+    text = GARAGE_DROPIN_PATH.read_text(encoding="utf-8")
+    sections = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip().startswith("[") and not line.strip().startswith("#")
+    ]
+    assert sections == ["[Service]"], (
+        f"the drop-in must declare exactly one [Service] section; got {sections}"
+    )
+    for forbidden in ("ExecStart", "User=", "Restart="):
+        for line in _directive_lines(text):
+            assert not line.startswith(forbidden), (
+                f"the drop-in must not redeclare {forbidden!r}: it is a "
+                "capability fragment, not a second unit"
+            )
+
+
+def test_the_garage_dropin_assigns_no_secret_value() -> None:
+    """Every credential line is commented out; the switch is opt-in.
+
+    The installed-but-unedited drop-in must leave the deployment in the disabled
+    shape: a live ``Environment=STT_HUB_GARAGE_ENDPOINT`` here would select a
+    capability whose credentials do not exist, and a live credential assignment
+    would put a secret in `systemctl show`.
+    """
+    text = GARAGE_DROPIN_PATH.read_text(encoding="utf-8")
+    live = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip().startswith("Environment=")
+    ]
+    assert not live, (
+        "every Environment= line in the drop-in must be a commented example; "
+        f"found live directives {live}"
+    )
+    for variable in SECRET_ASSIGNMENT_VARIABLES:
+        assert f"Environment={variable}=" not in text, (
+            f"the drop-in assigns {variable} as a systemd environment value"
+        )
+
+
+def test_the_tracked_env_template_leaves_garage_disabled() -> None:
+    """Shape (a) is the template's default state.
+
+    An endpoint plus a bucket selects Garage, and a selected Garage requires the
+    access key and the secret key. The tracked template carries no credential
+    source, so it must not select the capability either - otherwise the
+    documented systemd deployment cannot start.
+    """
+    assert "STT_HUB_GARAGE_ENDPOINT" in ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+    from stt_hub.secrets import read_env_file
+
+    values = read_env_file(ENV_EXAMPLE_PATH)
+    # Either the switch is absent, or it is not a complete (endpoint, bucket)
+    # pair. Both mean "the capability is not selected".
+    selected = bool(
+        values.get("STT_HUB_GARAGE_ENDPOINT") and values.get("STT_HUB_GARAGE_BUCKET")
+    )
+    assert not selected, (
+        "deploy/env.example selects Garage while supplying no credential "
+        "source; the settings loader would then require the access key and the "
+        "secret key and the documented deployment would refuse start-up"
+    )
+    # And the template really does start through the production loader.
+    env = dict(values)
+    env["STT_HUB_DB"] = "/placeholder/jobs.db"
+    env["STT_HUB_STORAGE"] = "/placeholder/storage"
+    env["STT_HUB_CLIENT_TOKEN"] = "placeholder-client"
+    settings = Settings.from_env(env)
+    assert settings.garage_configured is False
+    assert settings.garage_access_key is None
+    assert settings.garage_secret_key is None

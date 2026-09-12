@@ -498,8 +498,12 @@ def load_secret(
     client token would either refuse every request or (worse) authenticate
     against a default that should not exist.
 
-    A ``_FILE`` value that is set but empty is likewise a hard error: the
-    deployment said "read the token from a file" and did not say which.
+    A ``_FILE`` value that is set but **blank** is treated as unset, not as a
+    hard error: a blank path names no file, and it is the representation a
+    Compose renderer produces for an unset optional entry
+    (``STT_HUB_GARAGE_ACCESS_KEY_FILE: ""``). An explicit non-blank path whose
+    *file* is empty or missing remains a refusal - that is a deployment that
+    pointed at something broken.
 
     ``required`` carries the source's own required/optional contract into the
     file and credential branches rather than leaving it to the caller:
@@ -525,7 +529,13 @@ def load_secret(
     file_path = env.get(file_var)
     if file_path is not None:
         if not file_path.strip():
-            raise ConfigError(f"{file_var} must not be empty when it is set")
+            # A blank ``_FILE`` means the same thing as an absent one: the
+            # variable is unset. This is the Compose case - an unset optional
+            # entry renders as ``KEY: ""`` - and it is safe because an explicit
+            # path is what selects the file branch; an empty one selects
+            # nothing and leaves ``required`` to decide the outcome below.
+            file_path = None
+    if file_path is not None:
         name = Path(file_path).name
         text = _read_text_file(Path(file_path), what=f"secret file {name}")
         return _value_from_file(
@@ -549,7 +559,12 @@ def load_secret(
                 )
 
     if direct is not None:
-        # Set but blank: the same "present but unusable" case the file branch
-        # refuses, and for the same reason.
-        raise ConfigError(f"{variable} must be a non-empty string")
+        # Present but blank. For a **required** secret this is a deployment
+        # that forgot the value, and it stays a refusal (the client token must
+        # keep failing closed). For an optional secret it is the same "unset"
+        # statement as an omitted key, which is how a Compose renderer writes an
+        # unset optional entry (``STT_HUB_NYRALEI_TOKEN: ""``).
+        if required:
+            raise ConfigError(f"{variable} must be a non-empty string")
+        return None
     return None

@@ -60,6 +60,11 @@ from stt_hub.secrets import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_PATH = REPO_ROOT / "deploy" / "compose.m1.yaml"
+#: The narrow Garage-only override. Shapes (b)/(c) are rendered from the base
+#: file **plus** this one; the base file alone is shape (a).
+GARAGE_OVERRIDE_PATH = REPO_ROOT / "deploy" / "compose.m1.garage.yaml"
+#: The systemd Garage capability drop-in, installed for a host that has Garage.
+GARAGE_DROPIN_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub-garage.conf"
 UNIT_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub.service"
 RUNBOOK_PATH = REPO_ROOT / "docs" / "m1" / "runbook.md"
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
@@ -812,6 +817,10 @@ def test_the_compose_service_and_its_secrets_are_wired_end_to_end() -> None:
     mounts and its environment, and each mounted secret must appear as a
     ``_FILE`` value. A secret that is mounted but never referenced is the
     deployment equivalent of the inert ``LoadCredential``.
+
+    The Garage secret is not mounted by the base file, so its ``_FILE``
+    references are asserted against the two files that *do* mount it - see the
+    Garage-shape tests below, which render both files together.
     """
     from tests.deploy.test_config import _parse_yaml_subset
 
@@ -829,10 +838,6 @@ def test_the_compose_service_and_its_secrets_are_wired_end_to_end() -> None:
         str(value) for key, value in environment.items() if key.endswith("_FILE")
     }
     for name in names:
-        # The Garage paths are conditional interpolations, so the mount path is
-        # the *default* branch rather than a bare literal: the check is that
-        # some ``*_FILE`` variable names this secret in every shape that
-        # actually uses it.
         assert any(
             value.endswith("/" + name) or f"/{name}}}" in value or f"/{name}" in value
             for value in file_values
@@ -858,14 +863,13 @@ def test_the_compose_passes_no_secret_as_an_environment_value() -> None:
 
 
 def test_every_compose_secret_file_is_named_by_the_source_contract() -> None:
-    """Each declared compose secret is consumed through ``_FILE``/credentials.
+    """Each declared compose secret is consumed through ``_FILE``.
 
-    The compose secret names are checked against the *source* contract: the
-    Garage file is split into per-variable keys, and the two tokens map to their
-    ``_FILE`` variables. The Garage paths are derived from
-    ``STT_HUB_GARAGE_ENDPOINT``, so the literal they resolve to is asserted
-    through the same interpolation the compose CLI applies (see the shape tests
-    below) rather than by string-matching the raw template.
+    The compose secret names are checked against the *source* contract: the two
+    tokens map to their ``_FILE`` variables, and the Garage document - declared
+    and mounted by ``deploy/compose.m1.garage.yaml`` in the enabled shapes - is
+    read through the three Garage ``_FILE`` variables that override adds. The
+    base file must declare only the two always-present tokens (M1-R3-002).
     """
     from tests.deploy.test_config import _parse_yaml_subset
 
@@ -874,20 +878,38 @@ def test_every_compose_secret_file_is_named_by_the_source_contract() -> None:
     # The client and upstream tokens are single-value files.
     assert environment["STT_HUB_CLIENT_TOKEN_FILE"].endswith("stt_hub_client_token")
     assert environment["STT_HUB_NYRALEI_TOKEN_FILE"].endswith("stt_hub_nyralei_token")
-    # One multi-key document serves all three Garage credentials, and the paths
-    # follow the endpoint switch. Each is therefore expressed as a conditional
-    # interpolation whose *default* is the one mounted document.
+    # The base file declares no Garage secret and names no Garage path.
+    assert set(compose["secrets"]) == {"stt_hub_client_token", "stt_hub_nyralei_token"}
     for key in (
         "STT_HUB_GARAGE_ACCESS_KEY_FILE",
         "STT_HUB_GARAGE_SECRET_KEY_FILE",
         "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
     ):
-        assert key in environment, f"compose is missing {key}"
-        assert environment[key].startswith("${STT_HUB_GARAGE_ENDPOINT:+"), (
-            f"{key} must follow the Garage endpoint switch so the base form sets "
-            f"no Garage path; got {environment[key]!r}"
+        assert key not in environment, (
+            f"the base Compose file must not name {key}: the Garage credential "
+            "paths belong to the Garage override"
         )
-        assert "stt_hub_garage_secret" in environment[key]
+
+    # The override is what points the three variables at the one mounted
+    # document, and it declares exactly that document.
+    override = _parse_yaml_subset(GARAGE_OVERRIDE_PATH.read_text(encoding="utf-8"))
+    override_env = override["services"]["facade"]["environment"]
+    assert set(override["secrets"]) == {"stt_hub_garage_secret"}
+    for key in (
+        "STT_HUB_GARAGE_ACCESS_KEY_FILE",
+        "STT_HUB_GARAGE_SECRET_KEY_FILE",
+        "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
+    ):
+        assert key in override_env, f"the Garage override is missing {key}"
+        assert override_env[key].startswith("${STT_HUB_GARAGE_ENDPOINT:+"), (
+            f"{key} must follow the Garage endpoint switch so a render without an "
+            f"endpoint sets no Garage path; got {override_env[key]!r}"
+        )
+        assert "stt_hub_garage_secret" in override_env[key]
+    # Every name the override mounts is declared by the override itself.
+    mounted = override["services"]["facade"]["secrets"]
+    names = {entry["source"] if isinstance(entry, dict) else entry for entry in mounted}
+    assert names == {"stt_hub_garage_secret"}
 
 
 def test_the_runbook_template_it_installs_really_exists() -> None:
@@ -942,11 +964,18 @@ def test_the_runbook_token_paths_agree_with_the_unit_and_compose() -> None:
         )
 
 
-def test_the_runbook_compose_variables_match_the_compose_file() -> None:
-    """Every ``STT_HUB_*_SECRET_FILE`` the runbook exports exists in compose."""
+def test_the_runbook_compose_variables_match_the_compose_files() -> None:
+    """Every ``STT_HUB_*_SECRET_FILE`` the runbook exports exists in Compose.
+
+    Both Compose files are consulted: the base artifact carries the two tokens,
+    and the Garage-only override carries the Garage document. An exported
+    variable that neither file references is a runbook instruction that does
+    nothing.
+    """
     from tests.deploy.test_config import _parse_yaml_subset
 
     compose_text = COMPOSE_PATH.read_text(encoding="utf-8")
+    override_text = GARAGE_OVERRIDE_PATH.read_text(encoding="utf-8")
     compose = _parse_yaml_subset(compose_text)
     runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
 
@@ -957,16 +986,22 @@ def test_the_runbook_compose_variables_match_the_compose_file() -> None:
         )
     for name in declared:
         assert name in compose_text
-    # The runbook must not export a variable the compose file does not use.
+    # The runbook must not export a variable neither compose file uses.
     import re
 
     exported = set(re.findall(r"STT_HUB_[A-Z_]*SECRET_FILE", runbook))
     assert exported, "the runbook exports no secret-file variables"
     for variable in sorted(exported):
-        assert variable in compose_text, (
-            f"the runbook exports {variable}, which deploy/compose.m1.yaml "
-            "does not reference"
+        assert variable in compose_text or variable in override_text, (
+            f"the runbook exports {variable}, which neither deploy/compose.m1.yaml "
+            "nor deploy/compose.m1.garage.yaml references"
         )
+    # Shapes (b)/(c) are the base file plus the override, so the runbook has to
+    # name the override file.
+    assert GARAGE_OVERRIDE_PATH.name in runbook, (
+        "the runbook must name the Garage override file: the Garage-enabled "
+        "shapes are the base file plus that override"
+    )
 
 
 def test_the_deploy_env_example_template_exists_and_contains_no_secret() -> None:
@@ -1058,15 +1093,37 @@ def _unit_credential_path(name: str) -> str:
     raise AssertionError(f"the unit declares no LoadCredential named {name}")
 
 
+def _systemd_dropin_environment() -> dict[str, str]:
+    """The ``Environment=`` directives of the Garage capability drop-in.
+
+    Runbook section 2.2 installs ``deploy/systemd/stt-hub-garage.conf`` as
+    ``/etc/systemd/system/stt-hub.service.d/garage.conf``; systemd merges its
+    ``Environment=`` assignments over the ``EnvironmentFile=`` values. The file
+    ships the two *switch* values and comments out every credential line, which
+    is what this parses: a live ``Environment=`` directive is applied, a
+    commented one is not.
+    """
+    values: dict[str, str] = {}
+    for raw in GARAGE_DROPIN_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line.startswith("Environment="):
+            continue
+        key, _, value = line.split("=", 1)[1].partition("=")
+        values[key.strip()] = value.strip()
+    return values
+
+
 def _install_systemd_artifacts(tmp_path: Path) -> tuple[dict[str, str], Path]:
     """Reproduce the documented systemd deployment in a temporary root.
 
     Mirrors runbook section 2.2: the tracked template is installed as-is as the
-    ``EnvironmentFile``, and the client token is written to the file the unit's
-    ``LoadCredential`` names. The returned mapping is what systemd would hand
-    the service: the ``EnvironmentFile`` assignments, plus
-    ``CREDENTIALS_DIRECTORY`` pointing at the directory systemd populates from
-    the credential file.
+    ``EnvironmentFile``, the Garage capability drop-in is applied the way
+    systemd applies a ``.service.d/*.conf`` fragment, and the client token is
+    written to the file the unit's ``LoadCredential`` names. The returned mapping
+    is what systemd would hand the service: the ``EnvironmentFile`` assignments,
+    then the drop-in's ``Environment=`` directives on top of them (systemd gives
+    the drop-in precedence), plus ``CREDENTIALS_DIRECTORY`` pointing at the
+    directory systemd populates from the credential file.
     """
     installed_env = tmp_path / "stt-hub.env"
     installed_env.write_text(
@@ -1086,6 +1143,7 @@ def _install_systemd_artifacts(tmp_path: Path) -> tuple[dict[str, str], Path]:
     )
 
     env = read_env_file(installed_env)
+    env.update(_systemd_dropin_environment())
     env["CREDENTIALS_DIRECTORY"] = str(credentials)
     # Durable state points into the temporary root so nothing touches the host.
     env["STT_HUB_DB"] = str(tmp_path / "jobs.db")
@@ -1167,6 +1225,7 @@ def test_rotating_the_credential_file_changes_the_effective_token(
     env_after = read_env_file(
         Path(env["STT_HUB_DB"]).parent / "stt-hub.env"
     )
+    env_after.update(_systemd_dropin_environment())
     env_after["CREDENTIALS_DIRECTORY"] = str(credentials)
     env_after["STT_HUB_DB"] = env["STT_HUB_DB"]
     env_after["STT_HUB_STORAGE"] = env["STT_HUB_STORAGE"]
@@ -1233,15 +1292,36 @@ def test_no_secret_value_reaches_the_environment_errors_repr_or_logs(
 
 
 # --------------------------------------------------------------------------- #
-# F. M1-R2-002: the three Compose shapes, rendered by the real compose CLI
+# F. M1-R3-001/002/003: the three Compose shapes, rendered by the real CLI
 # --------------------------------------------------------------------------- #
 #
 # `docker compose config` is a client-side operation: it interpolates, resolves
 # secrets and prints the canonical model without contacting a daemon, pulling an
-# image or starting a container. These tests use it (when it is available) so
-# the shapes are checked against the actual renderer rather than a hand-rolled
-# approximation, and fall back to the subset reader with the same interpolation
-# rules when it is not. Neither path performs a deployment action.
+# image or starting a container. These tests use it, so the shapes are checked
+# against the actual renderer rather than a hand-rolled approximation. No test
+# here performs a deployment action.
+#
+# The rule that makes these tests mean something (M1-R3-001): the **exact**
+# rendered service environment is handed to the production
+# `load_environ` -> `Settings.from_env` path. Nothing is deleted first. An
+# earlier version of this file filtered out every `None`/`""` value before
+# building settings, which made the green result a statement about a cleaned
+# mapping rather than about the published artifact.
+#
+# Only two things happen to the rendered environment before the loader sees it,
+# and both are deliberate, visible and asserted:
+#
+#   * `/run/secrets/<name>` is rewritten to a temporary directory, because the
+#     docker secrets the rendered model mounts cannot exist on a test machine;
+#   * the durable-state paths are redirected into `tmp_path` so no test writes
+#     to the host.
+#
+# A Compose renderer represents an *unset* optional environment entry as an
+# empty string (`KEY: ""`), and `docker run` sets exactly that. That is the
+# representation the production settings loader must accept, so it is passed
+# through unchanged; `test_a_rendered_empty_optional_entry_is_accepted_as_unset`
+# pins the contract, and a mutation that re-filters the helper is caught by
+# `test_the_shape_emulator_does_not_filter_rendered_values`.
 
 _COMPOSE_ENV_BASE = {
     "STT_HUB_FACADE_IMAGE": "repo@sha256:" + "0" * 64,
@@ -1250,8 +1330,15 @@ _COMPOSE_ENV_BASE = {
     "STT_HUB_STATE_DIR": "/var/lib/stt-hub",
 }
 
-#: The one value the compose file gates every Garage path on.
+#: The one value the Garage override gates every Garage path on.
 GARAGE_SWITCH_VAR = "STT_HUB_GARAGE_ENDPOINT"
+
+#: The three credential variables the Garage override points at the document.
+GARAGE_FILE_VARS = (
+    "STT_HUB_GARAGE_ACCESS_KEY_FILE",
+    "STT_HUB_GARAGE_SECRET_KEY_FILE",
+    "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
+)
 
 
 def _docker_compose_command() -> list[str] | None:
@@ -1266,21 +1353,18 @@ def _docker_compose_command() -> list[str] | None:
     )
     if probe.returncode != 0:
         return None
-    return [docker, "compose", "-f", str(COMPOSE_PATH)]
+    return [docker, "compose"]
 
 
-def _render_compose(
-    tmp_path: Path,
-    *,
-    garage_document: str | None,
-    garage_enabled: bool,
-) -> dict:
-    """Render compose for one shape and return the canonical service model.
+def _render_compose(tmp_path: Path, *, garage_document: str | None) -> dict:
+    """Render one shape with the real renderer and return the canonical model.
 
-    Writes real (placeholder-valued) secret files, exports the host variables
-    the runbook exports, and returns the rendered document. ``garage_enabled``
-    decides whether the Garage switch and the Garage credential file are
-    supplied, which is exactly the difference between shapes (a) and (b)/(c).
+    Writes real (placeholder-valued) secret files and exports the host
+    variables the runbook exports. Shape (a) supplies no Garage material at all
+    - not the host secret-file variable, not the endpoint, not the bucket, not
+    the override file. Shapes (b)/(c) add `deploy/compose.m1.garage.yaml` and
+    the Garage document, and differ from each other only in whether that
+    document names the session token.
     """
     client_token_file = _write(tmp_path / "client.token", "placeholder-client\n")
     nyralei_token_file = _write(tmp_path / "nyralei.token", "placeholder-upstream\n")
@@ -1288,39 +1372,54 @@ def _render_compose(
     compose_env.update(_COMPOSE_ENV_BASE)
     compose_env["STT_HUB_CLIENT_TOKEN_SECRET_FILE"] = str(client_token_file)
     compose_env["STT_HUB_NYRALEI_TOKEN_SECRET_FILE"] = str(nyralei_token_file)
+    for key in (
+        "STT_HUB_GARAGE_SECRET_FILE",
+        GARAGE_SWITCH_VAR,
+        "STT_HUB_GARAGE_BUCKET",
+        "STT_HUB_GARAGE_ACCESS_KEY_SECRET_FILE",
+        "STT_HUB_GARAGE_SECRET_KEY_SECRET_FILE",
+        "STT_HUB_GARAGE_SESSION_TOKEN_SECRET_FILE",
+    ):
+        compose_env.pop(key, None)
 
-    if garage_enabled:
-        assert garage_document is not None
+    files = ["-f", str(COMPOSE_PATH)]
+    if garage_document is not None:
         garage_file = _write(tmp_path / "garage.secret", garage_document)
         compose_env["STT_HUB_GARAGE_SECRET_FILE"] = str(garage_file)
         compose_env[GARAGE_SWITCH_VAR] = "http://garage.example.invalid:3900"
         compose_env["STT_HUB_GARAGE_BUCKET"] = "placeholder-bucket"
-    else:
-        # Shape (a): the operator supplies no Garage material whatsoever. A
-        # deployment that cannot render here is the M1-R2-002 defect.
-        compose_env.pop("STT_HUB_GARAGE_SECRET_FILE", None)
-        compose_env.pop(GARAGE_SWITCH_VAR, None)
-        compose_env.pop("STT_HUB_GARAGE_BUCKET", None)
+        files += ["-f", str(GARAGE_OVERRIDE_PATH)]
 
     command = _docker_compose_command()
-    if command is not None:
-        result = subprocess.run(
-            command + ["config", "--format", "json"],
-            capture_output=True,
-            text=True,
-            env=compose_env,
-            timeout=120,
-        )
-        assert result.returncode == 0, (
-            "docker compose config failed for this shape: "
-            f"{result.stderr.strip()[:800]}"
-        )
-        return json.loads(result.stdout)
-    pytest.skip("the docker compose CLI is not available on this host")
+    assert command is not None, (
+        "the docker compose CLI is required: these tests assert what the "
+        "published artifact renders, and there is no substitute for the real "
+        "renderer"
+    )
+    result = subprocess.run(
+        command + files + ["config", "--format", "json"],
+        capture_output=True,
+        text=True,
+        env=compose_env,
+        timeout=120,
+    )
+    assert result.returncode == 0, (
+        "docker compose config failed for this shape: "
+        f"{result.stderr.strip()[:800]}"
+    )
+    return json.loads(result.stdout)
 
 
 def _rendered_service(document: dict) -> dict:
     return document["services"]["facade"]
+
+
+def _rendered_secret_names(document: dict) -> set[str]:
+    mounted = _rendered_service(document).get("secrets") or []
+    return {
+        entry if isinstance(entry, str) else str(entry.get("source"))
+        for entry in mounted
+    }
 
 
 def _mount_emulated_settings(tmp_path: Path, document: dict, garage: str | None) -> Settings:
@@ -1330,6 +1429,11 @@ def _mount_emulated_settings(tmp_path: Path, document: dict, garage: str | None)
     which is where compose mounts each declared secret. Emulating that layout
     and handing the result to the real `Settings.from_env` is what turns "the
     file renders" into "the facade starts".
+
+    **No rendered value is removed.** Only the two documented rewrites are
+    applied: the `/run/secrets/` prefix becomes the temporary mount root, and
+    the durable-state paths point into `tmp_path`. A rendered empty entry stays
+    an empty entry all the way into the loader.
     """
     service = _rendered_service(document)
     secrets_root = tmp_path / "run-secrets"
@@ -1342,77 +1446,160 @@ def _mount_emulated_settings(tmp_path: Path, document: dict, garage: str | None)
     if garage is not None:
         host_files["stt_hub_garage_secret"] = garage
 
-    for entry in service.get("secrets") or []:
-        name = entry if isinstance(entry, str) else entry.get("source")
+    for name in _rendered_secret_names(document):
         if name in host_files:
             _write(secrets_root / name, host_files[name])
 
+    env = _container_environment(tmp_path, service, secrets_root)
+    return Settings.from_env(load_environ(env))
+
+
+def _container_environment(
+    tmp_path: Path, service: dict, secrets_root: Path
+) -> dict[str, str]:
+    """The environment `docker run` would give the container for a render.
+
+    Kept separate from the settings construction so a test can assert on the
+    exact mapping that reaches the production loader - which is the property
+    M1-R3-001 is about, and which a helper that quietly dropped entries would
+    otherwise hide.
+    """
     env: dict[str, str] = {}
     for key, value in (service.get("environment") or {}).items():
-        if value in (None, ""):
+        # A compose `null` (a key declared with no value, e.g. a pass-through
+        # from an unset host variable written as `KEY:`) means "no value", which
+        # is what docker would pass: nothing. Every *string* value - including
+        # the empty string - is carried over verbatim.
+        if value is None:
             continue
         env[key] = str(value).replace("/run/secrets/", str(secrets_root) + "/")
     env.setdefault("STT_HUB_SINGLE_PROCESS", "true")
     env["STT_HUB_DB"] = str(tmp_path / "jobs.db")
     env["STT_HUB_STORAGE"] = str(tmp_path / "storage")
     env["STT_HUB_NYRALEI_BASE_URL"] = "http://127.0.0.1:9"
-    return Settings.from_env(env)
+    return env
 
 
-def test_compose_shape_a_renders_and_starts_without_any_garage_material(
+def test_the_shape_emulator_does_not_filter_rendered_values(tmp_path: Path) -> None:
+    """The helper must feed every rendered entry to the production loader.
+
+    M1-R3-001: an emulator that skips empty values tests a configuration the
+    published artifact does not produce. This pins the rule from the other side
+    - it renders shape (a), asserts that the render really does contain empty
+    entries, and asserts that a settings build from that document *succeeds* -
+    so an emulator that silently dropped the entries would not be the reason the
+    shape passes.
+    """
+    document = _render_compose(tmp_path, garage_document=None)
+    service = _rendered_service(document)
+    rendered = service["environment"]
+    empty = {key for key, value in rendered.items() if value == ""}
+    assert empty, (
+        "this test is meaningless unless the renderer produces empty entries: "
+        "the base shape is expected to render unset optional variables as "
+        f"'KEY: \"\"'; got {rendered!r}"
+    )
+    # The mapping handed to the loader must still contain every one of them:
+    # this is the assertion that fails if the emulator starts filtering again.
+    secrets_root = tmp_path / "probe-secrets"
+    secrets_root.mkdir()
+    passed = _container_environment(tmp_path, service, secrets_root)
+    for key in empty:
+        assert key in passed, (
+            f"the shape emulator dropped the rendered entry {key!r}; the loader "
+            "must see the exact environment the container would get, including "
+            "the empty entries a Compose render produces"
+        )
+        assert passed[key] == "", (
+            f"the shape emulator rewrote the rendered empty entry {key!r} to "
+            f"{passed[key]!r}"
+        )
+    # The loader accepts them as *unset*, so the exact environment builds.
+    settings = _mount_emulated_settings(tmp_path, document, garage=None)
+    assert settings.garage_configured is False
+
+
+def test_shape_a_renders_the_exact_environment_the_loader_accepts(
     tmp_path: Path,
 ) -> None:
-    """Shape (a): Garage disabled is the base form and needs no Garage secret.
+    """Shape (a): the published base artifact, rendered and then started.
 
-    Before the fix, rendering this shape failed outright because the Garage
-    secret file was unconditionally required - an optional capability had become
-    a mandatory dependency of every deployment.
+    This is the probe M1-R3-001 specifies. It renders the base file alone -
+    no Garage material of any kind - and hands the **exact** rendered
+    environment to `load_environ` -> `Settings.from_env` without deleting a
+    single value. Nothing here needs a Garage file to exist.
     """
-    document = _render_compose(tmp_path, garage_document=None, garage_enabled=False)
+    document = _render_compose(tmp_path, garage_document=None)
     service = _rendered_service(document)
     environment = service["environment"]
-    # No Garage path is configured at all.
-    for key in (
-        "STT_HUB_GARAGE_ACCESS_KEY_FILE",
-        "STT_HUB_GARAGE_SECRET_KEY_FILE",
-        "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
-    ):
-        assert environment.get(key) in ("", None), (
-            f"shape (a) must not point {key} at a Garage document; "
-            f"got {environment.get(key)!r}"
+
+    # The Garage capability is off, and the base file names no Garage path at
+    # all: there is no `/run/secrets/...` entry that could not be mounted.
+    assert environment.get("STT_HUB_GARAGE_ENDPOINT") == ""
+    assert environment.get("STT_HUB_GARAGE_BUCKET") == ""
+    for key in GARAGE_FILE_VARS:
+        assert key not in environment, (
+            f"the base Compose file must not name {key}; it belongs to the "
+            f"Garage override. Got {environment.get(key)!r}"
         )
+
     settings = _mount_emulated_settings(tmp_path, document, garage=None)
     assert settings.garage_configured is False
     assert settings.garage_access_key is None
+    assert settings.garage_secret_key is None
     assert settings.garage_session_token is None
+    assert settings.client_token == "placeholder-client"
+    assert settings.nyralei_token == "placeholder-upstream"
 
 
-def test_compose_shape_b_renders_and_starts_without_a_session_token(
+def test_shape_a_needs_no_garage_file_and_mounts_no_garage_secret(
     tmp_path: Path,
 ) -> None:
+    """M1-R3-002: the base service must not reference the Garage secret at all.
+
+    Structural, on the *rendered* document rather than on the template text: the
+    service's `secrets:` list and the top-level `secrets:` map must both be free
+    of `stt_hub_garage_secret`, so a base render succeeds on a host where no
+    Garage credential file exists.
+    """
+    document = _render_compose(tmp_path, garage_document=None)
+    assert "stt_hub_garage_secret" not in _rendered_secret_names(document), (
+        "the base Compose shape still mounts the Garage secret; Garage is an "
+        "optional capability and must not be a mandatory mount"
+    )
+    assert "stt_hub_garage_secret" not in set(document.get("secrets") or {}), (
+        "the base Compose shape still declares the Garage secret"
+    )
+    assert _rendered_secret_names(document) == {
+        "stt_hub_client_token",
+        "stt_hub_nyralei_token",
+    }
+    # And nothing in the rendered base document mentions the Garage document.
+    assert "stt_hub_garage_secret" not in json.dumps(document)
+
+
+def test_shape_b_renders_and_starts_without_a_session_token(tmp_path: Path) -> None:
     """Shape (b): access key + secret key and NO session token.
 
-    This is the documented ordinary long-lived Garage credential, and it is the
-    shape M1-R2-002 rejected: the source contract used to refuse a multi-key
-    document that did not name the (optional) session token, so this deployment
-    could not start. No dummy token is used anywhere here.
+    The documented ordinary long-lived Garage credential, rendered from the base
+    file **plus** the Garage override, with the exact rendered environment fed
+    to the loader. No dummy session token is used anywhere.
     """
-    document = _render_compose(
-        tmp_path,
-        garage_document=(
-            "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
-            "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
-        ),
-        garage_enabled=True,
+    document_text = (
+        "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
+        "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
     )
-    settings = _mount_emulated_settings(
-        tmp_path,
-        document,
-        garage=(
-            "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
-            "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
-        ),
-    )
+    document = _render_compose(tmp_path, garage_document=document_text)
+    # The override is what adds the mount, and it mounts exactly one secret.
+    assert "stt_hub_garage_secret" in _rendered_secret_names(document)
+    environment = _rendered_service(document)["environment"]
+    for key in GARAGE_FILE_VARS:
+        assert environment[key].endswith("/stt_hub_garage_secret"), (
+            f"{key} must point at the mounted Garage document; "
+            f"got {environment[key]!r}"
+        )
+
+    settings = _mount_emulated_settings(tmp_path, document, garage=document_text)
     assert settings.garage_access_key == "<garage-fixture-key-b>"
     assert settings.garage_secret_key == "placeholder-secret"
     assert settings.garage_session_token is None, (
@@ -1422,62 +1609,72 @@ def test_compose_shape_b_renders_and_starts_without_a_session_token(
     assert settings.garage_configured is True
 
 
-def test_compose_shape_c_renders_and_starts_with_a_session_token(
-    tmp_path: Path,
-) -> None:
+def test_shape_c_renders_and_starts_with_a_session_token(tmp_path: Path) -> None:
     """Shape (c): access key + secret key + session token, all three supplied.
 
     Temporary credentials must keep working: the rendered composition has to
     point the session-token variable at the mounted document, or the value the
     operator supplied is silently dropped.
     """
-    document = _render_compose(
-        tmp_path,
-        garage_document=(
-            "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
-            "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
-            "STT_HUB_GARAGE_SESSION_TOKEN=placeholder-session\n"
-        ),
-        garage_enabled=True,
+    document_text = (
+        "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
+        "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
+        "STT_HUB_GARAGE_SESSION_TOKEN=placeholder-session\n"
     )
-    settings = _mount_emulated_settings(
-        tmp_path,
-        document,
-        garage=(
-            "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
-            "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
-            "STT_HUB_GARAGE_SESSION_TOKEN=placeholder-session\n"
-        ),
-    )
+    document = _render_compose(tmp_path, garage_document=document_text)
+    assert "stt_hub_garage_secret" in _rendered_secret_names(document)
+    settings = _mount_emulated_settings(tmp_path, document, garage=document_text)
+    assert settings.garage_access_key == "<garage-fixture-key-b>"
+    assert settings.garage_secret_key == "placeholder-secret"
     assert settings.garage_session_token == "placeholder-session"
     assert settings.garage_configured is True
 
 
-def test_compose_shapes_b_and_c_differ_only_in_the_session_token(
-    tmp_path: Path,
-) -> None:
-    """The two Garage shapes must be distinguished by the document, not config."""
-    for suffix, session_line in (("b", ""), ("c", "STT_HUB_GARAGE_SESSION_TOKEN=placeholder-session\n")):
+def test_the_garage_shapes_differ_only_in_the_session_token(tmp_path: Path) -> None:
+    """(b) and (c) must be distinguished by the document, not by configuration."""
+    for suffix, session_line in (
+        ("b", ""),
+        ("c", "STT_HUB_GARAGE_SESSION_TOKEN=placeholder-session\n"),
+    ):
         shape_dir = tmp_path / suffix
         shape_dir.mkdir()
-        document = _render_compose(
-            shape_dir,
-            garage_document=(
-                "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
-                "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n" + session_line
-            ),
-            garage_enabled=True,
+        document_text = (
+            "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
+            "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n" + session_line
         )
-        settings = _mount_emulated_settings(
-            shape_dir,
-            document,
-            garage=(
-                "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
-                "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n" + session_line
-            ),
-        )
+        document = _render_compose(shape_dir, garage_document=document_text)
+        settings = _mount_emulated_settings(shape_dir, document, garage=document_text)
         expected = "placeholder-session" if session_line else None
         assert settings.garage_session_token == expected
+        assert settings.garage_configured is True
+
+
+def test_every_rendered_shape_omits_empty_garage_credentials(tmp_path: Path) -> None:
+    """M1-R3-003: the render never carries a blank required Garage credential.
+
+    The three shapes are rendered and their environments inspected as they are
+    handed to the container. A shape with an endpoint must carry real ``_FILE``
+    paths for both required halves; the disabled shape must carry none.
+    """
+    disabled = _render_compose(tmp_path, garage_document=None)
+    disabled_environment = _rendered_service(disabled)["environment"]
+    assert disabled_environment.get("STT_HUB_GARAGE_ENDPOINT") == ""
+    for key in GARAGE_FILE_VARS:
+        assert key not in disabled_environment
+
+    enabled_dir = tmp_path / "enabled"
+    enabled_dir.mkdir()
+    document_text = (
+        "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
+        "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
+    )
+    enabled = _render_compose(enabled_dir, garage_document=document_text)
+    enabled_environment = _rendered_service(enabled)["environment"]
+    assert enabled_environment["STT_HUB_GARAGE_ENDPOINT"].startswith("http://")
+    for key in GARAGE_FILE_VARS:
+        assert enabled_environment[key].strip(), (
+            f"{key} rendered empty while Garage was selected"
+        )
 
 
 def test_no_compose_shape_puts_a_secret_value_in_the_service_environment(
@@ -1489,25 +1686,21 @@ def test_no_compose_shape_puts_a_secret_value_in_the_service_environment(
     asserts on the artifact the container actually gets.
     """
     shapes = {
-        "a": (None, False),
+        "a": None,
         "b": (
             "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
-            "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n",
-            True,
+            "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
         ),
         "c": (
             "STT_HUB_GARAGE_ACCESS_KEY=<garage-fixture-key-b>\n"
             "STT_HUB_GARAGE_SECRET_KEY=placeholder-secret\n"
-            "STT_HUB_GARAGE_SESSION_TOKEN=placeholder-session\n",
-            True,
+            "STT_HUB_GARAGE_SESSION_TOKEN=placeholder-session\n"
         ),
     }
-    for name, (document_text, enabled) in shapes.items():
+    for name, document_text in shapes.items():
         shape_dir = tmp_path / f"shape-{name}"
         shape_dir.mkdir()
-        document = _render_compose(
-            shape_dir, garage_document=document_text, garage_enabled=enabled
-        )
+        document = _render_compose(shape_dir, garage_document=document_text)
         environment = _rendered_service(document)["environment"]
         for variable in SECRET_VARIABLES:
             assert variable not in environment, (
@@ -1521,21 +1714,3 @@ def test_no_compose_shape_puts_a_secret_value_in_the_service_environment(
             assert placeholder not in json.dumps(environment), (
                 f"shape ({name}) leaked a credential value into the environment"
             )
-
-
-def test_compose_base_shape_does_not_require_the_garage_file(
-    tmp_path: Path,
-) -> None:
-    """Shape (a) must render with no `STT_HUB_GARAGE_SECRET_FILE` in the env.
-
-    Asserted by rendering with the variable explicitly absent (the helper does
-    that for `garage_enabled=False`), so a regression that reintroduces a
-    required `${VAR:?}` for the optional capability fails here.
-    """
-    document = _render_compose(tmp_path, garage_document=None, garage_enabled=False)
-    assert "facade" in document["services"]
-    text = COMPOSE_PATH.read_text(encoding="utf-8")
-    assert "STT_HUB_GARAGE_SECRET_FILE:?" not in text, (
-        "the Garage credential file must not be a required interpolation: "
-        "Garage is an optional capability"
-    )
