@@ -372,20 +372,40 @@ def run_migrations(
       schema change or duplicate ``schema_meta`` row is produced;
     * PRAGMAs (``journal_mode``, ``busy_timeout``, ``foreign_keys``) are set
       outside transactions by :class:`Database`, never here;
-    * the applied-version set is read **inside** the ``BEGIN IMMEDIATE``
-      transaction. That matters: a plain read first saw a stale snapshot and
-      reported "nothing applied" even after another connection had committed the
-      migration, which then failed on ``table schema_meta already exists``.
-      Taking the write lock before reading makes a concurrent migrator either
-      wait and then observe the committed schema, or fail with a clear
-      ``database is locked`` :class:`MigrationError`.
+    * **the write lock is only taken when there is something to apply.** The
+      already-applied set is first read with a plain, read-only query and the
+      function returns immediately when every discovered migration is in it.
+      Steady state - opening a database that is already fully migrated - is
+      therefore a pure read: it takes no ``BEGIN IMMEDIATE``, cannot fail
+      because some other connection holds the write lock, and does not
+      serialize every opener behind a writer;
+    * **once a lock is needed it is still taken before the authoritative
+      read.** A migration that looked pending in the lock-free pre-check is
+      re-checked *inside* the ``BEGIN IMMEDIATE`` transaction. That re-read is
+      what makes the race correct: a plain read alone saw a stale snapshot and
+      reported "nothing applied" even after another connection had committed
+      the migration, which then failed on ``table schema_meta already exists``.
+      With the write lock held before the authoritative read, a concurrent
+      migrator either waits and then observes the committed schema (and applies
+      nothing), or fails with a clear ``database is locked``
+      :class:`MigrationError`. Exactly one applier wins; no migration is ever
+      applied twice.
 
     Raises :class:`MigrationError` on any failure after rolling back.
     """
     migrations = discover_migrations(directory)
+
+    # Lock-free fast path: read what is already applied without acquiring any
+    # write lock. Nothing pending means nothing to do, and a fully migrated
+    # database must be openable while another connection holds the write lock.
+    applied = set(applied_versions(connection))
+    pending = [migration for migration in migrations if migration.version not in applied]
+    if not pending:
+        return []
+
     newly_applied: list[tuple[int, str]] = []
 
-    for migration in migrations:
+    for migration in pending:
         for statement in migration.statements:
             if "CREATE TRIGGER" in statement.upper():
                 raise MigrationError(
@@ -399,7 +419,9 @@ def run_migrations(
             started = True
             if migration.version in set(applied_versions(connection)):
                 # Another process/caller applied this migration while we waited
-                # for the write lock.
+                # for the write lock. This authoritative re-read happens inside
+                # the transaction on purpose: the lock-free pre-check above may
+                # have seen a stale, pre-commit snapshot.
                 connection.execute("COMMIT")
                 started = False
                 continue
@@ -609,6 +631,12 @@ class Database:
         surface quickly as a clear :class:`MigrationError` instead of blocking
         start-up for the full ``busy_timeout``. The previous value is always
         restored, and the PRAGMA is set outside any transaction.
+
+        The PRAGMA only matters when a migration is actually pending.
+        :func:`run_migrations` checks the applied-version set with a plain read
+        first and returns without touching the write lock when there is nothing
+        to apply, so the common case - opening an already-migrated database -
+        is unaffected by either timeout.
         """
         with self._lock:
             connection = self._connection
@@ -624,8 +652,12 @@ class Database:
     def applied_versions(self) -> list[int]:
         """Versions recorded in ``schema_meta``, ascending.
 
-        Read under the store lock, so a migration another thread is applying is
-        not reported as applied before it commits.
+        Read under the store lock, so a migration another *thread of this
+        process* is applying is not reported as applied before it commits on
+        this shared connection. A migration another *process* is committing is
+        observed as soon as it commits; the authoritative re-read that decides
+        whether to apply happens inside the migration transaction itself
+        (:func:`run_migrations`).
         """
         return self._read(lambda connection: applied_versions(connection))
 
