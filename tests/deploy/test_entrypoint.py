@@ -146,22 +146,91 @@ def test_importing_the_entrypoint_reads_no_environment_and_opens_no_database(
     )
 
 
-def test_building_the_app_requests_both_background_loops(tmp_path: Path) -> None:
-    """``app.state`` must show dispatcher and cleanup enabled.
+def test_building_the_app_requests_the_j5_topology(tmp_path: Path) -> None:
+    """``app.state`` must show the **J5** target topology, not the legacy one.
 
-    M1 is one process performing HTTP + one active dispatcher + retention
-    (PRD section 1.1). The entrypoint asks for both loops; the state flags are
-    what ``/readyz`` and the tests read, so asserting them proves the entrypoint
-    did not quietly build a read-only replica.
+    The target startup path is HTTP + retention + the JetStream command publisher
+    (the one production outbox consumer). The legacy facade dispatcher is no
+    longer requested by the entrypoint: a deployment that ran both would have two
+    outbox consumers on one table, and the legacy one retires every ``kind`` it
+    does not recognise. The flags below are what ``/readyz`` reads, so asserting
+    them proves the entrypoint did not quietly keep dispatching.
     """
-    app = asgi_module.create_asgi_app(_base_env(tmp_path))
+    app = asgi_module.create_asgi_app(
+        _base_env(tmp_path, STT_HUB_NATS_URL="nats://127.0.0.1:4222")
+    )
     try:
-        assert app.state.deps.dispatcher_enabled is True
+        assert app.state.deps.dispatcher_enabled is False
         assert app.state.deps.cleanup_enabled is True
+        # J5 default: the publisher is the consumer unless explicitly disabled.
+        assert app.state.deps.publisher_enabled is True
+        assert app.state.deps.publisher_required is True
         # The release check asks the app directly, without knowing the internal
-        # container, so the same two switches are mirrored at the top level.
-        assert app.state.dispatcher_enabled is True
+        # container, so the switches are mirrored at the top level.
+        assert app.state.dispatcher_enabled is False
         assert app.state.cleanup_enabled is True
+        assert app.state.publisher_required is True
+    finally:
+        app.state.database.close()
+
+
+def test_the_entrypoint_refuses_a_publisher_with_no_broker(tmp_path: Path) -> None:
+    """J5: publisher on + no broker address is a configuration error, not a run.
+
+    The pre-J5 shape (publisher off by default, no broker) would, after the
+    cutover, leave a production entrypoint with **no outbox consumer at all** and
+    every Job stuck in ``queued``. The entrypoint therefore refuses to build
+    instead of accepting work it can never publish.
+    """
+    with pytest.raises(ConfigError) as excinfo:
+        asgi_module.create_asgi_app(_base_env(tmp_path))
+    assert "STT_HUB_NATS_URL" in str(excinfo.value)
+    assert "STT_HUB_JS_PUBLISHER_ENABLED" in str(excinfo.value)
+
+
+def test_the_explicit_read_only_posture_builds_but_is_not_ready(tmp_path: Path) -> None:
+    """``STT_HUB_JS_PUBLISHER_ENABLED=false`` is an explicit posture, not "ready".
+
+    It builds (a read-only/rollback instance is a legitimate shape) but the
+    production entrypoint marks the publisher as *required*, so ``/readyz`` must
+    fail: no outbox consumer means no bounded intake promise (PRD section 7).
+    """
+    from fastapi.testclient import TestClient
+
+    app = asgi_module.create_asgi_app(
+        _base_env(tmp_path, STT_HUB_JS_PUBLISHER_ENABLED="false")
+    )
+    try:
+        assert app.state.deps.publisher_enabled is False
+        assert app.state.deps.publisher_required is True
+        with TestClient(app, raise_server_exceptions=False) as client:
+            body = client.get("/readyz").json()
+        checks = {check["check"]: check for check in body["checks"]}
+        assert checks["publisher"]["ok"] is False, checks["publisher"]
+        assert body["ready"] is False
+    finally:
+        app.state.database.close()
+
+
+def test_the_entrypoint_enables_the_publisher_when_a_broker_is_configured(
+    tmp_path: Path,
+) -> None:
+    """``STT_HUB_JS_PUBLISHER_ENABLED`` is the one J5 switch the entrypoint reads.
+
+    With a broker URL and the switch on, the app asks for the new publisher; the
+    dispatcher stays off in every case, so the two consumers can never be
+    enabled together by the target path.
+    """
+    app = asgi_module.create_asgi_app(
+        _base_env(
+            tmp_path,
+            STT_HUB_NATS_URL="nats://127.0.0.1:4222",
+            STT_HUB_JS_PUBLISHER_ENABLED="true",
+        )
+    )
+    try:
+        assert app.state.deps.publisher_enabled is True
+        assert app.state.dispatcher_enabled is False
     finally:
         app.state.database.close()
 
@@ -178,7 +247,9 @@ def test_importing_the_entrypoint_starts_no_background_thread(tmp_path: Path) ->
     import threading
 
     before = {thread.ident for thread in threading.enumerate()}
-    app = asgi_module.create_asgi_app(_base_env(tmp_path))
+    app = asgi_module.create_asgi_app(
+        _base_env(tmp_path, STT_HUB_NATS_URL="nats://127.0.0.1:4222")
+    )
     try:
         after = {thread.ident for thread in threading.enumerate()}
         assert after == before, (
@@ -189,30 +260,47 @@ def test_importing_the_entrypoint_starts_no_background_thread(tmp_path: Path) ->
         app.state.database.close()
 
 
-def test_the_lifespan_starts_and_stops_the_dispatcher_and_cleanup(
+def test_the_lifespan_runs_cleanup_and_starts_no_legacy_dispatcher(
     tmp_path: Path,
 ) -> None:
-    """Both loops really start on startup and really stop on shutdown.
+    """The J5 lifespan really starts cleanup and really starts no dispatcher.
 
     Uses ``TestClient`` as a context manager, which runs the lifespan. The
     assertions are on the *threads* and the deps' error slots, not on a flag: a
-    dispatcher that failed to acquire its lock reports through
-    ``deps.dispatcher_error``, and that would be a silent non-running loop.
+    cleanup task that failed to start reports through ``deps.cleanup_error``.
+    The dispatcher object may still exist as an inert rollback asset, but it must
+    not be running, and ``/readyz`` must not present it as the consumer.
     """
     from fastapi.testclient import TestClient
 
-    app = asgi_module.create_asgi_app(_base_env(tmp_path))
+    app = asgi_module.create_asgi_app(
+        _base_env(tmp_path, STT_HUB_NATS_URL="nats://127.0.0.1:4222")
+    )
     try:
         with TestClient(app) as client:
             response = client.get("/healthz")
             assert response.status_code == 200
             dispatcher = app.state.deps.dispatcher
             cleaner = getattr(app.state.deps, "cleaner", None)
-            assert dispatcher is not None, "the dispatcher was not built"
-            assert getattr(dispatcher, "running", True) is not False
+            if dispatcher is not None:
+                assert getattr(dispatcher, "running", False) is False, (
+                    "the J5 entrypoint must not run the legacy dispatcher"
+                )
             assert getattr(app.state.deps, "dispatcher_error", None) in (None, "")
             if cleaner is not None:
                 assert getattr(cleaner, "running", True) is not False
+            # The legacy consumer is reported as informational (not enabled). The
+            # J5 publisher check is present and, with an unreachable broker, is
+            # *ready* but degraded: PRD section 7's bounded-buffer rule.
+            body = client.get("/readyz").json()
+            checks = {check["check"]: check for check in body["checks"]}
+            assert checks["dispatcher"]["informational"] is True
+            assert checks["publisher"]["ok"] is True, checks["publisher"]
+            assert checks["publisher"]["degraded"] is True
+            assert "outbox buffering" in checks["publisher"]["detail"]
+            publisher = app.state.deps.publisher_loop
+            assert publisher is not None and publisher.running is True
+            assert publisher.connected is False
     finally:
         app.state.database.close()
 
@@ -647,6 +735,10 @@ def test_the_published_release_command_starts_serves_and_stops(
             "STT_HUB_DISPATCH_INTERVAL_SECONDS": "1",
             "STT_HUB_RECONCILE_INTERVAL_SECONDS": "1",
             "STT_HUB_CLEANUP_INTERVAL_SECONDS": "1",
+            # No broker in this smoke: the explicit read-only posture. The
+            # publisher-on path with a real broker is covered by
+            # tests/integration/test_j5_public_e2e.py.
+            "STT_HUB_JS_PUBLISHER_ENABLED": "false",
             "PYTHONUNBUFFERED": "1",
         }
     )

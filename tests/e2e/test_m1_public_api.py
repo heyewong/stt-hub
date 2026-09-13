@@ -90,6 +90,8 @@ EXPECTED_PATHS: dict[str, set[str]] = {
 EXPECTED_INTERNAL_PATHS = {
     "/internal/v1/attempts/begin",
     "/internal/v1/attempts/{attempt_id}/source",
+    # J5: the grant-consuming byte endpoint (upload/url sources).
+    "/internal/v1/attempts/{attempt_id}/source-content",
     "/internal/v1/attempts/{attempt_id}/progress",
     "/internal/v1/attempts/{attempt_id}/result-artifact",
     "/internal/v1/attempts/{attempt_id}/complete",
@@ -1057,7 +1059,9 @@ def test_upload_returns_202_with_the_canonical_queued_job(
 
     assert body["object"] == "transcription"
     assert body["status"] == "queued"
-    assert body["progress"] == 0.0
+    # J5: a new-plane Job with no attempt observation answers ``null`` - never a
+    # fabricated 0.0 (public-compat-table section 6.2, PRD section 3).
+    assert body["progress"] is None
     assert body["source"] == {
         "type": "upload",
         "filename": "sample.wav",
@@ -1070,7 +1074,8 @@ def test_upload_returns_202_with_the_canonical_queued_job(
     assert body["min_speakers"] is None
     assert body["max_speakers"] is None
     assert body["dispatch_attempts"] == 0
-    assert body["upstream"] == {"provider": "nyralei", "request_id": None}
+    # J5: no upstream correlation exists on the new execution plane.
+    assert body["upstream"] == {"provider": None, "request_id": None}
     assert body["result"] == {"json": None, "txt": None, "srt": None}
     assert body["error"] is None
     assert body["metadata"] == {}
@@ -1094,13 +1099,25 @@ def test_created_job_is_readable_listable_and_dispatchable(
 
     outbox = app.state.database.list_outbox(created["id"])
     assert len(outbox) == 1
-    assert outbox[0]["kind"] == "submit"
+    # J5 atomic cutover: the one publish intent is a command, and its message is
+    # the frozen ``stt.command`` v1 routing document (no path, URL or credential).
+    assert outbox[0]["kind"] == "command"
     assert outbox[0]["status"] == "pending"
     payload = json.loads(outbox[0]["payload_json"])
+    assert payload["schema"] == "stt.command"
+    assert payload["protocol_version"] == "1"
     assert payload["job_id"] == created["id"]
-    assert payload["source"]["type"] == "upload"
-    assert payload["source"]["rel_path"].startswith("inputs/")
-    assert "size_bytes" in payload and "sha256" in payload
+    assert payload["source_type"] == "upload"
+    assert "path" not in payload and "url" not in payload
+    assert payload["source_type"] == "upload"
+    # J5: the message carries routing metadata only - the stored relative path
+    # stays on the Server side and is served to an authorized attempt instead.
+    assert "rel_path" not in outbox[0]["payload_json"]
+    assert "inputs/" not in outbox[0]["payload_json"]
+    # J5: neither the digest nor the size travels on the broker; the Worker gets
+    # them from the short-lived source authorization it refreshes after begin.
+    assert "size_bytes" not in payload and "sha256" not in payload
+    assert "diarization" in payload["required_capabilities"]
 
 
 def test_created_job_result_and_artifact_are_still_409(
@@ -1209,7 +1226,7 @@ def test_from_url_returns_202_with_a_queued_job_and_no_url(tmp_path: Path) -> No
         body = response.json()
         assert body["object"] == "transcription"
         assert body["status"] == "queued"
-        assert body["progress"] == 0.0
+        assert body["progress"] is None
         assert body["source"] == {
             "type": "url",
             "filename": "clip.wav",
@@ -1220,7 +1237,7 @@ def test_from_url_returns_202_with_a_queued_job_and_no_url(tmp_path: Path) -> No
         # Nothing that could authorise a fetch is echoed back.
         assert "url" not in body["source"]
         assert "http://" not in response.text
-        assert body["upstream"] == {"provider": "nyralei", "request_id": None}
+        assert body["upstream"] == {"provider": None, "request_id": None}
         assert body["dispatch_attempts"] == 0
 
         # The bytes really are on disk, under a facade-generated path.
@@ -1547,7 +1564,7 @@ def test_from_object_passthrough_stores_only_the_identity_and_downloads_nothing(
         assert body["object"] == "transcription"
         assert body["status"] == "queued"
         assert body["dispatch_attempts"] == 0
-        assert body["upstream"] == {"provider": "nyralei", "request_id": None}
+        assert body["upstream"] == {"provider": None, "request_id": None}
         # The public source block is the identity plus the fields every source
         # has. No URL, no signature, no bucket credential.
         assert body["source"] == {
@@ -1584,12 +1601,15 @@ def test_from_object_passthrough_stores_only_the_identity_and_downloads_nothing(
         # **No downloaded input file exists anywhere under storage.**
         assert [p for p in settings.storage_dir.rglob("*") if p.is_file()] == []
 
-        # The outbox tells the dispatcher this source still lives in Garage.
+        # The one publish intent routes on ``source_type``; the object identity
+        # stays on the Server side and is presigned for an authorized attempt.
         outbox = application.state.database.list_outbox(body["id"])
         assert len(outbox) == 1 and outbox[0]["status"] == "pending"
+        assert outbox[0]["kind"] == "command"
         command = json.loads(outbox[0]["payload_json"])
-        assert command["source"] == {"type": "garage"}
-        assert "rel_path" not in command["source"]
+        assert command["source_type"] == "garage"
+        assert "rel_path" not in command
+        assert GARAGE_KEY not in outbox[0]["payload_json"]
         assert SIGNATURE_MARKER not in outbox[0]["payload_json"]
     finally:
         application.state.database.close()
@@ -2475,12 +2495,14 @@ def test_job_document_matches_the_canonical_shape(
     assert body["id"] == job["id"]
     assert body["object"] == "transcription"
     assert body["status"] in c.FACADE_STATES
-    assert re.fullmatch(r"[\d.]+", str(body["progress"]))
+    # J5: unknown progress is ``null``; a real 0.0 stays 0.0. The two must be
+    # distinguishable, so the shape assertion accepts either.
+    assert body["progress"] is None or isinstance(body["progress"], float)
     assert set(body["source"]) >= {"type", "filename", "size_bytes", "sha256"}
     assert body["model"] == "whisperx-large-v3"
     assert isinstance(body["diarize"], bool)
     assert body["dispatch_attempts"] == 0
-    assert body["upstream"] == {"provider": "nyralei", "request_id": None}
+    assert body["upstream"] == {"provider": None, "request_id": None}
     assert body["result"] == {"json": None, "txt": None, "srt": None}
     assert body["error"] is None
     assert body["metadata"] == {}
@@ -3062,6 +3084,8 @@ def test_readyz_is_200_when_everything_is_configured(app) -> None:
         "nyralei",
         "garage_config",
         "dispatcher",
+        # J5: the new outbox consumer's readiness check.
+        "publisher",
         "cleanup",
     }
     # ``garage_config`` is informational and must not make readiness depend on an

@@ -30,6 +30,7 @@ from stt_hub.server import db as dbmod
 from stt_hub.server import execution_store as es
 from stt_hub.server import internal_api as ia
 from stt_hub.server import jetstream as js
+from stt_hub.source_grants import SourceGrantIssuer
 from stt_hub.server.app import create_app
 
 MIGRATIONS_DIR = Path(dbmod.__file__).resolve().parent / "migrations"
@@ -57,6 +58,9 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "nyralei_base_url": "http://nyralei.invalid",
         "worker_id": WORKER_ID,
         "worker_token": WORKER_TOKEN,
+        # J5 default is "publisher on"; this suite tests the mounted internal
+        # surface, so its apps pin the explicit read-only posture.
+        "nats_publisher_enabled": False,
     }
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]
@@ -92,6 +96,7 @@ def accept_command(
     required_capabilities: list[str] | None = None,
     source_locator_json: str | None = None,
     status: str | None = None,
+    source_type: str = "upload",
 ) -> tuple[str, str]:
     """Create one canonical command + Job through the J2 store."""
     command_id = es.new_command_id()
@@ -99,14 +104,14 @@ def accept_command(
     payload = es.command_payload_json(
         command_id=command_id,
         job_id=job_id,
-        source_type="upload",
+        source_type=source_type,
         required_capabilities=required_capabilities or [],
         model="synthetic-v1",
     )
     es.accept_command(
         app.state.database,
         client_id=CLIENT_ID,
-        source_type="upload",
+        source_type=source_type,
         source_locator_json=source_locator_json
         or json.dumps({"kind": "file", "key": "inputs/placeholder.bin"}),
         model="synthetic-v1",
@@ -419,11 +424,79 @@ def test_source_returns_a_short_lived_grant_for_the_current_attempt(
     source = response.json()["source"]
     assert source["expires_at"].endswith("Z") and len(source["expires_at"]) == 20
     assert source["authorization"]["expires_at"] == source["expires_at"]
-    assert len(source["authorization"]["token"]) == 32
+    # J5: the grant is a signed, attempt-bound token (not a 32-hex nonce), and an
+    # upload source is served through the same-origin content route.
+    assert source["authorization"]["scheme"] == "source-grant"
+    token = source["authorization"]["token"]
+    assert token.startswith("sg1.")
+    grant = SourceGrantIssuer.from_settings(app.state.settings).verify(
+        token, attempt_id=attempt_id
+    )
+    assert grant.attempt_id == attempt_id
+    assert source["content_url"].endswith(f"/attempts/{attempt_id}/source-content")
+    assert "presigned_url" not in source
     assert len(source["identity"]["sha256"]) == 64
     # No locator, path or URL is ever returned.
     assert "placeholder.bin" not in response.text
     assert "inputs/" not in response.text
+
+
+def test_a_garage_source_is_answered_with_a_short_lived_presigned_url(
+    tmp_path: Path
+) -> None:
+    """C04/protocol-v1 section 7: the Server signs; the Worker holds no credential.
+
+    A ``garage`` Job has no durable local bytes, so the source route answers a
+    presigned URL signed with the **Server's** credential plus an expiry. The
+    bucket/key never appear in a public document, and the signature is not
+    persisted anywhere.
+    """
+    app = create_app(
+        make_settings(
+            tmp_path,
+            garage_endpoint="https://objects.invalid",
+            garage_bucket="stt-audio",
+            garage_access_key="<garage-fixture-key-b>",
+            garage_secret_key="placeholder-secret",
+        )
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+    identity = {"bucket": "stt-audio", "key": "clips/a.wav", "version_id": "v-7"}
+    calls: list[tuple] = []
+
+    def presigner(bucket: str, key: str, expires_in: int, version_id: str | None = None) -> str:
+        calls.append((bucket, key, expires_in, version_id))
+        return "https://objects.invalid/stt-audio/clips/a.wav?X-Amz-Signature=PLACEHOLDER"
+
+    app.state.deps.garage_presigner = presigner
+
+    command_id, job_id = accept_command(
+        app,
+        source_type="garage",
+        source_locator_json=json.dumps(identity),
+    )
+    response = do_begin(client, begin_body(command_id, job_id))
+    assert response.status_code == 200, response.text
+    attempt_id = response.json()["attempt_id"]
+
+    source = client.post(
+        f"{BASE}/attempts/{attempt_id}/source",
+        json={"protocol_version": "1"},
+        headers=worker_headers(),
+    )
+    assert source.status_code == 200, source.text
+    document = source.json()["source"]
+    assert document["source_type"] == "garage"
+    assert document["presigned_url"].startswith("https://objects.invalid/")
+    assert document["presigned_expires_at"] == document["expires_at"]
+    assert "content_url" not in document
+    assert calls and calls[0][0] == "stt-audio" and calls[0][1] == "clips/a.wav"
+    assert calls[0][3] == "v-7"
+    # The signature is not persisted on the Job row (it is per-fetch material).
+    row = app.state.database.get_job(job_id)
+    assert "Signature" not in (row.get("source_locator_json") or "")
+    assert "X-Amz" not in (row.get("source_locator_json") or "")
+    app.state.database.close()
 
 
 def test_source_refresh_is_a_new_grant_each_time(client: TestClient, app: Any) -> None:
@@ -824,6 +897,45 @@ def test_exhaustion_settles_the_command_and_never_downgrades_completed(
     assert app.state.database.get_job(other_job)["status"] == "completed"
 
 
+def test_the_fail_body_ceiling_matches_protocol_section_three(
+    client: TestClient, app: Any
+) -> None:
+    """J4-R1-L3: ``fail`` is ordinary internal JSON (64 KiB), not an 8 KiB observation.
+
+    protocol-v1 section 3 caps ``progress``/``worker/status`` at 8 KiB and every
+    other internal JSON body at ``STT_HUB_INTERNAL_JSON_MAX_BYTES`` (64 KiB). A
+    ``message`` just under the ordinary ceiling must be accepted; one just over it
+    is a 413 with the same internal code.
+    """
+    command_id, job_id, attempt_id = attempt_for(client, app)
+    accepted = client.post(
+        f"{BASE}/attempts/{attempt_id}/fail",
+        json={
+            "protocol_version": "1",
+            "error_class": "invalid_input",
+            "message": "x" * 12_000,
+        },
+        headers=worker_headers(),
+    )
+    assert accepted.status_code == 200, accepted.text
+
+    # A second attempt for the over-budget case (the first Job is now failed).
+    command_id, job_id, attempt_id = attempt_for(client, app)
+    oversized = client.post(
+        f"{BASE}/attempts/{attempt_id}/fail",
+        content=json.dumps(
+            {
+                "protocol_version": "1",
+                "error_class": "invalid_input",
+                "message": "x" * 70_000,
+            }
+        ).encode("utf-8"),
+        headers={**worker_headers(), "Content-Type": "application/json"},
+    )
+    assert oversized.status_code == 413, oversized.text
+    assert oversized.json()["error"]["code"] == "invalid_payload"
+
+
 def test_fail_from_a_stale_attempt_is_refused(client: TestClient, app: Any) -> None:
     command_id, job_id = accept_command(app)
     old = do_begin(client, begin_body(command_id, job_id, incarnation="inc_" + "a" * 32)).json()[
@@ -872,16 +984,28 @@ def test_command_recovery_refuses_an_unknown_id(client: TestClient) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_mounting_internal_routes_does_not_activate_the_publisher_or_public_create(
+def test_public_create_writes_exactly_one_command_in_the_job_transaction(
     client: TestClient, app: Any
 ) -> None:
-    settings = app.state.settings
-    # The publisher switch is untouched and off; no publisher object exists.
-    assert settings.nats_publisher_enabled is False
-    assert js.active_outbox_consumer(settings, legacy_dispatcher_active=True) == "legacy_dispatcher"
-    assert not hasattr(app.state, "command_publisher")
+    """J5 cutover: a public create writes ONE ``kind='command'`` publish intent.
 
-    # A public create still writes the legacy submit intent (no command row).
+    The internal surface being mounted is irrelevant here - this is the public
+    create path, and after the atomic cutover it must produce exactly one
+    command row and exactly one command publish intent, with the legacy submit
+    kind nowhere in sight. This application is the explicit read-only shape -
+    ``STT_HUB_JS_PUBLISHER_ENABLED`` is set to false, so there is no outbox
+    consumer and nothing may silently retire or translate the command. (The
+    producer and the consumer are independent concerns: the *shape* of what a
+    create writes is asserted here; that a production entrypoint must have a
+    consumer is asserted in ``tests/deploy/test_entrypoint.py``.)
+    """
+    settings = app.state.settings
+    assert settings.nats_publisher_enabled is False
+    assert app.state.deps.publisher_enabled is False
+    assert js.active_outbox_consumer(
+        settings, legacy_dispatcher_active=True
+    ) == "legacy_dispatcher"
+
     created = client.post(
         "/v1/transcriptions",
         files={"file": ("placeholder.wav", b"RIFFplaceholder", "audio/wav")},
@@ -892,14 +1016,25 @@ def test_mounting_internal_routes_does_not_activate_the_publisher_or_public_crea
     rows = [
         dict(row)
         for row in app.state.database.connection.execute(
-            "SELECT kind, command_id FROM outbox WHERE job_id=?", (job_id,)
+            "SELECT kind, command_id, status FROM outbox WHERE job_id=?", (job_id,)
         ).fetchall()
     ]
-    assert rows and all(row["kind"] == "submit" for row in rows)
-    assert all(row["command_id"] is None for row in rows)
-    assert app.state.database.connection.execute(
-        "SELECT COUNT(*) FROM execution_commands WHERE job_id=?", (job_id,)
-    ).fetchone()[0] == 0
+    assert len(rows) == 1, rows
+    assert rows[0]["kind"] == "command"
+    assert rows[0]["command_id"] is not None
+    assert rows[0]["status"] == "pending"
+    commands = app.state.database.connection.execute(
+        "SELECT id, state FROM execution_commands WHERE job_id=?", (job_id,)
+    ).fetchall()
+    assert len(commands) == 1
+    assert commands[0]["state"] == "pending"
+    assert commands[0]["id"] == rows[0]["command_id"]
+    # J5 columns: a new-plane Job answers progress: null (no observation yet) and
+    # never carries an upstream correlation.
+    body = created.json()
+    assert body["progress"] is None
+    assert body["upstream"] == {"provider": None, "request_id": None}
+    assert body["dispatch_attempts"] == 0
 
 
 def test_public_readiness_and_routes_are_unchanged_by_the_internal_surface(

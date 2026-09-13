@@ -241,6 +241,23 @@ class Harness:
             f"/v1/transcriptions/{job_id}/artifact/{name}", headers=self.auth
         )
 
+    # -- J5 legacy isolation ------------------------------------------------- #
+
+    def downgrade_to_legacy_submit(self, job_id: str) -> None:
+        """Rewrite a J5-created Job into the pre-cutover ``kind='submit'`` shape.
+
+        This smoke exercises the legacy Nyralei facade path, which the J5 atomic
+        cutover removed from the target startup path but deliberately kept as a
+        short-term rollback asset. The public create route now writes the
+        new-plane command, so this helper - shared with the M1 test suite
+        (``tests/legacy_compat.py``) - puts the durable Job back into the exact
+        legacy shape the dispatcher/reconciler expect. No assertion in the
+        scenario changes.
+        """
+        from legacy_compat import downgrade_to_legacy_submit
+
+        downgrade_to_legacy_submit(self.app.state.database, job_id)
+
     # -- driving ------------------------------------------------------------ #
 
     def drive_until_terminal(self, job_id: str, *, timeout: float = 30.0) -> list[str]:
@@ -359,6 +376,14 @@ def run_core_scenario(root: Path) -> dict[str, Any]:
         )
 
         # --- stage 2: dispatcher submit -> upstream accepted/processing/... -- #
+        #
+        # J5 isolation: this script exercises the **legacy facade** path (the
+        # short-term rollback asset), and the public create route no longer
+        # belongs to it. The freshly created Job is rewritten into the
+        # pre-cutover ``kind='submit'`` shape so the legacy dispatcher has the
+        # real, durable Job it used to be handed. The assertions below are
+        # unchanged.
+        harness.downgrade_to_legacy_submit(job_id)
         sequence = harness.drive_until_terminal(job_id)
         report["status_sequence"] = sequence
         submits = len(fake.submit_requests)
@@ -441,6 +466,9 @@ def run_core_scenario(root: Path) -> dict[str, Any]:
         replayed = replay.json()
         _check(scenario, "replay-same-job", replayed["id"] == job_id,
                "replay returned a different Job")
+        # The replay returned the (already terminal) Job without writing anything;
+        # make sure the downgraded shape is the one the replay read.
+        harness.downgrade_to_legacy_submit(job_id)
         report["replay"] = {"id_masked": mask_id(replayed["id"]), "status": replayed["status"]}
 
         replay_hashes: dict[str, Any] = {}
@@ -533,6 +561,8 @@ def _leg_disconnect(root: Path, report: dict[str, Any]) -> None:
         _check(scenario, "b1-upload", response.status_code == 202, f"status {response.status_code}")
         job_id = response.json()["id"]
         report["b1_job"] = {"id_masked": mask_id(job_id)}
+        # J5 isolation: this leg drives the legacy Nyralei dispatcher/reconciler.
+        harness.downgrade_to_legacy_submit(job_id)
 
         # --- the submit goes out and no answer comes back -------------------- #
         dispatcher = harness.app.state.deps.dispatcher
@@ -677,6 +707,7 @@ def _leg_delivered_but_invisible(root: Path, report: dict[str, Any]) -> None:
 
         response = harness.upload()
         _check(scenario, "b2-upload", response.status_code == 202, f"status {response.status_code}")
+        harness.downgrade_to_legacy_submit(response.json()["id"])
         job_id = response.json()["id"]
         report["b2_job"] = {"id_masked": mask_id(job_id)}
 

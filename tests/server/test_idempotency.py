@@ -33,6 +33,7 @@ from stt_hub.idempotency import (
 )
 from stt_hub.server import auth as auth_module
 from stt_hub.server.app import create_app
+from legacy_compat import downgrade_to_legacy_submit
 
 TOKEN_ALPHA = "placeholder-token-alpha"
 TOKEN_BETA = "placeholder-token-beta"
@@ -452,6 +453,10 @@ def test_replay_after_completion_returns_the_same_job(
     job_id = created.json()["id"]
 
     database = app.state.database
+    # J5 isolation: a direct walk to ``completed`` is the legacy shape; the point
+    # here is the idempotency replay, which must still return the same Job after
+    # it is terminal.
+    downgrade_to_legacy_submit(database, job_id)
     database.set_status(job_id, "submitting")
     database.set_status(job_id, "processing")
     database.set_status(job_id, "completed")
@@ -615,7 +620,8 @@ def test_concurrent_submissions_with_one_key_create_exactly_one_job(
     outbox_rows = app.state.database.list_outbox()
     assert len(outbox_rows) == 1
     assert outbox_rows[0]["job_id"] == job_id
-    assert outbox_rows[0]["kind"] == "submit"
+    # J5 cutover: the one publish intent is a command.
+    assert outbox_rows[0]["kind"] == "command"
     assert outbox_rows[0]["status"] == "pending"
 
     assert _input_files(settings) == [settings.storage_dir / f"inputs/{job_id}/source.wav"]

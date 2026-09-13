@@ -60,7 +60,8 @@ from stt_hub.cleanup import (  # noqa: E402
 )
 from stt_hub.config import Settings  # noqa: E402
 from stt_hub.nyralei_client import NyraleiClient  # noqa: E402
-from stt_hub.server.app import create_app  # noqa: E402
+from stt_hub.server.app import create_app
+from legacy_compat import downgrade_to_legacy_submit  # noqa: E402
 
 TOKEN = "placeholder-token-wp7"
 CLIENT_ID = "placeholder-client-wp7"
@@ -142,6 +143,10 @@ def _force_status(app, job_id: str, status: str) -> None:
     database = app.state.database
     if status == "queued":
         return
+    # J5 isolation: reaching ``completed`` directly is only possible for a legacy
+    # Job (a new-plane Job must complete through the result commit, J2-R1-01), and
+    # these matrix tests are about the *cancel* decision, not the result commit.
+    downgrade_to_legacy_submit(database, job_id)
     database.set_status(job_id, "submitting", expected_status="queued")
     if status == "submitting":
         return

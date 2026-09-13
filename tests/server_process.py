@@ -30,14 +30,20 @@ CLIENT_TOKEN = "placeholder-client-token"
 CLIENT_ID = "client-alpha"
 WORKER_ID = "w1"
 WORKER_TOKEN = "placeholder-worker-token"
+#: J5: the source-grant signing secret. Test material only - it never leaves this
+#: isolated localhost Server.
+SOURCE_GRANT_SECRET = "placeholder-source-grant-secret"
 
-#: Started as ``python -c`` in the child: the real application factory, bound to
-#: loopback, with no background loop (no dispatcher, no cleanup).
+#: Started as ``python -c`` in the child: the **real J5 deployment entrypoint**
+#: (``stt_hub.asgi.create_asgi_app``), bound to loopback. Using the entrypoint - not
+#: a hand-built ``create_app`` - is what makes the integration slice exercise the
+#: production topology: with ``STT_HUB_JS_PUBLISHER_ENABLED=true`` the child runs
+#: the JetStream command publisher as its one outbox consumer and never starts the
+#: legacy dispatcher.
 _SERVER_CODE = (
     "import os, uvicorn\n"
-    "from stt_hub.asgi import build_settings\n"
-    "from stt_hub.server.app import create_app\n"
-    "app = create_app(build_settings(os.environ))\n"
+    "from stt_hub.asgi import create_asgi_app\n"
+    "app = create_asgi_app(os.environ)\n"
     "uvicorn.run(app, host='127.0.0.1', port=int(os.environ['STT_HUB_TEST_PORT']),"
     " log_level='warning', access_log=False)\n"
 )
@@ -122,6 +128,8 @@ def server_env(
     storage_root: Path,
     port: int,
     source_grant_ttl_seconds: float | None = None,
+    nats_url: str | None = None,
+    publish_interval_seconds: float | None = None,
 ) -> dict[str, str]:
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -134,10 +142,26 @@ def server_env(
         "STT_HUB_NYRALEI_BASE_URL": "http://nyralei.invalid",
         "STT_HUB_WORKER_ID": WORKER_ID,
         "STT_HUB_WORKER_TOKEN": WORKER_TOKEN,
+        "STT_HUB_SOURCE_GRANT_SECRET": SOURCE_GRANT_SECRET,
         "STT_HUB_TEST_PORT": str(port),
     }
     if source_grant_ttl_seconds is not None:
         env["STT_HUB_SOURCE_GRANT_TTL_SECONDS"] = str(source_grant_ttl_seconds)
+    if nats_url is not None:
+        # J5 target startup path: the JetStream command publisher is the one
+        # production outbox consumer (and the entrypoint's default). The legacy
+        # dispatcher stays off (the entrypoint never enables it), so no two
+        # consumers can run together.
+        env["STT_HUB_NATS_URL"] = nats_url
+        env["STT_HUB_JS_PUBLISHER_ENABLED"] = "true"
+    else:
+        # No broker for this slice: the explicit read-only posture. Without it the
+        # J5 default (publisher on) plus no broker URL is refused at start-up,
+        # which is exactly the fail-closed behaviour the entrypoint is supposed
+        # to have - so a broker-less slice must say "read-only" out loud.
+        env["STT_HUB_JS_PUBLISHER_ENABLED"] = "false"
+    if publish_interval_seconds is not None:
+        env["STT_HUB_PUBLISH_INTERVAL_SECONDS"] = str(publish_interval_seconds)
     return env
 
 
@@ -147,6 +171,8 @@ def start_server_process(
     db_path: Path | None = None,
     storage_root: Path | None = None,
     source_grant_ttl_seconds: float | None = None,
+    nats_url: str | None = None,
+    publish_interval_seconds: float | None = None,
 ) -> ServerProcess:
     """Start one Server subprocess; the caller owns its lifetime."""
     resolved_db = db_path or (tmp_path / "server.sqlite3")
@@ -158,6 +184,8 @@ def start_server_process(
         storage_root=resolved_storage,
         port=port,
         source_grant_ttl_seconds=source_grant_ttl_seconds,
+        nats_url=nats_url,
+        publish_interval_seconds=publish_interval_seconds,
     )
     process = ServerProcess(
         process=_spawn(env),
@@ -173,6 +201,7 @@ def start_server_process(
 __all__ = [
     "CLIENT_ID",
     "CLIENT_TOKEN",
+    "SOURCE_GRANT_SECRET",
     "WORKER_ID",
     "WORKER_TOKEN",
     "ServerProcess",

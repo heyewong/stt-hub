@@ -38,12 +38,16 @@ def start_server(tmp_path: Path, loopback: None) -> Iterator[Any]:
         db_path: Path | None = None,
         storage_root: Path | None = None,
         source_grant_ttl_seconds: float | None = None,
+        nats_url: str | None = None,
+        publish_interval_seconds: float | None = None,
     ) -> ServerProcess:
         process = start_server_process(
             tmp_path=tmp_path,
             db_path=db_path,
             storage_root=storage_root,
             source_grant_ttl_seconds=source_grant_ttl_seconds,
+            nats_url=nats_url,
+            publish_interval_seconds=publish_interval_seconds,
         )
         started.append(process)
         return process

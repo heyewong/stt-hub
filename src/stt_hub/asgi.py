@@ -84,13 +84,42 @@ def build_settings(environ: Mapping[str, str] | None = None) -> Settings:
 def create_asgi_app(environ: Mapping[str, str] | None = None) -> Any:
     """Build the fully configured application object.
 
-    Both background loops are requested here, which is exactly what the runbook
-    and the systemd unit document: one process serving HTTP and running the
-    single active dispatcher plus retention cleanup. Nothing is started until
-    uvicorn runs the lifespan.
+    The target startup path (J5) is: HTTP + retention cleanup + the **JetStream
+    command publisher**, which is the one production outbox consumer. The legacy
+    Nyralei facade dispatcher is *not* started here - it is kept only as an
+    explicitly requested compatibility/rollback shape (`run_dispatcher=True`),
+    and ``create_app`` refuses to run it together with the publisher (H1).
+
+    ``STT_HUB_JS_PUBLISHER_ENABLED`` defaults to **true** (the J5 cutover): the
+    public create paths write ``kind='command'``, so a production entrypoint with
+    no publisher would have no outbox consumer at all - every Job would sit in
+    ``queued`` forever. Two consequences are enforced here rather than left to an
+    operator:
+
+    * the switch **off** is the explicit read-only/rollback posture. It is
+      accepted, but ``require_publisher=True`` makes ``/readyz`` fail (no outbox
+      consumer), so such an instance is never taken for a healthy worker;
+    * the switch **on** requires ``STT_HUB_NATS_URL``. A publisher with no broker
+      address is a configuration error and the entrypoint refuses to start,
+      instead of silently accepting work it can never drain.
+
+    Nothing is started until uvicorn runs the lifespan.
     """
     settings = build_settings(environ)
-    return create_app(settings, run_dispatcher=True, run_cleanup=True)
+    publisher = bool(settings.nats_publisher_enabled)
+    if publisher and not (settings.nats_url or "").strip():
+        raise ConfigError(
+            "STT_HUB_NATS_URL is required when STT_HUB_JS_PUBLISHER_ENABLED is true; "
+            "set it to the broker address, or set the publisher switch to false "
+            "explicitly for a read-only instance"
+        )
+    return create_app(
+        settings,
+        run_dispatcher=False,
+        run_cleanup=True,
+        run_publisher=publisher,
+        require_publisher=True,
+    )
 
 
 def __getattr__(name: str) -> Any:

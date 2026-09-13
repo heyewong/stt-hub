@@ -226,6 +226,69 @@ def test_begin_refusals_follow_the_frozen_action_table(
         assert delivery.acks == 0 and delivery.naks == []
 
 
+def test_an_invalid_payload_refusal_is_reported_durably_and_not_acked() -> None:
+    """J4-R1-L2: ``invalid_payload`` -> durable ``invalid_input`` report.
+
+    protocol-v1 section 6 maps ``invalid_payload`` to "不 ACK；按 permanent fail
+    上报（error_class=invalid_input）", and section 9 makes a permanent class
+    durable canonical state. This is the case where the refusal *does* carry an
+    attempt (a ``complete`` the Server refused as invalid): the Worker sends one
+    ``fail`` report and obeys the Server's answer.
+
+    The default fake Server records the failure durably and answers
+    ``accepted``; the acknowledged terminal outcome is then correct (the Job is
+    ``failed`` and a redelivery would answer ``skip``), and the local
+    permanent-failure note is kept so the pipeline is not re-run.
+
+    (A ``begin`` refusal is the one shape that cannot report: there is no
+    authorized attempt to attach it to, so the Worker stops without ACK and the
+    broker's ``MaxDeliver`` bounds the retries - see the action-table test.)
+    """
+    internal = FakeInternal()
+    internal.program(
+        "complete",
+        InternalResponse(400, {"error": {"code": "invalid_payload"}}),
+    )
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert backend.calls == 1
+    failures = [call for call in internal.calls if call[0] == "fail"]
+    assert len(failures) == 1, internal.calls
+    assert failures[0][1]["error_class"] == "invalid_input"
+    assert harness.local_permanent_failures.get("invalid_input") == 1
+    # The Server confirmed a durable failure, so the delivery is ACKed (the table's
+    # "不 ACK" applies to the refusal itself, not to a confirmed durable settle).
+    assert outcome.action == ACKED, outcome
+    assert delivery.acks == 1 and delivery.naks == []
+
+
+def test_a_report_the_server_cannot_settle_is_never_acked() -> None:
+    """If the failure report itself fails transiently, the Worker NAKs, never ACKs.
+
+    The Worker must not turn "I could not tell the Server" into "the Job is
+    settled": the delivery comes back (bounded by ``MaxDeliver``) and is retried
+    through the same rules.
+    """
+    internal = FakeInternal()
+    internal.program(
+        "complete",
+        InternalResponse(400, {"error": {"code": "invalid_payload"}}),
+    )
+    internal.program("fail", InternalResponse(500, {"error": {"code": "internal_error"}}))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert delivery.acks == 0
+    assert delivery.naks, "a transient report failure must return the delivery"
+    assert [call for call in internal.calls if call[0] == "fail"]
+    assert outcome.action in {NAKED, STOPPED}, outcome
+
+
 def test_stale_attempt_after_a_commit_holds_the_delivery_and_never_acks() -> None:
     internal = FakeInternal()
     internal.program(

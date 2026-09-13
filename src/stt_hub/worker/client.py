@@ -134,6 +134,10 @@ class InternalClient(Protocol):
 
     async def source(self, attempt_id: str) -> InternalResponse: ...
 
+    async def fetch_source(
+        self, attempt_id: str, source: Mapping[str, Any]
+    ) -> bytes | None: ...
+
     async def progress(self, attempt_id: str, progress: float) -> InternalResponse: ...
 
     async def upload_result(self, attempt_id: str, payload: bytes) -> InternalResponse: ...
@@ -283,6 +287,46 @@ class HttpInternalClient:
             f"/attempts/{attempt_id}/source",
             json_body=self._with_protocol({"attempt_id": attempt_id}),
         )
+
+    async def fetch_source(self, attempt_id: str, source: Mapping[str, Any]) -> bytes | None:
+        """Fetch the media bytes a source authorization points at (J5).
+
+        Two shapes, exactly the two the Server issues (protocol-v1 section 7):
+
+        * ``content_url`` - a same-origin, short-lived grant: the Worker presents
+          the grant token (``SourceGrant <token>``) and the Server streams the
+          bytes. The Worker's long-lived Worker bearer token is **not** used for
+          the media fetch.
+        * ``presigned_url`` - a Garage object URL the Server signed; the Worker
+          fetches it directly with object-store-minimal permissions.
+
+        Returns ``None`` for anything unusable (no URL, a non-2xx answer, a
+        transport error). The caller turns that into the documented source
+        refresh / permanent ``source_unavailable`` path; no URL or grant value is
+        ever logged, and a redirect is not followed (it would move the grant to
+        another origin).
+        """
+        authorization = source.get("authorization")
+        token = authorization.get("token") if isinstance(authorization, Mapping) else None
+        headers: dict[str, str] = {}
+        url: Any = None
+        if isinstance(source.get("presigned_url"), str) and source["presigned_url"]:
+            url = source["presigned_url"]
+        elif isinstance(source.get("content_url"), str) and source["content_url"]:
+            url = f"{self._base_url}{INTERNAL_BASE}{source['content_url']}"
+            if not isinstance(token, str) or not token:
+                return None
+            headers["Authorization"] = f"SourceGrant {token}"
+        if not url:
+            return None
+        client = self._client_for()
+        try:
+            response = await client.request("POST", url, headers=headers)
+        except httpx.HTTPError as exc:
+            raise InternalTransportError(type(exc).__name__) from exc
+        if int(response.status_code) != 200:
+            return None
+        return bytes(response.content)
 
     async def progress(self, attempt_id: str, progress: float) -> InternalResponse:
         return await self._request(

@@ -43,12 +43,12 @@ What this module is
 What this module deliberately is not
 ------------------------------------
 
-* **Not activated in production.** This is J3: the transport is *introduced*, not
-  wired. ``asgi.py``/``server/intake.py``/``server/app.py``/``server/outbox.py``
-  are untouched, the legacy dispatcher is still the only production outbox
-  consumer, and :func:`assert_single_active_consumer` is the readiness guard that
-  fails closed if a deployment ever enables both (H1, J1 section 2). The J5 atomic
-  cutover is what removes the legacy dispatcher and activates this publisher.
+* **The production outbox consumer since J5.** The public create paths write
+  ``kind='command'`` intents in the same transaction as the Job, the entrypoint
+  runs this publisher (default on) and no longer starts the legacy dispatcher,
+  and :func:`assert_single_active_consumer` refuses the combination where both
+  would run (H1, J1 section 2). Residual ``kind='submit'`` rows are historical
+  only: never translated, never published, never consumed by this consumer.
 * No second task stream, no DLQ consumer/table, no retry queue, no scheduler, no
   lease and no clock-driven takeover. ``MaxAge`` and the ``outbox`` bound are
   retention/capacity limits; nothing in this module creates work on a timer.
@@ -171,6 +171,11 @@ DEFAULT_COMMAND_MAX_BYTES = 4096
 DEFAULT_RETRY_BACKOFF_SECONDS = 5.0
 MAX_RETRY_BACKOFF_SECONDS = 60.0
 
+#: Client-level reconnect bounds (J3 "max_reconnect" declaration; J5 records the
+#: values the transport shipped with as declared defaults instead of literals).
+DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
+DEFAULT_RECONNECT_TIME_WAIT_SECONDS = 0.5
+
 
 @dataclass(frozen=True)
 class JetStreamConfig:
@@ -206,14 +211,22 @@ class JetStreamConfig:
     #: Publisher bounds.
     publish_timeout_seconds: float = 5.0
     connect_timeout_seconds: float = 5.0
+    #: Client-level reconnect bounds (J3 "max_reconnect" declaration): the client
+    #: must not spin forever on a dead broker (start-up has to be able to fail),
+    #: and must not permanently give up either (a sibling container restarting
+    #: must heal). ``CommandPublisher._probe_pressure`` reconnects on demand as a
+    #: second layer, so these bound the client, not the whole recovery story.
+    max_reconnect_attempts: int = DEFAULT_MAX_RECONNECT_ATTEMPTS
+    reconnect_time_wait_seconds: float = DEFAULT_RECONNECT_TIME_WAIT_SECONDS
     command_max_bytes: int = DEFAULT_COMMAND_MAX_BYTES
     outbox_max_pending: int = 10_000
     retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS
     retry_backoff_max_seconds: float = MAX_RETRY_BACKOFF_SECONDS
     #: Claim size per publish pass.
     publish_batch: int = 10
-    #: Default OFF (H1): a deployment must opt in, and J3 does not wire the
-    #: opt-in into any start-up path at all.
+    #: Mirrors the deployment switch (J5 default: on). The transport itself
+    #: starts nothing; ``create_app`` is what runs a publisher, and the entrypoint
+    #: requires one.
     enabled: bool = False
 
     def __post_init__(self) -> None:
@@ -229,6 +242,7 @@ class JetStreamConfig:
             "command_max_bytes",
             "outbox_max_pending",
             "publish_batch",
+            "max_reconnect_attempts",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -242,6 +256,7 @@ class JetStreamConfig:
             "connect_timeout_seconds",
             "retry_backoff_seconds",
             "retry_backoff_max_seconds",
+            "reconnect_time_wait_seconds",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
@@ -275,6 +290,8 @@ class JetStreamConfig:
             nak_delay_seconds=settings.nats_nak_delay_seconds,
             publish_timeout_seconds=settings.nats_publish_timeout_seconds,
             connect_timeout_seconds=settings.nats_connect_timeout_seconds,
+            max_reconnect_attempts=settings.nats_max_reconnect_attempts,
+            reconnect_time_wait_seconds=settings.nats_reconnect_time_wait_seconds,
             command_max_bytes=settings.nats_command_max_bytes,
             outbox_max_pending=settings.nats_outbox_max_pending,
             enabled=bool(settings.nats_publisher_enabled),
@@ -780,8 +797,8 @@ class NatsTaskTransport:
                 # the client must not spin forever on a dead broker (start-up
                 # has to be able to fail), and it must not permanently give up
                 # either (a sibling container restarting must heal).
-                max_reconnect_attempts=5,
-                reconnect_time_wait=0.5,
+                max_reconnect_attempts=int(cfg.max_reconnect_attempts),
+                reconnect_time_wait=float(cfg.reconnect_time_wait_seconds),
                 error_cb=self._on_error,
                 disconnected_cb=self._on_disconnected,
                 reconnected_cb=self._on_reconnected,
@@ -1156,10 +1173,10 @@ class PublishRecord:
 class CommandPublisher:
     """Publish due ``kind='command'`` outbox rows to the task stream (C02/B04).
 
-    The publisher is the *only* new consumer of the outbox and it is not
-    active in production (H1): it is constructed explicitly by a test or by the
-    J5 cutover. Every method is a short store transaction around one broker
-    operation, so no store lock is ever held across the network.
+    The publisher is the *only* new consumer of the outbox and, since the J5
+    cutover, it is the one the production entrypoint runs. Every method is a
+    short store transaction around one broker operation, so no store lock is
+    ever held across the network.
     """
 
     def __init__(

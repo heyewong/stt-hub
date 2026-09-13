@@ -41,6 +41,7 @@ Non-negotiable invariants encoded here:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
@@ -68,8 +69,10 @@ from stt_hub.observability import (
 from stt_hub.server import auth as auth_module
 from stt_hub.server import errors as errors_module
 from stt_hub.server import db as store
+from stt_hub.server import execution_store as exec_store
 from stt_hub.server import intake as intake_module
 from stt_hub.server import internal_api
+from stt_hub.server import jetstream as jetstream_module
 from stt_hub.server.errors import (
     _STORE_EXCEPTIONS,
     ApiError,
@@ -78,6 +81,12 @@ from stt_hub.server.errors import (
 )
 
 __all__ = ["create_app", "JobViewDeps", "ARTIFACT_SPECS", "REQUEST_ID_HEADER"]
+
+#: The provider name a **historical** facade Job was recorded with. It is only
+#: ever rendered from a row that actually carries an ``upstream_request_id``
+#: (public-compat-table section 6.1 / CB-OPEN-03); a Job of the new execution
+#: plane has no upstream correlation and answers ``upstream.provider: null``.
+HISTORICAL_UPSTREAM_PROVIDER = "nyralei"
 
 #: Public response headers are owned by ``errors`` (its single envelope builder
 #: stamps them on every error response) and re-exported here for the success
@@ -247,6 +256,57 @@ def _locator_names_artifact(locator_raw: str | None, artifact: str) -> bool:
     return isinstance(value, str) and bool(value)
 
 
+def _progress_value(row: dict[str, Any]) -> float | None:
+    """The public ``progress`` value for one Job row (``None`` = unknown).
+
+    The read path is a **row-level plane decision** (public-compat-table
+    sections 6.2/6.3, CB-OPEN-01/03), resolved before rendering by
+    :func:`_annotate_progress` and carried on the row as
+    ``progress_resolved``:
+
+    * new-plane Job -> the latest attempt's ``reported_progress``
+      (never reported -> ``None``);
+    * historical facade Job -> its ``jobs.progress`` value (historical only).
+
+    ``None`` is rendered as JSON ``null`` and is **never** coerced to ``0.0``:
+    "not reported" and "really 0%" are different facts (PRD section 3).
+    """
+    if "progress_resolved" in row:
+        return row["progress_resolved"]
+    # A row rendered without the batch annotation (an internal caller that
+    # already holds a freshly committed row, e.g. the create response): the
+    # historical column is the only value available, and a newly created
+    # new-plane Job has no attempt yet, so the honest answer is ``None``.
+    raw = row.get("progress")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):  # pragma: no cover - the column is REAL
+        return None
+
+
+def _annotate_progress(deps: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Resolve a page's progress values in one store read, for rendering.
+
+    Every Job document is rendered from a row that carries
+    ``progress_resolved``, so ``_job_view`` itself never performs a store read:
+    the plane decision happens once per page (``read_job_progress_map``), inside
+    one short lock hold.
+    """
+    if not rows:
+        return []
+    resolved = exec_store.read_job_progress_map(
+        deps.database, [str(row.get("id")) for row in rows]
+    )
+    annotated: list[dict[str, Any]] = []
+    for row in rows:
+        copy = row.copy()
+        copy["progress_resolved"] = resolved.get(str(row.get("id")))
+        annotated.append(copy)
+    return annotated
+
+
 def _job_view(row: dict[str, Any], request: Request) -> dict[str, Any]:
     """Render the canonical Job document for one stored row.
 
@@ -259,9 +319,19 @@ def _job_view(row: dict[str, Any], request: Request) -> dict[str, Any]:
     if status not in c.FACADE_STATES:  # pragma: no cover - store keeps this domain
         status = "queued"
 
+    # ``upstream`` is rendered from the **row**, never from a code constant
+    # (CB-OPEN-03 / public-compat-table section 6.1): only a historical facade
+    # Job carries ``upstream_request_id``, so its provider is the historical
+    # value it was recorded with; a Job of the new execution plane has no
+    # upstream correlation at all and answers ``null``. Inventing a provider name
+    # for the new plane (or filling in a JetStream/command id) is exactly the
+    # fabrication C01 forbids.
     upstream_request_id = row.get("upstream_request_id")
+    historical_provider = row.get("upstream_provider")
     upstream = {
-        "provider": "nyralei",
+        "provider": historical_provider
+        if isinstance(historical_provider, str) and historical_provider
+        else (HISTORICAL_UPSTREAM_PROVIDER if isinstance(upstream_request_id, str) and upstream_request_id else None),
         "request_id": upstream_request_id if isinstance(upstream_request_id, str) else None,
     }
 
@@ -336,7 +406,7 @@ def _job_view(row: dict[str, Any], request: Request) -> dict[str, Any]:
         "id": row.get("id"),
         "object": "transcription",
         "status": status,
-        "progress": float(row.get("progress") or 0.0),
+        "progress": _progress_value(row),
         "source": source,
         "model": row.get("model"),
         "language": row.get("language"),
@@ -551,6 +621,11 @@ class JobViewDeps:
         "cleanup_task",
         "cleanup_error",
         "cleanup_enabled",
+        "publisher",
+        "publisher_loop",
+        "publisher_error",
+        "publisher_enabled",
+        "publisher_required",
     )
 
     def __init__(self, settings: Settings, database: store.Database, metrics: Metrics):
@@ -599,6 +674,23 @@ class JobViewDeps:
         #: Whether ``create_app`` was asked to run the cleanup task. Read by
         #: ``/readyz``'s *informational* cleanup check.
         self.cleanup_enabled = False
+        #: The J5 production outbox consumer: the JetStream command publisher.
+        #: ``None`` means "this application does not publish" (a test/CLI shape,
+        #: or a deployment with the publisher switched off); ``/readyz`` then
+        #: reports the check as informational instead of claiming a healthy
+        #: drain loop that does not exist.
+        self.publisher: Any = None
+        #: The asyncio task running the publisher's pass loop (lifespan-owned).
+        self.publisher_loop: Any = None
+        #: Why the publisher is not running when it was asked to run. A fixed
+        #: token or class name; never an exception message.
+        self.publisher_error: str | None = None
+        #: Whether ``create_app`` was asked to run the new publisher.
+        self.publisher_enabled = False
+        #: Whether this application *must* have an outbox consumer (the
+        #: production entrypoint). ``False`` keeps the test/CLI/read-only shape
+        #: informational; ``True`` makes "no consumer" a readiness failure.
+        self.publisher_required = False
 
     def build_nyralei_client(self) -> Any:
         """Construct the production Nyralei client from settings.
@@ -775,6 +867,277 @@ class JobViewDeps:
 
 
 # --------------------------------------------------------------------------- #
+# J5: the production outbox consumer (JetStream command publisher)
+# --------------------------------------------------------------------------- #
+
+
+class CommandPublisherLoop:
+    """Run the J3 :class:`~stt_hub.server.jetstream.CommandPublisher` in-process.
+
+    This is the J5 cutover's production outbox consumer, and the *only* one: the
+    legacy facade dispatcher is no longer started by the target entrypoint, and
+    ``assert_single_active_consumer`` refuses the combination where both would
+    run.
+
+    The loop is deliberately small and deliberate about its boundaries:
+
+    * it owns one event loop task; every pass is one bounded store claim plus the
+      broker calls for the rows it claimed (never a store lock held across the
+      network - the publisher's own contract);
+    * a broker outage is **not** a crash and **not** a terminal state. A failed
+      connect is retried with a bounded, capped backoff and the loop keeps
+      ticking; a failed publish pass records ``retry`` bookkeeping on the rows it
+      could not publish and the next pass tries again. The publisher's own
+      ``connect()``-before-probe path re-establishes the connection, so no second
+      reconnect state machine lives here - but the **task never exits** while the
+      process is alive. This is PRD section 5/7's "degrade within the outbox
+      bound" property: an unreachable broker must not permanently stop a Server
+      that is still accepting work.
+    * ``running`` therefore means "the loop is alive", not "the broker is up".
+      ``connected`` is the current connection fact and ``last_error`` the last
+      failure class, which is what :func:`_publisher_check` reports.
+    * the loop never creates a Job, an attempt or a second queue. It only moves
+      an existing ``kind='command'`` publish intent to the broker.
+    """
+
+    def __init__(
+        self,
+        publisher: Any,
+        *,
+        interval_seconds: float,
+        reconnect_wait_seconds: float = 0.5,
+        max_backoff_seconds: float = 30.0,
+    ) -> None:
+        self._publisher = publisher
+        self._interval = max(0.01, float(interval_seconds))
+        self._base_backoff = max(0.05, float(reconnect_wait_seconds))
+        self._max_backoff = max(self._base_backoff, float(max_backoff_seconds))
+        self._task: Any = None
+        self._stop = threading.Event()
+        self._backoff = self._base_backoff
+        self.started = False
+        self.connected = False
+        self.connect_attempts = 0
+        self.passes = 0
+        self.failures = 0
+        self.last_error: str | None = None
+
+    @property
+    def running(self) -> bool:
+        """Whether the loop task is alive (never "the broker is reachable")."""
+        return bool(self._task is not None and not self._task.done())
+
+    async def _connect(self) -> None:
+        await self._publisher.start()
+
+    def _connection_fact(self) -> bool:
+        """The transport's own connection state when it exposes one."""
+        try:
+            transport = getattr(self._publisher, "_transport", None)
+            connected = getattr(transport, "connected", None)
+            if isinstance(connected, bool):
+                return connected
+        except Exception:  # pragma: no cover - defensive
+            pass
+        return self.connected
+
+    async def _try_connect(self) -> bool:
+        """One connect attempt. Never raises; records the outcome."""
+        self.connect_attempts += 1
+        try:
+            await self._connect()
+        except Exception as exc:
+            self.connected = False
+            self.last_error = type(exc).__name__
+            log_event("publisher.connect_failed", error_class=type(exc).__name__)
+            return False
+        self.connected = True
+        self.started = True
+        self.last_error = None
+        self._backoff = self._base_backoff
+        return True
+
+    async def _sleep(self, seconds: float) -> None:
+        try:
+            await asyncio.sleep(seconds)
+        except asyncio.CancelledError:  # pragma: no cover - shutdown
+            raise
+
+    async def _run(self) -> None:
+        """Stay alive forever; reconnect with a bounded capped backoff.
+
+        The one property that matters here: **this task never returns while the
+        process is running**. A broker that is down at start-up (or that goes
+        down later) is a degraded state the Server buffers through, not a reason
+        to stop being a publisher.
+        """
+        while not self._stop.is_set():
+            if not self._connection_fact():
+                await self._try_connect()
+            if not self._connection_fact():
+                # Bounded, capped backoff: a dead broker must not become a hot
+                # loop, and a broker that comes back must be picked up without a
+                # restart. The delay resets on the first successful connect.
+                delay = self._backoff
+                self._backoff = min(self._backoff * 2.0, self._max_backoff)
+                await self._sleep(delay)
+                continue
+            try:
+                await self._publisher.publish_due()
+                self.passes += 1
+                self.last_error = None
+            except Exception as exc:  # pragma: no cover - defensive
+                self.failures += 1
+                self.last_error = type(exc).__name__
+                self.connected = False
+                log_event("publisher.pass_failed", error_class=type(exc).__name__)
+                await self._sleep(self._backoff)
+                self._backoff = min(self._backoff * 2.0, self._max_backoff)
+                continue
+            await self._sleep(self._interval)
+
+    def start(self) -> "CommandPublisherLoop":
+        """Schedule the loop on the running event loop (lifespan-owned)."""
+        self._task = asyncio.ensure_future(self._run())
+        return self
+
+    async def stop(self) -> None:
+        self._stop.set()
+        task = self._task
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # pragma: no cover - shutdown
+            pass
+        try:
+            await self._publisher.aclose()
+        except Exception:  # pragma: no cover - best effort during shutdown
+            pass
+        self._task = None
+
+
+def _build_publisher(deps: JobViewDeps) -> Any:
+    """Construct the command publisher from settings, or ``None`` when unusable.
+
+    ``None`` (no broker URL configured, a missing client library, an invalid
+    transport contract) is recorded in ``deps.publisher_error`` and surfaced by
+    ``/readyz`` rather than raised out of start-up: an instance that cannot
+    publish still serves reads and accepts work, and an operator needs
+    ``/readyz`` to say *why* the execution plane is not draining.
+    """
+    from stt_hub.server.jetstream import CommandPublisher, NatsTaskTransport
+
+    try:
+        config = deps.settings.jetstream_config()
+        transport = NatsTaskTransport(config)
+        publisher = CommandPublisher(deps.database, transport, config)
+    except Exception as exc:
+        deps.publisher_error = type(exc).__name__
+        log_event("publisher.build_failed", error_class=type(exc).__name__)
+        return None
+    deps.publisher_error = None
+    return publisher
+
+
+def _start_publisher(deps: JobViewDeps, *, enabled: bool) -> CommandPublisherLoop | None:
+    """Start the new outbox consumer, or report why it is not running."""
+    if not enabled:
+        return None
+    publisher = deps.publisher or _build_publisher(deps)
+    if publisher is None:
+        return None
+    deps.publisher = publisher
+    loop = CommandPublisherLoop(
+        publisher,
+        interval_seconds=float(deps.settings.nats_publish_interval_seconds),
+        reconnect_wait_seconds=float(deps.settings.nats_reconnect_time_wait_seconds),
+    )
+    try:
+        loop.start()
+    except Exception as exc:  # pragma: no cover - no running loop
+        deps.publisher_error = type(exc).__name__
+        return None
+    deps.publisher_loop = loop
+    return loop
+
+
+def _publisher_check(deps: JobViewDeps, *, enabled: bool) -> dict[str, Any]:
+    """``/readyz`` view of the J5 execution-plane consumer, per PRD sections 5/7.
+
+    Readiness here answers one question: **can this instance keep accepting work
+    within its declared bounds?** - not "is the broker reachable this instant".
+    PRD section 7 is explicit that a Worker being offline (and, by the same
+    bounded-buffer rule, a broker being offline) must not stop intake while the
+    outbox/storage budgets hold, while a broken database/storage must refuse.
+
+    Four states:
+
+    * **not enabled, and this application does not need a consumer** (a test, a
+      CLI, an explicitly read-only instance) -> informational ``ok``;
+    * **not enabled, but this is the production entrypoint** (no outbox consumer
+      at all) -> **gates**: the load-bearing J5/H1 failure mode. A Server that
+      writes ``kind='command'`` rows nobody consumes would leave every Job in
+      ``queued`` while claiming to be ready;
+    * **enabled, loop alive**: healthy when the broker is connected; **still
+      ready** (``ok``, degraded detail) when the broker is currently unreachable
+      but the ``kind='command'`` outbox is under its configured bound - that is
+      the bounded degrade of PRD section 7, and the publisher retries with
+      backoff rather than exiting;
+    * **enabled but the outbox is at its configured bound**
+      (``STT_HUB_OUTBOX_MAX_PENDING``) -> **gates**: the declared "stop accepting
+      more work" signal. A build failure or a dead loop also gates, because then
+      nothing can drain at all.
+    """
+    if not enabled:
+        if getattr(deps, "publisher_required", False):
+            return {
+                "check": "publisher",
+                "ok": False,
+                "detail": "no outbox consumer is enabled for this application",
+            }
+        return {
+            "check": "publisher",
+            "ok": True,
+            "informational": True,
+            "detail": "publisher is not enabled for this application",
+        }
+    if deps.publisher_error:
+        return {
+            "check": "publisher",
+            "ok": False,
+            "detail": f"publisher failed to start ({deps.publisher_error})",
+        }
+    loop = deps.publisher_loop
+    publisher = deps.publisher
+    if publisher is None or loop is None or not loop.running:
+        return {
+            "check": "publisher",
+            "ok": False,
+            "detail": "publisher is not running",
+        }
+    try:
+        pressure = publisher.outbox_pressure()
+    except Exception as exc:  # pragma: no cover - defensive
+        return {"check": "publisher", "ok": False, "detail": type(exc).__name__}
+    if not bool(pressure.get("under_limit", True)):
+        return {
+            "check": "publisher",
+            "ok": False,
+            "detail": "command outbox is at its configured backlog bound",
+        }
+    if not bool(loop.connected):
+        return {
+            "check": "publisher",
+            "ok": True,
+            "degraded": True,
+            "detail": "broker unreachable / outbox buffering",
+        }
+    return {"check": "publisher", "ok": True, "detail": "publisher is running"}
+
+
+# --------------------------------------------------------------------------- #
 # Idempotent-replay lookup (WP2 part 2)
 # --------------------------------------------------------------------------- #
 #
@@ -805,6 +1168,8 @@ def create_app(
     run_dispatcher: bool = False,
     result_recorder: Any = None,
     run_cleanup: bool = False,
+    run_publisher: bool = False,
+    require_publisher: bool = False,
 ) -> FastAPI:
     """Build the facade application from an explicit :class:`Settings`.
 
@@ -851,6 +1216,16 @@ def create_app(
     if not isinstance(settings, Settings):  # pragma: no cover - defensive
         raise TypeError("create_app requires a Settings instance")
 
+    # H1: exactly one outbox consumer may ever be active in one process. The
+    # legacy facade dispatcher and the JetStream command publisher are
+    # mutually exclusive, and the combination is refused *before* anything is
+    # constructed - a deployment cannot be "switched over" by simply turning the
+    # new one on while the old one still runs.
+    jetstream_module.assert_single_active_consumer(
+        jetstream_publisher_enabled=bool(run_publisher),
+        legacy_dispatcher_active=bool(run_dispatcher),
+    )
+
     settings.storage_dir.mkdir(parents=True, exist_ok=True)
     database = store.Database(settings.db_path)
     database.ensure_client(settings.client_id, auth_module.hash_token(settings.client_token))
@@ -860,6 +1235,8 @@ def create_app(
     deps.result_recorder = result_recorder
     deps.dispatcher_enabled = bool(run_dispatcher)
     deps.cleanup_enabled = bool(run_cleanup)
+    deps.publisher_enabled = bool(run_publisher)
+    deps.publisher_required = bool(require_publisher)
     deps.nyralei_client = (
         nyralei_client if nyralei_client is not None else deps.build_nyralei_client()
     )
@@ -881,12 +1258,15 @@ def create_app(
         a test or a CLI without spawning anything.
         """
         started = _start_dispatcher(deps, enabled=run_dispatcher)
+        publisher_loop = _start_publisher(deps, enabled=run_publisher)
         cleanup = _start_cleanup(deps, enabled=run_cleanup)
         try:
             yield
         finally:
             if cleanup is not None:
                 cleanup.stop()
+            if publisher_loop is not None:
+                await publisher_loop.stop()
             if started is not None:
                 started.stop()
             database.close()
@@ -908,6 +1288,8 @@ def create_app(
     # the same booleans are published here too.
     app.state.dispatcher_enabled = bool(run_dispatcher)
     app.state.cleanup_enabled = bool(run_cleanup)
+    app.state.publisher_enabled = bool(run_publisher)
+    app.state.publisher_required = bool(require_publisher)
     # An eager dispatcher is exposed on the state even when the lifespan has not
     # run yet (``TestClient`` without a context manager, for instance), so a test
     # always has one object to call ``run_once`` on.
@@ -1061,7 +1443,9 @@ def create_app(
             client_id, status=status, limit=limit, cursor=cursor
         )
         return {
-            "data": [_job_view(row, request) for row in rows],
+            "data": [
+                _job_view(row, request) for row in _annotate_progress(deps, rows)
+            ],
             "next_cursor": next_cursor,
         }
 
@@ -1074,7 +1458,7 @@ def create_app(
         row = database.get_job_for_client(job_id, _client_id(request))
         if row is None:
             raise _not_found()
-        return _job_view(row, request)
+        return _job_view(_annotate_progress(deps, [row])[0], request)
 
     @app.post("/v1/transcriptions/{job_id}/cancel")
     def cancel_transcription(
@@ -1120,7 +1504,9 @@ def create_app(
         # Re-read rather than rendering the pre-decision row: for the idempotent
         # case the store is the authority on ``cancelled_at``, and for the
         # cancelled case the row the store returned *is* what was committed.
-        return _job_view(_reload_or(database, job_id, row), request)
+        return _job_view(
+            _annotate_progress(deps, [_reload_or(database, job_id, row)])[0], request
+        )
 
     @app.get("/v1/transcriptions/{job_id}/result")
     def get_transcription_result(
@@ -1537,6 +1923,12 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
     checks.append(
         _dispatcher_check(deps, enabled=bool(deps.dispatcher_enabled))
     )
+
+    # The J5 execution-plane consumer. This is the outbox consumer the target
+    # startup path runs; the legacy dispatcher above is only enabled by an
+    # explicit ``run_dispatcher`` (a compatibility/rollback shape), and the two
+    # can never be enabled together (``create_app`` refuses it up front).
+    checks.append(_publisher_check(deps, enabled=bool(deps.publisher_enabled)))
 
     # The retention cleanup task (WP7) is reported and is *informational* in
     # every state, including "failed to start" and "the last pass failed".

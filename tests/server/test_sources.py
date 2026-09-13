@@ -933,10 +933,15 @@ def test_the_outbox_command_carries_no_url(url_app) -> None:
     created = _post_url(app, url).json()
     outbox = app.state.database.list_outbox(created["id"])
     assert len(outbox) == 1
+    assert outbox[0]["kind"] == "command"
     payload = outbox[0]["payload_json"]
     command = json.loads(payload)
-    assert command["source"]["type"] == "url"
-    assert command["source"]["rel_path"] == f"inputs/{created['id']}/source.wav"
+    # J5: the message carries routing metadata only. The stored relative path
+    # (and anything that could authorize a fetch) stays on the Server side and is
+    # handed to an authorized attempt instead.
+    assert command["source_type"] == "url"
+    assert "rel_path" not in command
+    assert f"inputs/{created['id']}" not in payload
     assert "PRIVATE-SIGNATURE" not in payload
     assert "http://" not in payload
 
@@ -958,7 +963,7 @@ def test_the_url_source_job_is_owner_scoped_and_canonical(url_app) -> None:
         "host": URL_HOST,
     }
     assert created["dispatch_attempts"] == 0
-    assert created["upstream"] == {"provider": "nyralei", "request_id": None}
+    assert created["upstream"] == {"provider": None, "request_id": None}
 
 
 # --------------------------------------------------------------------------- #

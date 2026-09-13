@@ -115,6 +115,8 @@ SECRET_VARIABLES: tuple[str, ...] = (
     "STT_HUB_GARAGE_ACCESS_KEY",
     "STT_HUB_GARAGE_SECRET_KEY",
     "STT_HUB_GARAGE_SESSION_TOKEN",
+    "STT_HUB_WORKER_TOKEN",
+    "STT_HUB_SOURCE_GRANT_SECRET",
 )
 
 #: Credential names ``LoadCredential=`` may use, and the variable each fills.
@@ -175,9 +177,9 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_SINGLE_PROCESS",
         "STT_OPENAI_SYNC_ENABLED",
         "STT_OPENAI_SYNC_TIMEOUT_SECONDS",
-        # J3 JetStream task transport. Declared here so the env-file grammar
-        # accepts them; the publisher is off by default and no production
-        # start-up path activates it (H1).
+        # J3/J5 JetStream task transport. Declared here so the env-file grammar
+        # accepts them; J5 made the publisher the production consumer (default
+        # on), with the switch-off shape being an explicit read-only posture.
         "STT_HUB_NATS_URL",
         "STT_HUB_NATS_STREAM",
         "STT_HUB_NATS_CONSUMER",
@@ -205,6 +207,8 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_MAX_RESULT_ARTIFACT_BYTES",
         "STT_HUB_WORKER_STALE_SECONDS",
         "STT_HUB_SOURCE_GRANT_TTL_SECONDS",
+        "STT_HUB_SOURCE_GRANT_SECRET",
+        "STT_HUB_PUBLISH_INTERVAL_SECONDS",
         "STT_HUB_SERVER_URL",
         "STT_HUB_STALL_TIMEOUT_SECONDS",
         "STT_HUB_WORKER_STATUS_INTERVAL_SECONDS",
@@ -221,6 +225,7 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_GARAGE_SECRET_KEY_FILE",
         "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
         "STT_HUB_WORKER_TOKEN_FILE",
+        "STT_HUB_SOURCE_GRANT_SECRET_FILE",
     }
 )
 

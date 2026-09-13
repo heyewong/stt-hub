@@ -65,6 +65,7 @@ from stt_hub.idempotency import (
 )
 from stt_hub.server import auth as auth_module
 from stt_hub.server import db as store
+from stt_hub.server import execution_store as exec_store
 from stt_hub.server.errors import ApiError
 
 __all__ = [
@@ -95,8 +96,10 @@ OPENAI_CREATE_PATH = "/v1/audio/transcriptions"
 #: it is read through Starlette's header mapping.
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 
-#: Outbox command kind for a new job (PRD section 6: outbox and job in one
-#: transaction; the dispatcher consumes it in WP5).
+#: Legacy outbox kind. Kept as a named constant for the *historical* rows only:
+#: the J5 cutover made every public create path write ``kind='command'``, and a
+#: residual ``submit`` row is never translated, published or consumed by the new
+#: publisher (public-compat-table section 6.5).
 OUTBOX_KIND_SUBMIT = "submit"
 
 #: Maximum accepted length of ``model`` and ``language``. Both end up in a Job
@@ -333,50 +336,49 @@ def parse_options(
     )
 
 
-def _dispatch_payload(
-    *,
-    job_id: str,
-    rel_path: str | None,
-    options: Options,
-    size_bytes: int | None,
-    sha256: str | None,
-    source_type: str = "upload",
-) -> str:
-    """Canonical outbox command for a new job.
+def _command_capabilities(options: Options) -> list[str]:
+    """The capability set a create request's options require (protocol-v1 section 11).
 
-    It carries the facade's own job id and the *relative* storage locator the
-    dispatcher (WP5) must read. No absolute path, no upstream credential, no
-    client filename and no URL of any kind: ``source_type`` records *how* the
-    bytes arrived, never *where from*.
+    Derived from the **business options**, so a request that asks for speaker
+    labels cannot be silently downgraded by a Worker without diarization:
 
-    ``rel_path``/``size_bytes``/``sha256`` are ``None`` for exactly one case - a
-    Garage object source in the default ``passthrough`` mode - and the command
-    then omits those three fields entirely instead of writing nulls or
-    placeholders. Their absence is the meaningful signal: the object is still in
-    Garage, the facade has never seen the bytes, and the dispatcher presigns a
-    short-lived URL for it at submit time. A local artifact and an object that was
-    never downloaded cannot both be described by one command, so the command
-    describes the one that is true.
+    * ``diarization`` - requested either explicitly (``diarize=true``) or
+      implicitly by naming speaker bounds. protocol-v1 section 11 makes an
+      unsupported capability a permanent ``failed(unsupported_option)``, never a
+      silent drop (PRD section 2).
+    * ``word_timestamps`` is deliberately **not** requested. The capability
+      vocabulary of protocol-v1 section 11 exists to gate what would otherwise be
+      *silently lost*; canonical result v1 has no word array, and segment timings
+      are an honest optional observation (public-compat-table section 8), so
+      requiring word alignment would fail Jobs (and the synthetic backend) over a
+      field the response never carries.
     """
-    source: dict[str, Any] = {"type": source_type}
-    if rel_path is not None:
-        source["rel_path"] = rel_path
-    command: dict[str, Any] = {
-        "job_id": job_id,
-        "kind": OUTBOX_KIND_SUBMIT,
-        "source": source,
-        "model": options.model,
-        "language": options.language,
-        "diarize": options.diarize,
-        "min_speakers": options.min_speakers,
-        "max_speakers": options.max_speakers,
-    }
-    if size_bytes is not None:
-        command["size_bytes"] = size_bytes
-    if sha256 is not None:
-        command["sha256"] = sha256
-    return json.dumps(
-        command, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    if (
+        options.diarize
+        or options.min_speakers is not None
+        or options.max_speakers is not None
+    ):
+        return ["diarization"]
+    return []
+
+
+def _command_payload_json(*, command_id: str, job_id: str, options: Options, source_type: str) -> str:
+    """The immutable ``stt.command`` v1 publish payload for one create request.
+
+    Routing metadata only (protocol-v1 section 2): no audio/video bytes, no
+    transcript text, no private file path, no presigned URL, no token or
+    credential. ``source_locator_json``/``size_bytes``/``sha256`` stay on the
+    Server side in the Job row; the Worker receives a short-lived authorization
+    from ``/internal/v1/attempts/{attempt_id}/source`` after ``begin`` instead
+    (C04, protocol-v1 section 7).
+    """
+    return exec_store.command_payload_json(
+        command_id=command_id,
+        job_id=job_id,
+        source_type=source_type,
+        required_capabilities=_command_capabilities(options),
+        model=options.model,
+        language=options.language,
     )
 
 
@@ -553,7 +555,7 @@ def _intake(
             existing, request=request, upload=upload, options=options, deps=deps
         ):
             _discard_upload(upload)
-            return _created(request, existing)
+            return _created(request, existing, deps=deps)
 
     job_id = job_namespace + _new_job_suffix()
     stored = _stream_to_storage(
@@ -573,21 +575,23 @@ def _intake(
         metadata=options.metadata,
     )
 
+    command_id = exec_store.new_command_id()
     try:
-        row = database.create_job(
+        accepted = exec_store.accept_command(
+            database,
             client_id=client_id,
             source_type="upload",
             source_locator_json=json.dumps(stored.locator(), sort_keys=True),
             model=options.model,
             metadata_json=metadata_json,
-            outbox_kind=OUTBOX_KIND_SUBMIT,
-            outbox_payload_json=_dispatch_payload(
+            required_capabilities=_command_capabilities(options),
+            outbox_payload_json=_command_payload_json(
+                command_id=command_id,
                 job_id=job_id,
-                rel_path=stored.relative_path,
                 options=options,
-                size_bytes=stored.size_bytes,
-                sha256=stored.sha256,
+                source_type="upload",
             ),
+            command_id=command_id,
             filename=filename,
             size_bytes=stored.size_bytes,
             input_sha256=stored.sha256,
@@ -599,6 +603,7 @@ def _intake(
             request_fingerprint=fingerprint,
             job_id=job_id,
         )
+        row = accepted["job"]
     except store.IdempotencyConflictError:
         # Same key, different business request. Nothing was inserted (the store
         # rolled its transaction back) and the input we just wrote belongs to no
@@ -616,7 +621,7 @@ def _intake(
         # job. Our own input file belongs to no job: remove it, leaving exactly
         # one input for exactly one job (A06).
         _remove_stored_input(deps, stored)
-    return _created(request, row)
+    return _created(request, row, deps=deps)
 
 
 def _replay_matches(
@@ -997,7 +1002,7 @@ def _from_url(
         existing = database.find_job_by_idempotency_key(client_id, options.idempotency_key)
         if existing is not None:
             if _url_replay_matches(existing, options=options, source_identity=identity):
-                return _created(request, existing)
+                return _created(request, existing, deps=deps)
             # Same key, a different (or differently shaped) request: the store
             # would answer 409 after we downloaded. Answer it now instead, so a
             # conflicting request never transfers a byte. The envelope comes
@@ -1011,22 +1016,23 @@ def _from_url(
     job_id = "tr_" + _new_job_suffix()
     stored = _fetch_url_to_storage(url=url, deps=deps, job_id=job_id)
 
+    command_id = exec_store.new_command_id()
     try:
-        row = database.create_job(
+        accepted = exec_store.accept_command(
+            database,
             client_id=client_id,
             source_type="url",
             source_locator_json=json.dumps(stored.locator(), sort_keys=True),
             model=options.model,
             metadata_json=metadata_json,
-            outbox_kind=OUTBOX_KIND_SUBMIT,
-            outbox_payload_json=_dispatch_payload(
+            required_capabilities=_command_capabilities(options),
+            outbox_payload_json=_command_payload_json(
+                command_id=command_id,
                 job_id=job_id,
-                rel_path=stored.relative_path,
                 options=options,
-                size_bytes=stored.size_bytes,
-                sha256=stored.sha256,
                 source_type="url",
             ),
+            command_id=command_id,
             filename=stored.filename_hint,
             size_bytes=stored.size_bytes,
             input_sha256=stored.sha256,
@@ -1038,6 +1044,7 @@ def _from_url(
             request_fingerprint=fingerprint,
             job_id=job_id,
         )
+        row = accepted["job"]
     except store.IdempotencyConflictError:
         # Same key, different request: the store rolled back, so the input we
         # downloaded belongs to no job and must not survive the refusal.
@@ -1050,7 +1057,7 @@ def _from_url(
     if row["id"] != job_id:
         # A concurrent writer won the idempotent race; our download is an orphan.
         _remove_stored_input(deps, stored)
-    return _created(request, row)
+    return _created(request, row, deps=deps)
 
 
 def _remove_stored_input(deps: Any, stored: Any) -> None:
@@ -1077,11 +1084,18 @@ def _remove_stored_input(deps: Any, stored: Any) -> None:
 
 
 
-def _created(request: Request, row: Mapping[str, Any]) -> JSONResponse:
-    """Render a ``202`` create response: the canonical Job, nothing else."""
-    from stt_hub.server.app import _job_view
+def _created(request: Request, row: Mapping[str, Any], *, deps: Any) -> JSONResponse:
+    """Render a ``202`` create response: the canonical Job, nothing else.
 
-    return JSONResponse(status_code=202, content=_job_view(dict(row), request))
+    The progress read path is resolved through the same row-level plane decision
+    the read routes use (``_annotate_progress``), so a freshly created new-plane
+    Job answers ``progress: null`` (no attempt has reported yet) instead of the
+    legacy ``0.0`` - and a replayed historical Job keeps its historical value.
+    """
+    from stt_hub.server.app import _annotate_progress, _job_view
+
+    annotated = _annotate_progress(deps, [dict(row)])[0]
+    return JSONResponse(status_code=202, content=_job_view(annotated, request))
 
 
 router = APIRouter()
@@ -1511,28 +1525,29 @@ def _from_object(
         )
         if existing is not None:
             if _garage_replay_matches(existing, options=options, identity=identity):
-                return _created(request, existing)
+                return _created(request, existing, deps=deps)
             raise ApiError("idempotency_conflict")
 
     job_id = "tr_" + _new_job_suffix()
     served = _fetch_garage_to_storage(identity=identity, deps=deps, job_id=job_id)
 
+    command_id = exec_store.new_command_id()
     try:
-        row = database.create_job(
+        accepted = exec_store.accept_command(
+            database,
             client_id=client_id,
             source_type=source_adapters.GARAGE_SOURCE_TYPE,
             source_locator_json=json.dumps(served.locator(), sort_keys=True),
             model=options.model,
             metadata_json=metadata_json,
-            outbox_kind=OUTBOX_KIND_SUBMIT,
-            outbox_payload_json=_dispatch_payload(
+            required_capabilities=_command_capabilities(options),
+            outbox_payload_json=_command_payload_json(
+                command_id=command_id,
                 job_id=job_id,
-                rel_path=served.relative_path,
                 options=options,
-                size_bytes=served.size_bytes,
-                sha256=served.sha256,
                 source_type=source_adapters.GARAGE_SOURCE_TYPE,
             ),
+            command_id=command_id,
             filename=served.filename_hint,
             size_bytes=served.size_bytes,
             input_sha256=served.sha256,
@@ -1544,6 +1559,7 @@ def _from_object(
             request_fingerprint=fingerprint,
             job_id=job_id,
         )
+        row = accepted["job"]
     except store.IdempotencyConflictError:
         # Same key, different request: the store rolled back, so a relayed input
         # belongs to no job and must not survive the refusal.
@@ -1558,7 +1574,7 @@ def _from_object(
     if row["id"] != job_id and served.downloaded:
         # A concurrent writer won the idempotent race; our download is an orphan.
         _remove_stored_input(deps, served)
-    return _created(request, row)
+    return _created(request, row, deps=deps)
 
 
 @router.post(FROM_OBJECT_PATH)

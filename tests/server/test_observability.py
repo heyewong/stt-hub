@@ -60,7 +60,8 @@ from stt_hub.observability import (  # noqa: E402
     status_class,
 )
 from stt_hub.server import db as store  # noqa: E402
-from stt_hub.server.app import create_app  # noqa: E402
+from stt_hub.server.app import create_app
+from legacy_compat import downgrade_to_legacy_submit  # noqa: E402
 
 TOKEN = "placeholder-token-observability"
 CLIENT_ID = "placeholder-client-observability"
@@ -500,6 +501,8 @@ def test_an_invalid_state_transition_is_logged_without_a_traceback(
         caplog.set_level(logging.DEBUG, logger="stt_hub")
         client = TestClient(app, raise_server_exceptions=False)
         job = _upload(client).json()
+        # J5 isolation: a direct walk to ``completed`` is the legacy shape.
+        downgrade_to_legacy_submit(app.state.database, job["id"])
         app.state.database.set_status(job["id"], "submitting")
         app.state.database.set_status(job["id"], "processing")
         app.state.database.set_status(job["id"], "completed")

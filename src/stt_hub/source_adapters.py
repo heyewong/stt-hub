@@ -81,6 +81,7 @@ __all__ = [
     "REDIRECT_STATUSES",
     "ALLOWED_URL_SCHEMES",
     "GARAGE_SOURCE_TYPE",
+    "resolve_stored_input",
     "SafeSuffixError",
     "SourceError",
     "PayloadTooLargeError",
@@ -381,6 +382,38 @@ def _storage_failure(exc: OSError, *, detail: str) -> StorageWriteError:
     carries only the operation and the errno name.
     """
     return StorageWriteError(f"{detail} ({type(exc).__name__})")
+
+
+def resolve_stored_input(storage_root: str | Path, relative: Any) -> Path | None:
+    """Resolve a stored **input** locator to a real file under ``storage_root``.
+
+    The input mirror of ``server.app._resolve_artifact_path``: the same two
+    defences (syntactic ``..``/absolute/backslash rejection, then a resolved-path
+    containment check that also defeats a symlink pointing outside the root). A
+    locator that fails, names a directory, or names a file that no longer exists
+    answers ``None`` - the caller turns that into its own honest refusal and
+    never echoes the path.
+
+    This exists so the internal source-content route does not have to reach into
+    ``server.app``'s private helper to serve bytes it has already authorized.
+    """
+    if not isinstance(relative, str) or not relative:
+        return None
+    if "\x00" in relative or "\\" in relative:
+        return None
+    if relative.startswith("/") or relative.startswith("~"):
+        return None
+    parts = tuple(part for part in relative.split("/") if part not in ("", "."))
+    if not parts or any(part == ".." for part in parts):
+        return None
+    root = Path(storage_root).resolve()
+    candidate = root.joinpath(*parts).resolve()
+    if candidate != root and root not in candidate.parents:
+        return None
+    try:
+        return candidate if candidate.is_file() else None
+    except OSError:  # pragma: no cover - raced removal
+        return None
 
 
 def _unlink_quietly(path: Path) -> None:

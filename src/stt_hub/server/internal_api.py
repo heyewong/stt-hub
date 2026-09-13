@@ -53,6 +53,8 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from stt_hub import contracts as c
+from stt_hub import source_adapters
+from stt_hub.source_grants import SOURCE_CONTENT_PATH, SourceGrantError, SourceGrantIssuer
 from stt_hub.server import db as store
 from stt_hub.server import execution_store as exec_store
 from stt_hub.server.auth import hash_token
@@ -60,6 +62,7 @@ from stt_hub.server.errors import REQUEST_ID_HEADER, request_id_of
 
 __all__ = [
     "INTERNAL_BASE",
+    "SOURCE_CONTENT_PATH",
     "PROTOCOL_VERSION",
     "WORKER_ID_HEADER",
     "PROTOCOL_VERSION_HEADER",
@@ -495,22 +498,80 @@ def _iso(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _source_grant_issuer(request: Request) -> Any:
+    """The process-wide source-grant issuer, built from settings on first use."""
+    cached = getattr(request.app.state, "source_grant_issuer", None)
+    if cached is None:
+        from stt_hub.source_grants import SourceGrantIssuer
+
+        cached = SourceGrantIssuer.from_settings(_settings(request))
+        request.app.state.source_grant_issuer = cached
+    return cached
+
+
+def _garage_source_url(
+    request: Request, locator: Mapping[str, Any], *, ttl: float
+) -> str | None:
+    """A short-lived presigned URL for a Garage object, or ``None``.
+
+    The Server signs with its own credential; the Worker never receives one. The
+    presigner is read from ``deps.garage_presigner`` when the deployment injected
+    one (the same seam ``intake`` uses, so the whole Garage channel is testable
+    without a credential), otherwise it is built from settings. A signing failure
+    is an honest "cannot authorize this source right now", which the caller maps
+    to ``source_unavailable`` - never a fabricated URL.
+    """
+    from stt_hub import source_adapters
+
+    settings = _settings(request)
+    bucket = locator.get("bucket")
+    key = locator.get("key")
+    if not isinstance(bucket, str) or not isinstance(key, str) or not bucket or not key:
+        return None
+    try:
+        presigner = getattr(request.app.state.deps, "garage_presigner", None)
+        if presigner is None:
+            presigner = source_adapters.make_presigner(
+                endpoint=settings.garage_endpoint,
+                region=settings.garage_region,
+                access_key=settings.garage_access_key,
+                secret_key=settings.garage_secret_key,
+                session_token=settings.garage_session_token,
+                path_style=settings.garage_path_style,
+            )
+        version_id = locator.get("version_id")
+        return presigner(
+            bucket,
+            key,
+            int(max(1.0, ttl)),
+            version_id if isinstance(version_id, str) and version_id else None,
+        )
+    except Exception:  # pragma: no cover - a misconfigured endpoint/credential
+        return None
+
+
 def issue_source(request: Request, *, job: Mapping[str, Any], attempt_id: str) -> dict[str, Any] | None:
     """A short-lived, refreshable source authorization for ``attempt_id``.
 
     C04/protocol-v1 section 7: the authorization is generated at begin/when
     needed, is **never** queued, logged or written to the database, and carries
-    a short expiry the Worker must respect. What is returned is an *identity*
-    (kind + a hash of the server-owned locator) and an opaque one-time grant -
-    never the locator itself, never a path, never a long-lived URL.
+    a short expiry the Worker must respect. Two shapes, one per source plane:
 
-    J4 scope note (explicit handoff to J5): this route issues, expires and
-    refreshes the grant; the byte-serving/presign endpoint that *consumes* it is
-    the public source wiring of J5. A missing locator is the honest
-    ``source_unavailable``.
+    * ``upload``/``url`` - the bytes are already durable in the Server's storage,
+      so the answer is an identity block, the same-origin ``source_content`` path
+      and a **signed** grant token bound to this attempt (``stt_hub.source_grants``).
+      The Worker fetches the bytes from that path with the grant; it never sees a
+      locator, an absolute path or a directory listing.
+    * ``garage`` - the object is still in the object store, so the answer adds a
+      short-lived presigned URL signed with the **Server's** credential. The
+      Worker holds object-store-minimal permissions and no admin credential.
+
+    ``None`` (no durable locator, or no source-grant signing secret configured)
+    is the honest ``source_unavailable``: the Server does not serve bytes it
+    cannot authorize.
     """
-    locator = job.get("source_locator_json")
-    if not isinstance(locator, str) or not locator:
+    locator_raw = job.get("source_locator_json")
+    if not isinstance(locator_raw, str) or not locator_raw:
         return None
     settings = _settings(request)
     ttl = float(getattr(settings, "source_grant_ttl_seconds", 300.0) or 300.0)
@@ -519,21 +580,65 @@ def issue_source(request: Request, *, job: Mapping[str, Any], attempt_id: str) -
     source_type = job.get("source_type")
     if source_type not in c.SOURCE_TYPES:
         source_type = "upload"
+
+    grant = _source_grant_issuer(request).issue(
+        job_id=str(job.get("id")),
+        attempt_id=attempt_id,
+        source_type=source_type,
+        ttl_seconds=ttl,
+        now=moment,
+    )
+    if grant is None:
+        # No signing secret: fail closed rather than hand out an unverifiable
+        # "authorization" the Worker cannot use.
+        return None
+
     size_bytes = job.get("size_bytes")
-    return {
+    document: dict[str, Any] = {
         "source_type": source_type,
         "attempt_id": attempt_id,
-        "expires_at": expires_at,
+        "expires_at": grant["expires_at"],
         "identity": {
-            "sha256": hashlib.sha256(locator.encode("utf-8")).hexdigest(),
+            "sha256": hashlib.sha256(locator_raw.encode("utf-8")).hexdigest(),
             "size_bytes": size_bytes if isinstance(size_bytes, int) else None,
         },
         "authorization": {
-            "scheme": "internal-worker",
-            "token": secrets.token_hex(16),
-            "expires_at": expires_at,
+            "scheme": "source-grant",
+            "token": grant["token"],
+            "expires_at": grant["expires_at"],
         },
     }
+    if source_type == source_adapters.GARAGE_SOURCE_TYPE:
+        try:
+            locator = json.loads(locator_raw)
+        except (TypeError, ValueError):
+            locator = None
+        if not isinstance(locator, dict):
+            return None
+        presigned = _garage_source_url(request, locator, ttl=ttl)
+        if presigned is None:
+            return None
+        document["presigned_url"] = presigned
+        document["presigned_expires_at"] = grant["expires_at"]
+    else:
+        document["content_url"] = SOURCE_CONTENT_PATH.format(attempt_id=attempt_id)
+    return document
+
+
+def parse_source_grant(authorization: Any) -> str | None:
+    """Extract the source-grant token from an ``Authorization`` header value.
+
+    The scheme is fixed (``SourceGrant <token>``); anything else, including the
+    Worker's own bearer credential, is simply not a grant and the caller answers
+    ``source_unavailable``. The value is never logged.
+    """
+    if not isinstance(authorization, str):
+        return None
+    parts = authorization.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "sourcegrant":
+        return None
+    token = parts[1].strip()
+    return token or None
 
 
 def _required_capabilities(database: store.Database, command_id: str) -> list[str]:
@@ -747,6 +852,84 @@ async def source_authorization(request: Request, attempt_id: str) -> Any:
     return await _run_sync(work)
 
 
+def _resolve_source_path(request: Request, job: Mapping[str, Any]) -> Any:
+    """Resolve a durable ``upload``/``url`` source locator to a real file.
+
+    Refuses (``source_unavailable``) anything that is not a plain relative
+    ``rel_path`` under the configured storage root: an absolute path, a
+    traversal, a missing file or a symlink escape. The result is the only path
+    this route ever opens, and it is never echoed to the caller.
+    """
+    raw = job.get("source_locator_json")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        locator = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(locator, dict):
+        return None
+    return source_adapters.resolve_stored_input(
+        _settings(request).storage_dir, locator.get("rel_path")
+    )
+
+
+@router.post(f"{INTERNAL_BASE}{SOURCE_CONTENT_PATH}")
+async def source_content(request: Request, attempt_id: str) -> Any:
+    """Serve the bytes of an ``upload``/``url`` source to one authorized attempt.
+
+    Authentication here is the **source grant**, not the Worker bearer token: the
+    grant is bound to ``(job_id, attempt_id, source_type)`` and expires with
+    ``STT_HUB_SOURCE_GRANT_TTL_SECONDS``. A malformed, forged, expired or
+    attempt-mismatched grant is ``source_unavailable`` - the Worker's documented
+    refresh trigger (protocol-v1 section 7) - and never a partial read.
+
+    The route is only reachable for a *current* attempt of a Job whose source
+    bytes are durably on this Server; a ``garage`` source is served by the
+    presigned URL the ``source`` route issues instead, and asking for content
+    answers ``source_unavailable`` rather than proxying object storage.
+
+    Log safety: the locator, the path and the grant are never logged. The
+    response carries ``Cache-Control: no-store`` because the content is
+    private and the authorization is short-lived.
+    """
+    from fastapi.responses import FileResponse
+
+    token = parse_source_grant(request.headers.get("Authorization"))
+    if token is None:
+        raise InternalApiError("source_unavailable", extra={"attempt_id": attempt_id})
+    issuer = _source_grant_issuer(request)
+    try:
+        grant = issuer.verify(token, attempt_id=attempt_id)
+    except SourceGrantError:
+        raise InternalApiError("source_unavailable", extra={"attempt_id": attempt_id}) from None
+
+    database = _database(request)
+
+    def work() -> Any:
+        permission = exec_store.attempt_authorization(database, attempt_id)
+        if permission.kind != "accepted":
+            raise InternalApiError(permission.kind, extra={"attempt_id": attempt_id})
+        if grant.job_id != str(permission.job_id):
+            raise InternalApiError("source_unavailable", extra={"attempt_id": attempt_id})
+        job = database.get_job(str(permission.job_id))
+        if job is None:  # pragma: no cover - the attempt's FK guarantees it
+            raise InternalApiError("stale_attempt", extra={"attempt_id": attempt_id})
+        if job.get("source_type") not in {"upload", "url"}:
+            raise InternalApiError("source_unavailable", extra={"attempt_id": attempt_id})
+        path = _resolve_source_path(request, job)
+        if path is None:
+            raise InternalApiError("source_unavailable", extra={"attempt_id": attempt_id})
+        return path
+
+    path = await _run_sync(work)
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.post(f"{INTERNAL_BASE}/attempts/{{attempt_id}}/progress")
 async def progress(request: Request, attempt_id: str) -> Any:
     """protocol-v1 sections 5/12: observation only, current attempt only."""
@@ -903,9 +1086,15 @@ async def fail(request: Request, attempt_id: str) -> Any:
       answers ``action="retry"``: the Worker NAKs with a delay and the broker's
       ``MaxDeliver`` bounds the retries. A transient failure must never become
       canonical "failed" state.
+
+    Body ceiling (J4-R1-L3): ``fail`` is an ordinary internal JSON body, so it
+    uses ``STT_HUB_INTERNAL_JSON_MAX_BYTES`` (64 KiB, protocol-v1 section 3) -
+    not the 8 KiB observation ceiling that belongs to ``progress``/
+    ``worker/status`` alone. The ``message`` inside it is still a short safe
+    summary; the 64 KiB bound is the wire's, not a second message limit.
     """
     authorize_worker(request)
-    body = await _read_json(request, max_bytes=SMALL_JSON_MAX_BYTES)
+    body = await _read_json(request, max_bytes=int(_settings(request).internal_json_max_bytes))
     error_class = _require_text(body, "error_class")
     message = body.get("message", "")
     if not isinstance(message, str):
@@ -1118,11 +1307,12 @@ async def command_recovery(request: Request, command_id: str) -> Any:
 def install_internal_api(app: FastAPI) -> None:
     """Mount ``/internal/v1`` on ``app`` and register its error renderer.
 
-    Mounting this surface is explicitly allowed by the J4 boundary and activates
-    nothing: the JetStream publisher stays off, the public create path keeps
-    writing ``kind='submit'`` and readiness is unchanged. The routes are appended
-    one by one (like ``intake``'s) so ``app.routes`` stays a static, honest
-    table for the route-set assertions.
+    Mounting this surface is inert by itself: it creates no command, starts no
+    consumer and changes no readiness result. Since J5 the public create paths
+    write ``kind='command'`` and the production entrypoint runs the JetStream
+    publisher, but none of that lives here. The routes are appended one by one
+    (like ``intake``'s) so ``app.routes`` stays a static, honest table for the
+    route-set assertions.
     """
     install_internal_error_handlers(app)
     settings = getattr(app.state, "settings", None)

@@ -1010,7 +1010,16 @@ def test_a_staged_upload_is_hash_verified_before_it_becomes_canonical(tmp_path, 
             size_bytes=staged.size_bytes,
         )
         assert outcome.kind == "accepted"
-        assert outcome.locator_json == staged.locator_json
+        # J5: the commit locator is the **same canonical artifact** with the public
+        # artifact block added (the txt/srt renderings of the same document),
+        # never a different file.
+        assert es.ResultFileStore.locator_key(outcome.locator_json) == (
+            es.ResultFileStore.locator_key(staged.locator_json)
+        )
+        assert es.ResultFileStore.locator_key(outcome.locator_json).endswith(
+            f"/{outcome.artifact_id}.json"
+        )
+        assert "artifacts" in outcome.locator_json
         assert database.get_job(accepted["job"]["id"])["result_sha256"] == staged.sha256
     finally:
         database.close()
@@ -1540,33 +1549,28 @@ def test_the_attempt_state_check_rejects_a_command_only_state(tmp_path):
 # --------------------------------------------------------------------------- #
 
 
-def test_no_production_module_creates_a_command_outside_the_store():
-    """H1: `accept_command` is not wired into startup or the public path.
+def test_the_store_import_set_is_exactly_the_cutover_surface():
+    """J5 re-scope: which modules may reach the execution store, and why.
 
-    J2 lands the storage side only. Public create still writes ``kind='submit'``,
-    there is no internal HTTP surface yet (J3/J4), and the only permitted
-    references to the execution store from the rest of ``src/`` are the
-    transaction-local settlement imports in ``db.py``. A future package that
-    wires command creation into ``intake.py``/``app.py``/``asgi.py`` must fail
-    here and take the J5 atomic-cutover path instead.
+    J2's version of this test asserted the *pre-cutover* shape: the store was
+    reachable only from its own module, ``db.py``'s settlement seam, the J3
+    transport and the J4 internal surface, and the public create path was
+    required to keep writing ``kind='submit'``. J5 is exactly the atomic cutover
+    that changes that, so the assertion is re-scoped to the **post-cutover** fact
+    set - and made *stricter* about the things that must not change:
 
-    **J3 re-scope (widened, and only this)**: ``server/jetstream.py`` -- the
-    transport/publisher introduced by J3 -- is a third permitted reader of the
-    store (puback accounting, exhaustion settlement, command lookup). It is
-    permitted because it is *not* reachable from startup: the assertion below
-    requires that neither ``asgi.py`` nor the public path mentions it, and the
-    J3 switch defaults to ``false``. Nothing else was widened: the store module
-    is still unique, ``db.py``'s reference is still a function-local import, and
-    no public path may name ``accept_command`` or ``kind='command'``.
-
-    **J4 re-scope (widened, and only this)**: ``server/internal_api.py`` -- the
-    authenticated ``/internal/v1`` Worker surface J4 mounts -- is a fourth
-    permitted reader (begin/source/progress/result/fail/status/command, all
-    through the store's own calls). It is permitted because it still creates no
-    command: the assertions below keep ``accept_command``/``kind='command'`` out
-    of ``intake.py``/``app.py``, and J4 adds no production publisher. The
-    permitted set stays exact, so a fifth reader is still a deliberate decision
-    that has to change this test.
+    * the permitted importers are the store, ``db.py`` (function-local settlement
+      seam), the transport, the internal surface, ``intake.py`` (public create
+      now writes the command in the same Job+outbox transaction) and ``app.py``
+      (row-level progress read path, the publisher loop, the readiness check).
+      The set stays exact: a new importer is still a deliberate decision that has
+      to change this test.
+    * ``asgi.py`` may switch the publisher on **through settings** but must not
+      import the transport, the store, or the legacy dispatcher itself: the
+      entrypoint only asks ``create_app`` for the target topology.
+    * ``db.py``'s reference stays a function-local import, and the legacy submit
+      kind survives only as a documented historical constant - no create path
+      writes it any more.
     """
     sources = {
         f"stt_hub/{path.relative_to(SRC_ROOT).as_posix()}": path.read_text(encoding="utf-8")
@@ -1576,10 +1580,6 @@ def test_no_production_module_creates_a_command_outside_the_store():
     store_modules = {name for name in sources if name.endswith("server/execution_store.py")}
     assert len(store_modules) == 1, sorted(store_modules)
 
-    # Nothing outside the store module, db.py's settlement seam, the J3
-    # transport and the J4 internal surface imports it. The allowed set is
-    # exact, so a fifth reader is a deliberate decision that has to change this
-    # test, not an accident.
     transport_modules = {name for name in sources if name.endswith("server/jetstream.py")}
     assert len(transport_modules) == 1, sorted(transport_modules)
     internal_modules = {name for name in sources if name.endswith("server/internal_api.py")}
@@ -1588,22 +1588,28 @@ def test_no_production_module_creates_a_command_outside_the_store():
         store_modules
         | transport_modules
         | internal_modules
-        | {name for name in sources if name.endswith("server/db.py")}
+        | {
+            name
+            for name in sources
+            if name.endswith("server/db.py")
+            or name.endswith("server/intake.py")
+            or name.endswith("server/app.py")
+        }
     )
     for name, text in sources.items():
         if name in allowed:
             continue
         assert "execution_store" not in text, f"{name} references the execution store"
 
-    # The J3 transport is introduced, not activated: startup and the public path
-    # must not mention it at all (J5 is the cutover that may change that).
-    for name in ("stt_hub/asgi.py", "stt_hub/server/intake.py", "stt_hub/server/app.py"):
-        for token in ("jetstream", "CommandPublisher", "NatsTaskTransport"):
-            assert token not in sources[name], f"{name} references {token}"
+    # The J5 target startup path activates the publisher through settings only.
+    asgi = sources["stt_hub/asgi.py"]
+    assert "nats_publisher_enabled" in asgi
+    assert "run_dispatcher=False" in asgi
+    for token in ("execution_store", "CommandPublisher", "NatsTaskTransport", "import Dispatcher"):
+        assert token not in asgi, f"asgi.py must not reference {token}"
 
-    # The settlement seam in db.py is a local import inside a helper the write
-    # callbacks call; it must not be a module-level import (which would risk an
-    # import cycle and make the store a startup dependency).
+    # The settlement seam in db.py stays a function-local import inside a helper
+    # the write callbacks call.
     db_source = next(text for name, text in sources.items() if name.endswith("server/db.py"))
     assert "from stt_hub.server.execution_store import" in db_source
     module_level = [
@@ -1611,16 +1617,13 @@ def test_no_production_module_creates_a_command_outside_the_store():
     ]
     assert module_level == []
 
-    # The startup and public-path modules exist and never mention a command kind
-    # or `accept_command`.
-    for name in ("stt_hub/server/intake.py", "stt_hub/server/app.py"):
-        assert "accept_command" not in sources[name], name
-        assert "kind='command'" not in sources[name], name
-        assert 'kind="command"' not in sources[name], name
-
-    # Public create still uses the legacy submit kind, and only that.
-    assert 'outbox_kind' in sources["stt_hub/server/intake.py"]
-    assert re.search(r'OUTBOX_KIND_SUBMIT|"submit"', sources["stt_hub/server/intake.py"])
+    # J5: every public create channel accepts a command in one transaction, and
+    # no create path writes the legacy submit kind any more.
+    intake = sources["stt_hub/server/intake.py"]
+    assert intake.count("accept_command(") >= 3, "all three create channels must accept a command"
+    assert "create_job(" not in intake, "no public create path may use the legacy submit writer"
+    assert "outbox_kind=" not in intake
+    assert 'OUTBOX_KIND_SUBMIT = "submit"' in intake
 
 
 # --------------------------------------------------------------------------- #

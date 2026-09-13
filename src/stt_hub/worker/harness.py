@@ -119,6 +119,14 @@ _JOB_ID_RE = re.compile(r"^tr_[0-9a-f]{32}$")
 #: harness falls back to the artifact path on the Server's 413.
 _INLINE_RESULT_MAX_BYTES = 1048576
 
+#: Internal refusal code -> the local ``error_class`` the Server's ``fail`` route
+#: durably settles (J4-R1-L2). Only codes the protocol maps to a *permanent*
+#: report are listed; everything else is handled elsewhere in the action table.
+_FAIL_CLASS_FOR_REFUSAL = {
+    "invalid_payload": "invalid_input",
+    "capability_unsupported": "capability_unsupported",
+}
+
 #: How many times a source authorization is re-requested before the Worker
 #: concludes the source is permanently unavailable (protocol-v1 section 7).
 _SOURCE_REFRESH_ATTEMPTS = 3
@@ -152,6 +160,18 @@ def _new_start_request_id() -> str:
     return "sr_" + uuid.uuid4().hex
 
 
+async def _maybe_await(value: Any) -> Any:
+    """Await ``value`` when it is awaitable, otherwise return it unchanged.
+
+    The source fetcher seam is used both by production code (an async
+    ``fetch_source`` coroutine) and by tests that pass a plain callable; the
+    harness should not force one shape on either.
+    """
+    if hasattr(value, "__await__"):
+        return await value
+    return value
+
+
 def _parse_iso(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
@@ -183,11 +203,17 @@ class WorkerHarness:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Any] = asyncio.sleep,
         max_deliver: int | None = None,
+        source_fetcher: Callable[[str, Mapping[str, Any]], Any] | None = None,
     ) -> None:
         self._config = config
         self._consumer = consumer
         self._internal = internal
         self._backend = backend
+        #: How this Worker turns a source authorization into media bytes (J5).
+        #: ``None`` (the default) means "no media fetch is routed here": a
+        #: backend that does not need the source (the synthetic one) is unaffected,
+        #: and one that does must be given a fetcher explicitly.
+        self._source_fetcher = source_fetcher
         self._clock = clock
         self._sleep = sleep
         #: The consumer's declared MaxDeliver, when the caller knows it. Reaching
@@ -335,6 +361,9 @@ class WorkerHarness:
         payload: Mapping[str, Any],
         source: Mapping[str, Any] | None,
     ) -> WorkerOutcome:
+        media: bytes | None = None
+        if source is not None and self._source_fetcher is not None:
+            media = await self._fetch_media(attempt_id, source)
         required = tuple(
             item for item in (payload.get("required_capabilities") or []) if isinstance(item, str)
         )
@@ -349,6 +378,7 @@ class WorkerHarness:
             model=model,
             language=language if isinstance(language, str) else None,
             source=source,
+            media=media,
             required_capabilities=required,
             diarize="diarization" in required,
             word_timestamps="word_timestamps" in required,
@@ -516,24 +546,35 @@ class WorkerHarness:
                 return await self._complete_by_artifact(delivery, attempt_id, command_id, encoded)
         else:
             return await self._complete_by_artifact(delivery, attempt_id, command_id, encoded)
-        return await self._finish_submission(delivery, command_id, response)
+        return await self._finish_submission(
+            delivery, command_id, response, attempt_id=attempt_id
+        )
 
     async def _complete_by_artifact(
         self, delivery: Any, attempt_id: str, command_id: str, encoded: bytes
     ) -> WorkerOutcome:
         upload = await self._internal.upload_result(attempt_id, encoded)
         if not upload.ok:
-            return await self._handle_refusal(delivery, command_id, upload)
+            return await self._handle_refusal(
+                delivery, command_id, upload, attempt_id=attempt_id
+            )
         artifact = {
             "artifact_id": upload.body.get("artifact_id"),
             "sha256": upload.body.get("sha256"),
             "size_bytes": upload.body.get("size_bytes"),
         }
         response = await self._internal.complete(attempt_id, artifact=artifact)
-        return await self._finish_submission(delivery, command_id, response)
+        return await self._finish_submission(
+            delivery, command_id, response, attempt_id=attempt_id
+        )
 
     async def _finish_submission(
-        self, delivery: Any, command_id: str, response: InternalResponse
+        self,
+        delivery: Any,
+        command_id: str,
+        response: InternalResponse,
+        *,
+        attempt_id: str | None = None,
     ) -> WorkerOutcome:
         """The one place a successful result becomes an ACK (section 8)."""
         if response.ok:
@@ -542,7 +583,9 @@ class WorkerHarness:
                 await self._consumer.ack(delivery)
                 await self._report_status("idle")
                 return WorkerOutcome(ACKED, command_id, action)
-        return await self._handle_refusal(delivery, command_id, response)
+        return await self._handle_refusal(
+            delivery, command_id, response, attempt_id=attempt_id
+        )
 
     # -- failure reporting -------------------------------------------------- #
 
@@ -650,7 +693,34 @@ class WorkerHarness:
             await self._consumer.nak(delivery)
             return WorkerOutcome(NAKED, command_id, code)
         if action in {js.STOP_NO_ACK, js.PERMANENT_FAIL_NO_ACK}:
-            # A deployment/credential problem: do not ACK, do not spin.
+            # A deployment/credential problem, or a payload this Worker cannot
+            # make valid: do not ACK, do not spin, and do not leave the Job in a
+            # non-terminal limbo either.
+            #
+            # J4-R1-L2 convergence: protocol-v1 section 6 maps ``invalid_payload``
+            # to "不 ACK；按 permanent fail 上报（error_class=invalid_input）", and
+            # section 9 makes a **permanent** class durable canonical state. So
+            # the report is sent through the authenticated ``fail`` route, which
+            # writes Job/command/attempt ``failed`` in one transaction (a later
+            # redelivery then answers ``skip``). A Server that refuses the report
+            # (already terminal, stale attempt) is left alone: the delivery simply
+            # stops here with no ACK, exactly as the table says.
+            if action == js.PERMANENT_FAIL_NO_ACK and attempt_id is not None:
+                # The report goes through the authenticated ``fail`` route, which
+                # writes Job/command/attempt ``failed`` in one transaction. The
+                # Server's answer decides the broker action (accepted -> ACK,
+                # retry -> NAK, anything else -> the action table).
+                reported = await self._report_failure(
+                    delivery,
+                    attempt_id,
+                    command_id,
+                    _FAIL_CLASS_FOR_REFUSAL.get(code, "invalid_input"),
+                    "internal request was refused as invalid",
+                )
+                if reported.action in {ACKED, NAKED}:
+                    return reported
+                if reported.action == HELD:
+                    return reported
             self._record_local_failure(code)
             return WorkerOutcome(STOPPED, command_id, code)
         if action == js.SOURCE_REFRESH:
@@ -704,6 +774,29 @@ class WorkerHarness:
                 return None, outcome
             return refreshed, None
         return source, None
+
+    async def _fetch_media(self, attempt_id: str, source: Mapping[str, Any]) -> bytes | None:
+        """Fetch the authorized source bytes, or ``None`` when unusable.
+
+        A failed fetch is deliberately *not* a Job failure here: the caller's
+        existing source path already distinguishes "the grant expired, refresh
+        it" from "the source is durably unavailable", and collapsing a transport
+        blip into a permanent ``source_unavailable`` would fail Jobs that a retry
+        would have completed. ``None`` simply reaches the backend as "no media".
+        """
+        try:
+            fetched = await _maybe_await(self._source_fetcher(attempt_id, source))
+        except InternalTransportError:
+            return None
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "worker.source_fetch_failed",
+                extra={"attempt_id": attempt_id, "error_type": type(exc).__name__},
+            )
+            return None
+        if isinstance(fetched, (bytes, bytearray)):
+            return bytes(fetched)
+        return None
 
     async def _refresh_source(self, attempt_id: str) -> Mapping[str, Any] | None:
         """Ask for a fresh short-lived authorization (bounded attempts)."""

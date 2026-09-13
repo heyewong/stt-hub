@@ -50,6 +50,9 @@ __all__ = [
     "DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS",
     "DEFAULT_COMMAND_MAX_BYTES",
     "DEFAULT_OUTBOX_MAX_PENDING",
+    "DEFAULT_PUBLISH_INTERVAL_SECONDS",
+    "DEFAULT_NATS_MAX_RECONNECT_ATTEMPTS",
+    "DEFAULT_NATS_RECONNECT_TIME_WAIT_SECONDS",
 ]
 
 
@@ -134,11 +137,15 @@ ENV_SINGLE_PROCESS = "STT_HUB_SINGLE_PROCESS"
 #: names, message size, MaxBytes/MaxAge, the outbox bound and the offline
 #: recovery window explicitly. Defaults are conservative *bounds*, not promises.
 #:
-#: ``STT_HUB_JS_PUBLISHER_ENABLED`` is the single switch and it defaults to
-#: ``false``: J3 introduces the transport and starts nothing (H1). The legacy
-#: facade dispatcher remains the only production outbox consumer until the J5
-#: atomic cutover, and ``stt_hub.server.jetstream.assert_single_active_consumer``
-#: fails closed if a deployment ever enables both.
+#: ``STT_HUB_JS_PUBLISHER_ENABLED`` is the single switch and, **after the J5
+#: cutover, it defaults to ``true``**: the public create paths write
+#: ``kind='command'``, so a production entrypoint with the switch off would have
+#: **no outbox consumer at all** - the exact "no consumer" shape H1 exists to
+#: remove. ``false`` is therefore an *explicit* posture (a read-only/rollback
+#: instance that accepts work but publishes nothing), and the production
+#: entrypoint refuses to start when the publisher is on without a broker URL.
+#: ``stt_hub.server.jetstream.assert_single_active_consumer`` still fails closed
+#: if a deployment ever enables both consumers.
 ENV_NATS_URL = "STT_HUB_NATS_URL"
 ENV_NATS_STREAM = "STT_HUB_NATS_STREAM"
 ENV_NATS_CONSUMER = "STT_HUB_NATS_CONSUMER"
@@ -152,9 +159,19 @@ ENV_NATS_ACK_WAIT_SECONDS = "STT_HUB_NATS_ACK_WAIT_SECONDS"
 ENV_NATS_NAK_DELAY_SECONDS = "STT_HUB_NATS_NAK_DELAY_SECONDS"
 ENV_NATS_PUBLISH_TIMEOUT_SECONDS = "STT_HUB_NATS_PUBLISH_TIMEOUT_SECONDS"
 ENV_NATS_CONNECT_TIMEOUT_SECONDS = "STT_HUB_NATS_CONNECT_TIMEOUT_SECONDS"
+#: Client-level reconnect bounds (J3 declaration closed by J5): how many times
+#: the nats client reconnects on its own and how long it waits between tries.
+#: The publisher's on-demand reconnect is a second layer, so these bound the
+#: client, not the recovery story.
+ENV_NATS_MAX_RECONNECT_ATTEMPTS = "STT_HUB_NATS_MAX_RECONNECT_ATTEMPTS"
+ENV_NATS_RECONNECT_TIME_WAIT_SECONDS = "STT_HUB_NATS_RECONNECT_TIME_WAIT_SECONDS"
 ENV_COMMAND_MAX_BYTES = "STT_HUB_COMMAND_MAX_BYTES"
 ENV_OUTBOX_MAX_PENDING = "STT_HUB_OUTBOX_MAX_PENDING"
 ENV_JS_PUBLISHER_ENABLED = "STT_HUB_JS_PUBLISHER_ENABLED"
+#: J5: the production publisher pass cadence. One bounded poll of the
+#: ``kind='command'`` outbox, not a delivery schedule - the broker still owns
+#: redelivery, and the publisher claims nothing while it is draining.
+ENV_PUBLISH_INTERVAL_SECONDS = "STT_HUB_PUBLISH_INTERVAL_SECONDS"
 
 # --------------------------------------------------------------------------- #
 # J4: internal Worker HTTP v1 (Server side of the protocol)
@@ -185,6 +202,11 @@ ENV_MAX_RESULT_ARTIFACT_BYTES = "STT_HUB_MAX_RESULT_ARTIFACT_BYTES"
 ENV_WORKER_STALE_SECONDS = "STT_HUB_WORKER_STALE_SECONDS"
 #: Lifetime of one short-lived source authorization (protocol-v1 section 7).
 ENV_SOURCE_GRANT_TTL_SECONDS = "STT_HUB_SOURCE_GRANT_TTL_SECONDS"
+#: J5: signing secret for the short-lived source-content grant. Optional: when
+#: unset the Worker token is used, and when neither is configured the Server
+#: issues no grant and the internal source route answers ``source_unavailable``
+#: (fail closed - it never serves bytes it cannot authorize).
+ENV_SOURCE_GRANT_SECRET = "STT_HUB_SOURCE_GRANT_SECRET"
 
 #: Not in the PRD section 9 list. WP3 part 2 requires "presigned passthrough by
 #: default, controlled relay as the fallback" but the PRD names no switch for it;
@@ -287,8 +309,18 @@ DEFAULT_NATS_NAK_DELAY_SECONDS = 5.0
 #: backlog bound the J5 create path consults.
 DEFAULT_NATS_PUBLISH_TIMEOUT_SECONDS = 5.0
 DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS = 5.0
+#: Client-level reconnect bounds. These are the values the J3 transport shipped
+#: with as literals; J5 declares them so a deployment can state them and
+#: ``.env.example`` can name the real numbers.
+DEFAULT_NATS_MAX_RECONNECT_ATTEMPTS = 5
+DEFAULT_NATS_RECONNECT_TIME_WAIT_SECONDS = 0.5
 DEFAULT_COMMAND_MAX_BYTES = 4096
 DEFAULT_OUTBOX_MAX_PENDING = 10_000
+#: Seconds between two publish passes in the production Server process. Small
+#: enough that a freshly created Job reaches the broker promptly, large enough
+#: that an idle process is not a busy loop. It bounds *publisher latency*, never
+#: delivery: a pass that finds nothing to publish costs one indexed read.
+DEFAULT_PUBLISH_INTERVAL_SECONDS = 0.5
 
 # --------------------------------------------------------------------------- #
 # J4 defaults: internal Worker HTTP v1
@@ -662,15 +694,22 @@ class Settings:
     nats_nak_delay_seconds: float = DEFAULT_NATS_NAK_DELAY_SECONDS
     nats_publish_timeout_seconds: float = DEFAULT_NATS_PUBLISH_TIMEOUT_SECONDS
     nats_connect_timeout_seconds: float = DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS
+    nats_max_reconnect_attempts: int = DEFAULT_NATS_MAX_RECONNECT_ATTEMPTS
+    nats_reconnect_time_wait_seconds: float = DEFAULT_NATS_RECONNECT_TIME_WAIT_SECONDS
     nats_command_max_bytes: int = DEFAULT_COMMAND_MAX_BYTES
     nats_outbox_max_pending: int = DEFAULT_OUTBOX_MAX_PENDING
-    #: The single switch for the new outbox publisher. Default ``false``: J3
-    #: introduces the transport and activates nothing (H1). Enabling it while the
-    #: legacy dispatcher still runs is refused by
+    #: Seconds between two publish passes (J5). See the module default.
+    nats_publish_interval_seconds: float = DEFAULT_PUBLISH_INTERVAL_SECONDS
+    #: The single switch for the new outbox publisher. Default ``true`` (J5):
+    #: the production entrypoint must have a consumer for the ``kind='command'``
+    #: rows the public create paths write. ``false`` is the explicit
+    #: read-only/rollback posture (accept work, publish nothing) and the
+    #: entrypoint then refuses to serve as a production worker. Enabling it while
+    #: the legacy dispatcher also runs is refused by
     #: ``stt_hub.server.jetstream.assert_single_active_consumer``.
-    nats_publisher_enabled: bool = False
+    nats_publisher_enabled: bool = True
 
-    # -- J4: internal Worker HTTP v1 (mounted; the publisher stays off) ------ #
+    # -- J4: internal Worker HTTP v1 (mounted; J5 runs the publisher) -------- #
     #: The one Worker identity ``/internal/v1`` accepts (single Worker,
     #: ADR-0002). Client/operator credentials never match it, and the Worker
     #: credential never matches a client.
@@ -683,6 +722,9 @@ class Settings:
     max_result_artifact_bytes: int = DEFAULT_MAX_RESULT_ARTIFACT_BYTES
     worker_stale_seconds: float = DEFAULT_WORKER_STALE_SECONDS
     source_grant_ttl_seconds: float = DEFAULT_SOURCE_GRANT_TTL_SECONDS
+    #: Source-grant signing secret (J5). ``None`` falls back to the Worker token
+    #: in :meth:`SourceGrantIssuer.from_settings`; no secret at all = no grant.
+    source_grant_secret: str | None = field(default=None, repr=False)
 
     # -- construction ------------------------------------------------------- #
 
@@ -839,10 +881,12 @@ class Settings:
                 env, ENV_SOURCE_TIMEOUT_SECONDS, default=DEFAULT_SOURCE_TIMEOUT_SECONDS
             ),
             openai_sync_enabled=_flag(env, ENV_OPENAI_SYNC_ENABLED, default=False),
-            # -- J3 JetStream transport (declared, not activated) ----------- #
+            # -- J3/J5 JetStream transport (the production consumer) -------- #
             # No default URL: an unconfigured deployment has no broker, and
             # inventing ``nats://localhost`` would aim traffic at whatever
-            # happens to listen there.
+            # happens to listen there. The publisher switch defaults to true, so
+            # a deployment without a URL must either set one or set the switch
+            # to false explicitly (the entrypoint refuses the former silently).
             nats_url=_optional(env, ENV_NATS_URL),
             nats_stream=_optional(env, ENV_NATS_STREAM) or "STT_TASKS",
             nats_consumer=_optional(env, ENV_NATS_CONSUMER) or "stt-worker",
@@ -880,13 +924,26 @@ class Settings:
                 ENV_NATS_CONNECT_TIMEOUT_SECONDS,
                 default=DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS,
             ),
+            nats_max_reconnect_attempts=_positive_int(
+                env,
+                ENV_NATS_MAX_RECONNECT_ATTEMPTS,
+                default=DEFAULT_NATS_MAX_RECONNECT_ATTEMPTS,
+            ),
+            nats_reconnect_time_wait_seconds=_positive_float(
+                env,
+                ENV_NATS_RECONNECT_TIME_WAIT_SECONDS,
+                default=DEFAULT_NATS_RECONNECT_TIME_WAIT_SECONDS,
+            ),
             nats_command_max_bytes=_positive_int(
                 env, ENV_COMMAND_MAX_BYTES, default=DEFAULT_COMMAND_MAX_BYTES
             ),
             nats_outbox_max_pending=_positive_int(
                 env, ENV_OUTBOX_MAX_PENDING, default=DEFAULT_OUTBOX_MAX_PENDING
             ),
-            nats_publisher_enabled=_flag(env, ENV_JS_PUBLISHER_ENABLED, default=False),
+            nats_publish_interval_seconds=_positive_float(
+                env, ENV_PUBLISH_INTERVAL_SECONDS, default=DEFAULT_PUBLISH_INTERVAL_SECONDS
+            ),
+            nats_publisher_enabled=_flag(env, ENV_JS_PUBLISHER_ENABLED, default=True),
             # -- J4 internal Worker HTTP v1 (mounted; nothing activated) ---- #
             worker_id=_optional(env, ENV_WORKER_ID) or "w1",
             worker_token=_optional_secret(env, ENV_WORKER_TOKEN),
@@ -907,6 +964,7 @@ class Settings:
             source_grant_ttl_seconds=_positive_float(
                 env, ENV_SOURCE_GRANT_TTL_SECONDS, default=DEFAULT_SOURCE_GRANT_TTL_SECONDS
             ),
+            source_grant_secret=_optional_secret(env, ENV_SOURCE_GRANT_SECRET),
         )
 
     # -- derived paths ------------------------------------------------------ #

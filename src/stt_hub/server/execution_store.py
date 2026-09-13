@@ -31,10 +31,10 @@ expiry, no takeover-by-timeout, no second/retry/delay queue, no DLQ, no
 scheduler and no background scanner. Nothing in this module creates an attempt
 on a timer; a new attempt only ever answers an authenticated ``begin``.
 
-Not wired to production in J2 (risk **H1**): the public create path keeps
-writing ``kind='submit'`` and the legacy dispatcher stays the only production
-outbox consumer until the J5 atomic cutover. :func:`accept_command` exists for
-the internal/test surface only and is not called from ``intake.py``/``app.py``.
+Wired to production by the J5 atomic cutover: :func:`accept_command` is what
+every public create path calls, writing the Job, its command and its
+``kind='command'`` publish intent in one transaction. The legacy ``submit`` kind
+is no longer produced (only historical rows remain, never consumed).
 """
 
 from __future__ import annotations
@@ -55,6 +55,7 @@ from stt_hub.contracts import (
     canonical_json,
     validate_canonical_result,
 )
+from stt_hub.result_normalizer import render_srt, render_txt
 from stt_hub.server import db as store
 
 __all__ = [
@@ -109,6 +110,12 @@ __all__ = [
     "command_payload_json",
     "record_worker_observation",
     "get_worker_observation",
+    "require_committed_artifact_for_completion",
+    "require_canonical_result",
+    "read_job_progress",
+    "read_job_progress_map",
+    "job_progress_plane",
+    "is_new_execution_plane",
     "MAX_RESULT_ARTIFACT_BYTES",
 ]
 
@@ -484,12 +491,35 @@ def _result_key(job_id: str, artifact_id: str) -> str:
     return f"results/{job_id}/{artifact_id}.json"
 
 
-def _file_locator_json(relative_key: str) -> str:
-    """The Server-owned ``{"kind": "file", "key": ...}`` locator document."""
-    return canonical_json({"kind": "file", "key": relative_key})
+def _file_locator_json(
+    relative_key: str, artifacts: Mapping[str, str] | None = None
+) -> str:
+    """The Server-owned ``{"kind": "file", "key": ...}`` locator document.
+
+    ``kind``/``key`` are the *store's* addressing of the canonical result bytes
+    (``ResultFileStore.locator_key``/``path_for``). ``artifacts`` is the public
+    ``artifact`` block (``json``/``txt``/``srt`` -> relative keys) that
+    ``server.app`` renders and serves; it is written into the same document so
+    the job's ``result_locator_json`` has exactly one authority for both
+    readers - the store and the public artifact routes.
+    """
+    document: dict[str, Any] = {"kind": "file", "key": relative_key}
+    if artifacts is not None:
+        document["artifacts"] = dict(artifacts)
+    return canonical_json(document)
 
 
-def result_locator_json(job_id: str, artifact_id: str) -> str:
+#: The two derived artifacts a canonical result always publishes, plus the
+#: optional ``srt`` (public-compat-table section 8: "only advertise artifacts
+#: that really exist").
+RESULT_JSON_FILENAME = "result.json"
+RESULT_TXT_FILENAME = "result.txt"
+RESULT_SRT_FILENAME = "result.srt"
+
+
+def result_locator_json(
+    job_id: str, artifact_id: str, artifacts: Mapping[str, str] | None = None
+) -> str:
     """Locator document for a result artifact uploaded for ``job_id``.
 
     ``artifact_id`` is validated against the frozen ``art_`` + 32 hex shape
@@ -502,7 +532,31 @@ def result_locator_json(job_id: str, artifact_id: str) -> str:
         raise store.InvalidInputError(f"bad job id: {job_id!r}")
     if not _ID_RE.match(artifact_id or "") or not artifact_id.startswith("art_"):
         raise store.InvalidInputError(f"bad artifact id: {artifact_id!r}")
-    return _file_locator_json(_result_key(job_id, artifact_id))
+    return _file_locator_json(_result_key(job_id, artifact_id), artifacts)
+
+
+def _write_atomic_bytes(directory: Path, name: str, payload: bytes) -> Path:
+    """Write ``payload`` to ``directory/name`` through temp -> fsync -> rename.
+
+    The same crash-safety rule the canonical result file follows: a reader sees
+    either the previous file or the whole new one, never a half-written
+    rendering. The containing directory is fsynced so the rename itself is
+    durable.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / name
+    tmp = target.with_name(target.name + f".tmp-{uuid.uuid4().hex[:12]}")
+    with open(tmp, "wb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, target)
+    handle_dir = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(handle_dir)
+    finally:
+        os.close(handle_dir)
+    return target
 
 
 class ResultFileStore:
@@ -523,6 +577,23 @@ class ResultFileStore:
 
     def locator_json(self, relative_key: str) -> str:
         return _file_locator_json(relative_key)
+
+    def locator_json_for(self, job_id: str, artifact_id: str) -> str:
+        """Locator document for the result artifact ``artifact_id`` of a Job."""
+        return _file_locator_json(_result_key(job_id, artifact_id))
+
+    def with_artifacts(self, staged: _Staged, artifacts: Mapping[str, str]) -> _Staged:
+        """``staged`` with its locator document carrying the derived artifacts."""
+        return _Staged(
+            artifact_id=staged.artifact_id,
+            job_id=staged.job_id,
+            locator_json=_file_locator_json(
+                self._relative_key(staged.path), artifacts
+            ),
+            path=staged.path,
+            sha256=staged.sha256,
+            size_bytes=staged.size_bytes,
+        )
 
     @staticmethod
     def locator_key(locator_json: str) -> str:
@@ -547,7 +618,14 @@ class ResultFileStore:
 
     # -- staging ------------------------------------------------------------ #
 
-    def stage(self, job_id: str, data: bytes, *, artifact_id: str | None = None) -> _Staged:
+    def stage(
+        self,
+        job_id: str,
+        data: bytes,
+        *,
+        artifact_id: str | None = None,
+        artifacts: Mapping[str, str] | None = None,
+    ) -> _Staged:
         """Write ``data`` for ``job_id`` durably and return the staged facts.
 
         Steps, in this order and never another: temp file in the destination
@@ -555,6 +633,11 @@ class ResultFileStore:
         ``fsync`` of the containing directory. The function returns only after
         the bytes are on disk at their final locator, which is what lets the
         caller's short database transaction be the *second* half of the commit.
+
+        ``artifacts`` is the optional public artifact block to embed in the
+        locator document (see :func:`_file_locator_json`); the derived ``txt``
+        and optional ``srt`` files themselves are written by
+        :meth:`write_derived_artifacts` before the database transaction starts.
         """
         if not isinstance(data, (bytes, bytearray)):
             raise store.InvalidInputError("result payload must be bytes")
@@ -577,11 +660,47 @@ class ResultFileStore:
         return _Staged(
             artifact_id=path.stem,
             job_id=job_id,
-            locator_json=self.locator_json(key),
+            locator_json=_file_locator_json(key, artifacts),
             path=path,
             sha256=digest,
             size_bytes=len(data),
         )
+
+    def write_derived_artifacts(self, staged: _Staged) -> dict[str, str]:
+        """Write the ``txt`` (and optional ``srt``) siblings of a staged result.
+
+        The canonical bytes are the frozen ``result.json`` document; ``txt`` and
+        ``srt`` are *derived* renderings of the **same** document, produced by
+        the same pure renderers the legacy normalizer uses
+        (``result_normalizer.render_txt``/``render_srt``). They live next to the
+        canonical file, under fixed names, so the artifact id of the canonical
+        document is unchanged (J4-R1-L1) while the public artifact routes have
+        real files to serve.
+
+        Returns the ``{artifact: relative_key}`` block to embed in the locator.
+        A result with no segment carrying both endpoints simply has no ``srt``
+        key - the route then answers an honest 404 instead of fabricated content
+        (public-compat-table section 8).
+        """
+        canonical = json.loads(staged.path.read_bytes().decode("utf-8"))
+        if not isinstance(canonical, dict):  # pragma: no cover - store wrote it
+            raise store.InvalidInputError("staged result is not a JSON object")
+        directory = staged.path.parent
+        prefix = staged.path.stem
+        artifacts: dict[str, str] = {"json": self._relative_key(staged.path)}
+        txt_name = f"{prefix}.txt"
+        _write_atomic_bytes(directory, txt_name, render_txt(canonical).encode("utf-8"))
+        artifacts["txt"] = self._relative_key(directory / txt_name)
+        srt_body, timed, _skipped = render_srt(canonical)
+        if timed > 0:
+            srt_name = f"{prefix}.srt"
+            _write_atomic_bytes(directory, srt_name, srt_body.encode("utf-8"))
+            artifacts["srt"] = self._relative_key(directory / srt_name)
+        return artifacts
+
+    def _relative_key(self, path: Path) -> str:
+        """``path`` as a POSIX relative key under this store's root."""
+        return path.resolve().relative_to(self.root).as_posix()
 
     def abandon(self, staged: _Staged) -> None:
         """Remove an uncommitted temp/target file (staging failed mid-way)."""
@@ -654,10 +773,9 @@ def accept_command(
     it raises after that insert to prove the three writes share one transaction.
     It is not a production seam and has no effect unless explicitly passed.
 
-    **J2 boundary (H1)**: this function is the internal store entry point. The
-    public create path is still ``Database.create_job`` writing
-    ``kind='submit'``; wiring this one into ``intake.py``/``app.py`` is the J5
-    atomic cutover, not this package.
+    This is the store entry point the J5 public create paths call for every
+    channel (upload/url/garage); ``Database.create_job`` remains only for the
+    legacy facade surface used by the isolated compatibility tests.
     """
     _require_text(client_id, "client_id")
     _require_text(model, "model")
@@ -860,6 +978,116 @@ def _active_attempt(connection: sqlite3.Connection, command_id: str) -> dict[str
         "SELECT * FROM attempts WHERE command_id=? AND state='active'",
         (command_id,),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Public progress read path (J5, public-compat-table section 6.2)
+# --------------------------------------------------------------------------- #
+
+#: Job-document progress on the **new execution plane**. ``jobs.progress`` is a
+#: legacy projection column (``NOT NULL DEFAULT 0``), so it cannot express
+#: "unknown" for a Job created by this plane. The authority is
+#: ``attempts.reported_progress`` (nullable; ``NULL`` means the Worker has not
+#: reported anything), which is what this read path resolves.
+_EXECUTION_PLANE = "execution"
+_LEGACY_PLANE = "legacy"
+
+
+def job_progress_plane(connection: sqlite3.Connection, job_id: str) -> str:
+    """``"execution"`` when the Job has an ``execution_commands`` row, else ``"legacy"``.
+
+    The discriminators are **row-level facts**, not a code constant, an id
+    prefix or a timestamp (CB-OPEN-01/03, public-compat-table section 6.2):
+    every Job created by the new public create path has exactly one command row
+    (``execution_commands_job`` is a unique index), and a Job migrated in from
+    the old facade has none - because 003/004 contain no data migration.
+    """
+    row = connection.execute(
+        "SELECT 1 FROM execution_commands WHERE job_id=?", (job_id,)
+    ).fetchone()
+    return _EXECUTION_PLANE if row is not None else _LEGACY_PLANE
+
+
+def _progress_for_job(connection: sqlite3.Connection, row: Mapping[str, Any]) -> float | None:
+    """The public ``progress`` value for one Job row, or ``None`` for unknown.
+
+    Resolution order is fixed by public-compat-table section 6.2:
+
+    * new-plane Job -> the most recent attempt's ``reported_progress``
+      (``NULL`` = never reported = unknown -> ``None``);
+    * legacy Job -> its historical ``jobs.progress`` value (read-only).
+
+    A real ``0.0`` is preserved as ``0.0``; it is never conflated with unknown.
+    """
+    job_id = row.get("id")
+    if not isinstance(job_id, str) or not job_id:
+        return _legacy_progress(row)
+    if job_progress_plane(connection, job_id) == _EXECUTION_PLANE:
+        attempt = connection.execute(
+            "SELECT reported_progress FROM attempts WHERE job_id=?"
+            " ORDER BY created_at DESC, id DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        if attempt is None or attempt["reported_progress"] is None:
+            return None
+        return float(attempt["reported_progress"])
+    return _legacy_progress(row)
+
+
+def _legacy_progress(row: Mapping[str, Any]) -> float | None:
+    """The historical ``jobs.progress`` value, or ``None`` when unreadable."""
+    raw = row.get("progress")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):  # pragma: no cover - the column is REAL
+        return None
+
+
+def read_job_progress(database: store.Database, job_id: str) -> float | None:
+    """Public ``progress`` for one Job id (``None`` = unknown), or ``None``."""
+    def work(connection: sqlite3.Connection) -> float | None:
+        row = store.Database._job_row_or_none(connection, job_id)
+        if row is None:
+            return None
+        return _progress_for_job(connection, row)
+
+    return database._read(work)
+
+
+def read_job_progress_map(
+    database: store.Database, job_ids: Sequence[str]
+) -> dict[str, float | None]:
+    """``{job_id: progress-or-None}`` for a page of Jobs, in one lock hold.
+
+    The list route renders a page of Job documents; resolving each row with its
+    own locked read would take the store lock once per Job. This batch resolves
+    the same row-level decision for every id inside one short read - no file or
+    network I/O, and no second writer.
+    """
+    ids = [job_id for job_id in job_ids if isinstance(job_id, str) and job_id]
+    if not ids:
+        return {}
+
+    def work(connection: sqlite3.Connection) -> dict[str, float | None]:
+        resolved: dict[str, float | None] = {}
+        for job_id in ids:
+            row = store.Database._job_row_or_none(connection, job_id)
+            if row is None:  # pragma: no cover - ids came from committed rows
+                continue
+            resolved[job_id] = _progress_for_job(connection, row)
+        return resolved
+
+    return database._read(work)
+
+
+def is_new_execution_plane(database: store.Database, job_id: str) -> bool:
+    """Whether ``job_id`` is a Job of the new execution plane (has a command)."""
+    def work(connection: sqlite3.Connection) -> bool:
+        return job_progress_plane(connection, job_id) == _EXECUTION_PLANE
+
+    return bool(database._read(work))
 
 
 def is_current_attempt(
@@ -1184,7 +1412,9 @@ def submit_result(
     Consequence: a Job can never be ``completed`` without a committed artifact
     row whose file exists and whose sha256 matches. If the database transaction
     fails after the rename, the file is an orphan with no row - the Job stays
-    ``processing`` and a redelivery re-executes over the same derived locator.
+    ``processing`` and a redelivery produces a new attempt and a new
+    ``artifact_id``/locator (schema-design section 5.2); the orphan is a
+    retention candidate, never the Job's result.
     """
     _require_text(attempt_id, "attempt_id")
     _require_text(result_schema_version, "result_schema_version")
@@ -1211,6 +1441,14 @@ def submit_result(
         if early is not None:
             return early
         staged = file_store.stage(job_id, data)
+        # The public artifact block is part of the SAME durable result: the
+        # derived txt/srt files are written and fsynced here, before the short
+        # database transaction, and the committed locator names them so
+        # ``/result`` and ``/artifact/*`` cannot advertise a file that is not
+        # there (public-compat-table section 8).
+        staged = file_store.with_artifacts(
+            staged, file_store.write_derived_artifacts(staged)
+        )
     else:
         locator = _require_text(staged_locator_json, "staged_locator_json")
         digest = _require_sha256(sha256)
@@ -1229,13 +1467,20 @@ def submit_result(
                 "size_bytes does not match the uploaded result bytes"
             )
         _require_canonical_result_bytes(uploaded)
+        artifact_id = file_store.path_for(locator).stem
         staged = _Staged(
-            artifact_id=new_artifact_id(),
+            artifact_id=artifact_id,
             job_id=job_id,
             locator_json=locator,
             path=file_store.path_for(locator),
             sha256=digest,
             size_bytes=size_bytes,
+        )
+        # J4-R1-L1: the committed artifact id is the id ``result-artifact``
+        # answered with (the file name), and the derived artifacts are written
+        # for that same id before the commit.
+        staged = file_store.with_artifacts(
+            staged, file_store.write_derived_artifacts(staged)
         )
 
     def work(connection: sqlite3.Connection) -> ResultOutcome:
@@ -1290,6 +1535,9 @@ def stage_result_upload(
     # ``complete`` would have to accept unchecked.
     _require_canonical_result_bytes(payload)
     staged = file_store.stage(permission.job_id, payload)
+    staged = file_store.with_artifacts(
+        staged, file_store.write_derived_artifacts(staged)
+    )
     return ResultOutcome(
         "staged",
         permission.job_id,

@@ -233,13 +233,23 @@ def post_openai(
 
 
 def complete_job(app, settings: Settings, job_id: str) -> None:
-    """Drive one job through the real dispatcher to ``completed`` with artifacts.
+    """Drive one job through the **legacy** dispatcher to ``completed``.
+
+    Explicitly isolated compatibility coverage (J5): the public create route now
+    writes the new-plane command, so this helper first rewrites the Job into the
+    pre-cutover ``kind='submit'`` shape (``tests/legacy_compat.py``) and then
+    drives the legacy dispatcher/reconciler. That keeps the M1 artifact-routing
+    regression net alive over the short-term rollback asset without pretending
+    the new plane runs through Nyralei.
 
     Uses ``Dispatcher.run_once`` with an explicit ``now`` rather than sleeping:
     the reconcile deadline is a stored epoch, so the honest way to reach it is to
     choose the time the code sees.
     """
+    from legacy_compat import downgrade_to_legacy_submit
+
     database = app.state.database
+    downgrade_to_legacy_submit(database, job_id)
     dispatcher = app.state.deps.dispatcher
     assert dispatcher is not None, "the app must have a dispatcher for a configured upstream"
     # The job is `queued` with an outbox command after the 202; one pass submits
@@ -725,7 +735,9 @@ def test_the_openai_entry_point_is_always_asynchronous(
     body = response.json()
     assert body["object"] == "transcription"
     assert body["status"] == "queued"
-    assert body["progress"] == 0.0
+    # J5: no observation has arrived yet, so the honest answer is null - the
+    # OpenAI-compatible create path shares the canonical progress read path.
+    assert body["progress"] is None
     assert "segments" not in body, "the create response is a Job, not a transcript"
     assert stub.submit_calls == 0
 
@@ -1066,6 +1078,12 @@ def test_a_completed_job_without_a_locator_is_500(
 ) -> None:
     """``completed`` with no canonical JSON is an internal inconsistency."""
     job = post_openai(client, auth).json()
+    # J5 isolation: a Job with an execution command may only reach ``completed``
+    # through the result commit (J2-R1-01). To model the legacy inconsistency this
+    # test is about, drop the Job back to the legacy plane first.
+    from legacy_compat import downgrade_to_legacy_submit
+
+    downgrade_to_legacy_submit(app.state.database, job["id"])
     app.state.database.set_status(job["id"], "submitting")
     app.state.database.set_status(job["id"], "processing")
     app.state.database.set_status(job["id"], "completed")
@@ -1188,6 +1206,10 @@ def test_the_refusal_path_logs_nothing_from_the_document(
     job = post_openai(client, auth).json()
 
     database = app.state.database
+    # J5 isolation: the reconciler is the legacy plane's machinery.
+    from legacy_compat import downgrade_to_legacy_submit
+
+    downgrade_to_legacy_submit(database, job["id"])
     dispatcher = app.state.deps.dispatcher
     assert dispatcher is not None
     dispatcher.run_once(now=_now())

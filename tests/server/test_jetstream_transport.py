@@ -839,7 +839,34 @@ def test_the_single_consumer_guard_fails_closed_when_both_would_run():
     ) == "none"
 
 
-def test_the_default_deployment_shape_is_legacy_only(tmp_path: Path):
+def test_the_explicit_read_only_deployment_shape_has_no_consumer(tmp_path: Path):
+    """J5: with the publisher switched **off explicitly**, nothing consumes.
+
+    The J5 cutover made ``true`` the default, so this shape is no longer "the
+    default deployment": it is the deliberate read-only/rollback posture. The
+    entrypoint still refuses to present it as a healthy production worker
+    (``require_publisher`` gates ``/readyz``), but the configuration itself is
+    valid and ``jetstream_config`` still refuses to invent a broker URL.
+    """
+    settings = config_module.Settings.from_env(
+        {
+            "STT_HUB_SINGLE_PROCESS": "true",
+            "STT_HUB_CLIENT_TOKEN": "placeholder-token",
+            "STT_HUB_DB": str(tmp_path / "stt.sqlite3"),
+            "STT_HUB_STORAGE": str(tmp_path / "storage"),
+            "STT_HUB_NYRALEI_BASE_URL": "http://nyralei.example.invalid",
+            "STT_HUB_JS_PUBLISHER_ENABLED": "false",
+        }
+    )
+    assert settings.nats_publisher_enabled is False
+    assert settings.nats_url is None
+    assert js.active_outbox_consumer(settings, legacy_dispatcher_active=True) == js.LEGACY_OUTBOX_CONSUMER
+    with pytest.raises(js.TransportConfigError):
+        settings.jetstream_config()
+
+
+def test_the_j5_default_is_the_publisher_on(tmp_path: Path):
+    """J5 default change: an unset switch means "the publisher is the consumer"."""
     settings = config_module.Settings.from_env(
         {
             "STT_HUB_SINGLE_PROCESS": "true",
@@ -849,11 +876,10 @@ def test_the_default_deployment_shape_is_legacy_only(tmp_path: Path):
             "STT_HUB_NYRALEI_BASE_URL": "http://nyralei.example.invalid",
         }
     )
-    assert settings.nats_publisher_enabled is False
-    assert settings.nats_url is None
-    assert js.active_outbox_consumer(settings, legacy_dispatcher_active=True) == js.LEGACY_OUTBOX_CONSUMER
-    with pytest.raises(js.TransportConfigError):
-        settings.jetstream_config()
+    assert settings.nats_publisher_enabled is True
+    assert js.active_outbox_consumer(settings, legacy_dispatcher_active=False) == (
+        js.JETSTREAM_OUTBOX_CONSUMER
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1078,21 +1104,27 @@ def test_transport_operations_before_connect_are_refused():
 # --------------------------------------------------------------------------- #
 
 
-def test_no_production_module_activates_the_jetstream_publisher():
-    """J3 introduces the transport; it must not wire itself in anywhere.
+def test_the_jetstream_publisher_is_activated_by_the_j5_target_path_only():
+    """J5 re-scope: the publisher **is** the target consumer, and only there.
 
-    The start-up and public paths (``asgi.py``/``intake.py``/``app.py``) and the
-    legacy consumer (``outbox.py``/``dispatcher.py``) must not mention the new
-    publisher, its switch, or the command accept path. J5 is the atomic cutover
-    that changes this, and this test is what makes the boundary falsifiable.
+    J3's version of this test asserted the pre-cutover shape: no production
+    module might mention the transport at all. J5 is the atomic cutover that
+    changes that, so the assertion is re-scoped to the post-cutover facts:
+
+    * the entrypoint (``asgi.py``) activates the publisher **through settings**
+      and asks for the legacy dispatcher to be off;
+    * the command publisher is constructed and run by ``server/app.py`` (the
+      process's one outbox consumer), which is the only production module allowed
+      to name the transport;
+    * the legacy consumer modules (``outbox.py``/``dispatcher.py``/
+      ``reconciler.py``) and the public intake module stay free of it, so the
+      two consumers cannot be wired together by accident.
     """
     watched = [
-        SRC_ROOT / "asgi.py",
-        SRC_ROOT / "server" / "intake.py",
-        SRC_ROOT / "server" / "app.py",
         SRC_ROOT / "server" / "outbox.py",
         SRC_ROOT / "dispatcher.py",
         SRC_ROOT / "reconciler.py",
+        SRC_ROOT / "server" / "intake.py",
     ]
     forbidden = (
         "CommandPublisher",
@@ -1101,7 +1133,6 @@ def test_no_production_module_activates_the_jetstream_publisher():
         "ExhaustionMonitor",
         "nats_publisher_enabled",
         "STT_HUB_JS_PUBLISHER_ENABLED",
-        "nats_url",
         "jetstream",
     )
     for path in watched:
@@ -1109,9 +1140,32 @@ def test_no_production_module_activates_the_jetstream_publisher():
         for token in forbidden:
             assert token not in text, f"{path.name} references {token!r}"
 
+    # The entrypoint's only lever is the setting; it never imports the transport
+    # and never requests the legacy dispatcher.
+    asgi = (SRC_ROOT / "asgi.py").read_text(encoding="utf-8")
+    assert "nats_publisher_enabled" in asgi
+    assert "run_dispatcher=False" in asgi
+    for token in ("CommandPublisher", "NatsTaskTransport", "TaskConsumer", "jetstream"):
+        assert token not in asgi, f"asgi.py references {token!r}"
 
-def test_the_jetstream_switch_defaults_to_off_everywhere():
-    """The env default keeps the publisher unreachable unless asked for."""
+    # The application module is where the publisher is built and run.
+    app_source = (SRC_ROOT / "server" / "app.py").read_text(encoding="utf-8")
+    assert "CommandPublisher" in app_source
+    assert "NatsTaskTransport" in app_source
+    assert "run_publisher" in app_source
+
+
+def test_the_jetstream_switch_defaults_to_the_publisher_after_j5():
+    """J5: the default is the target consumer; off is the explicit posture.
+
+    A default of ``false`` after the cutover would mean a production entrypoint
+    with no outbox consumer at all (public create writes ``kind='command'``), so
+    the default is asserted positively and the entrypoint's fail-closed
+    behaviour is asserted in ``tests/deploy/test_entrypoint.py``.
+    """
     text = (SRC_ROOT / "config.py").read_text(encoding="utf-8")
-    assert "nats_publisher_enabled=_flag(env, ENV_JS_PUBLISHER_ENABLED, default=False)" in text
-    assert "nats_publisher_enabled: bool = False" in text
+    assert "nats_publisher_enabled=_flag(env, ENV_JS_PUBLISHER_ENABLED, default=True)" in text
+    assert "nats_publisher_enabled: bool = True" in text
+    asgi = (SRC_ROOT / "asgi.py").read_text(encoding="utf-8")
+    assert "require_publisher=True" in asgi
+    assert "run_publisher=publisher" in asgi

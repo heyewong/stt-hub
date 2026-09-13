@@ -85,6 +85,12 @@ class BackendRequest:
     model: str
     language: str | None
     source: Mapping[str, Any] | None
+    #: The media bytes the Worker fetched through the short-lived source
+    #: authorization, when the caller supplied a fetcher (J5). ``None`` means the
+    #: backend did not ask for the media (``requires_source`` is false) or the
+    #: fetch was not routed through this Worker; a backend that needs the bytes
+    #: must treat ``None`` as "no media", never as an empty file.
+    media: bytes | None = None
     required_capabilities: tuple[str, ...] = ()
     diarize: bool = False
     word_timestamps: bool = False
