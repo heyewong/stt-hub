@@ -111,24 +111,37 @@ def fingerprint(monitor_url: str | None) -> dict[str, Any]:
 
 
 def _jetstream_summary(document: dict[str, Any]) -> dict[str, Any]:
+    """Reduce the broker's ``/jsz?streams=1&consumers=1`` document to counters.
+
+    The monitoring endpoint is not a stable schema: with the detail flags on,
+    the top-level ``streams`` is a *count* and the array of stream documents is
+    ``stream_detail``; without them it is the other way round. Both shapes are
+    accepted, because a fingerprint tool that raises on a monitoring-format
+    change is worse than one that reports fewer fields.
+    """
+    top_streams = document.get("streams")
+    stream_list = document.get("stream_detail")
+    if not isinstance(stream_list, list):
+        stream_list = top_streams if isinstance(top_streams, list) else []
+
     summary: dict[str, Any] = {
-        "streams": len(document.get("streams") or []),
+        "stream_count": len(stream_list) if stream_list else top_streams,
         "messages": document.get("messages"),
         "bytes": document.get("bytes"),
         "consumers": document.get("consumers"),
     }
-    for stream in document.get("streams") or []:
+    for stream in stream_list:
         if not isinstance(stream, dict):
             continue
         state = stream.get("state") or {}
         summary.setdefault("stream_detail", []).append(
             {
                 "name": stream.get("name"),
-                "messages": state.get("messages"),
-                "bytes": state.get("bytes"),
-                "consumer_count": state.get("consumer_count"),
-                "first_seq": state.get("first_seq"),
-                "last_seq": state.get("last_seq"),
+                "messages": state.get("messages", stream.get("messages")),
+                "bytes": state.get("bytes", stream.get("bytes")),
+                "consumer_count": state.get("consumer_count", stream.get("consumer_count")),
+                "first_seq": state.get("first_seq", stream.get("first_seq")),
+                "last_seq": state.get("last_seq", stream.get("last_seq")),
             }
         )
         for consumer in stream.get("consumer_detail") or []:
