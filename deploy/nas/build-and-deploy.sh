@@ -607,6 +607,32 @@ REMOTE
 }
 
 # --------------------------------------------------------------------------- #
+# fingerprint
+#
+# One durable-state fingerprint: jobs/outbox/commands/attempts counts by state,
+# SQLite + WAL sizes, stored input/result file counts, and the JetStream stream
+# and durable-consumer counters read from the broker's own monitoring endpoint.
+# Comparing two fingerprints is how "a restart / a SIGTERM / a restore did not
+# lose or duplicate anything" is stated as a fact instead of an assurance.
+# --------------------------------------------------------------------------- #
+cmd_fingerprint() {
+  local label="${1:-fingerprint}"
+  [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || die "label must match [A-Za-z0-9._-]+"
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+set -e
+$DOCKER run --rm --network stt-hub_default -u 10001:10001 \\
+  -v $NAS_ROOT/state:/var/lib/stt-hub:ro \\
+  -v $NAS_ROOT/app/deploy/nas:/smoke:ro \\
+  stt-hub-server:j8 python /smoke/state_fingerprint.py \\
+    --monitor http://nats:8222 --label "$label"
+REMOTE
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
+# --------------------------------------------------------------------------- #
 # harness
 #
 # Starts/stops the `harness` profile's synthetic Worker. This is evidence
@@ -652,6 +678,7 @@ case "${1:-}" in
   verify-endpoints) shift; cmd_verify_endpoints "$@" ;;
   smoke) shift; cmd_smoke "$@" ;;
   resources) shift; cmd_resources "$@" ;;
+  fingerprint) shift; cmd_fingerprint "$@" ;;
   restart) shift; cmd_restart "$@" ;;
   status) shift; cmd_status "$@" ;;
   down) shift; cmd_down "$@" ;;
