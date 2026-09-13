@@ -280,7 +280,13 @@ def test_protocol_doc_defines_the_atomic_consumer_cutover():
 
 
 def test_all_design_docs_agree_on_the_consumer_cutover():
-    """J1-R2-01: the cutover is J5-atomic in every document, with no stale J3 text."""
+    """J1-R2-01: the cutover is J5-atomic in every document, with no stale J3 text.
+
+    J1-R3-L3: the old right-hand side of the last assertion (`or "J5" in schema`)
+    was a tautology - `schema-design.md` always contains "J5" - so it could never
+    fail. The assertion below is definite instead: the handoff requirement must
+    name the J5 cutover evidence while J3's evidence stays scoped to isolation.
+    """
     docs = {
         "protocol-v1": _program_doc("protocol-v1.md"),
         "public-compat-table": _program_doc("public-compat-table.md"),
@@ -294,9 +300,28 @@ def test_all_design_docs_agree_on_the_consumer_cutover():
     assert "J3 落实" not in schema
     assert "J3 用新 publisher 替换 outbox 消费者" not in schema
     assert "（J3 落实" not in schema
-    # And the J3-removes-legacy handoff text must be gone.
-    assert "J3 证据需证明" not in schema or "J5" in schema
+    # The handoff must split the responsibilities definitely: J3's evidence proves
+    # isolation only, J5's evidence proves the cutover. (The previous
+    # `or "J5" in schema` was a tautology - J1-R3-L3.)
+    assert "J3 的证据需证明隔离测试" in schema
+    assert "J5 的证据需证明切换后" in schema
     assert "只被唯一 publisher 消费" not in docs["public-compat-table"]
+
+
+def test_evidence_records_the_j5_cutover_and_no_j3_consumer_swap():
+    """J1-R3-L3: evidence section 5 is locked too, not only the three design docs.
+
+    The reworked handoff has to be visible in the package evidence as well: the
+    J5 atomic cutover is the recorded decision, and the superseded "J3 removes
+    the legacy dispatcher" instruction must not reappear in the H1 row.
+    """
+    evidence = _program_doc("../evidence/program/j1-2026-09-13.md")
+    handoff = evidence.split("## 5.", 1)[1].split("## 6.", 1)[0]
+    h1 = next(line for line in handoff.splitlines() if line.strip().startswith("| H1 |"))
+    assert "J5 原子切换" in h1, h1
+    assert "不在生产启动路径激活" in h1, h1
+    assert "J3 移除 legacy dispatcher" not in h1, h1
+    assert "J3 removes" not in h1, h1
 
 
 def test_schema_design_persists_the_worker_gpu_observation():

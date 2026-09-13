@@ -262,7 +262,7 @@ Worker **一律 ACK**，不尝试写 canonical 结果、不把 `conflict_result`
 | 获得执行授权 | `execute` | 执行 pipeline |
 | 结果被 durable 接受 | `200 accepted` | **ACK** |
 | 重复 complete 且内容相同 | `200 already_accepted` | **ACK**（跳过 GPU） |
-| complete 内容与已接受结果冲突（**仅在终态优先规则不适用时**，即 Job 非终态） | `409 conflict_result` | **ACK**（command 实际已满足）；对本地该 attempt 记 permanent fail（§9），不重投 |
+| 结果与已接受内容冲突 | `409 conflict_result` | **ACK**（命令实际已满足）；对本地该 attempt 记 permanent fail（§9），不重投 |
 | 非 current attempt | `409 stale_attempt` | 停止提交；见下"stale ACK 规则" |
 | Job 已终态 | `409 terminal_job` | **ACK**；按终态处理 |
 | Worker 凭据缺失/无效 | `401 unauthorized` | 不 ACK；Worker 配置错误，上报运维，不自旋重试 |
@@ -320,7 +320,17 @@ Server 处理顺序（**固定**）：
 | DB commit 后、响应/ACK 前 | Job completed，消息未 ACK | 重投 → `complete` 返回 `already_accepted` → ACK，**不再调用 backend** |
 | DB commit 前进程崩溃但 artifact 部分写 | temp 未 rename | temp 清理；不产生"completed 但无 artifact" |
 
-幂等：同 attempt + 同内容 hash → `already_accepted`；已接受后不同内容 → `conflict_result`。
+幂等：同 attempt + 同内容 hash → `already_accepted`；同 attempt 已被接受后不同内容 →
+`conflict_result`（Worker 一律 ACK，见 §6 终态优先规则）。
+
+**`conflict_result` 与终态优先的收敛（J1-R3-L2）**：canonical 结果被接受与 Job 进入
+`completed` 是同一个事务（§8 第 3 步），所以"同一 attempt 已有已接受结果"在实践中
+**总是**伴随 Job 终态；此后任何迟到写入按 §5 返回 `409 terminal_job`。因此
+`conflict_result` 是可被实现检出、但在正常路径上**不可达**的防御分支（只有当"已接受结果 +
+Job 仍非终态"这一不应存在的库内状态出现时才返回）。两个分支的 Worker 动作**完全一致**：
+**ACK**、不写 canonical、本地记 permanent fail、不重投——所以无论 Server 返回哪一个，
+Worker 行为与 ACK 结果都相同，不存在"该 ACK 却重投"的歧义。
+
 不变量：**绝不出现 `completed` 但 artifact 不存在**；`/result` 读取时校验 hash。
 
 ## 9. 失败分类、重投与 MaxDeliver 处置（C05）

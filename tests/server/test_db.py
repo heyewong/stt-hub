@@ -108,12 +108,66 @@ PRD_M1_001_COLUMNS: dict[str, tuple[str, ...]] = {
 
 PRD_M1_001_INDEXES = {"jobs_idem", "jobs_upstream", "jobs_dispatch"}
 
-#: The complete set of tables a facade database may contain.
-FACADE_TABLES = set(PRD_M1_001_COLUMNS)
+#: The M1-001/002 facade tables (the frozen public Job/outbox surface).
+PRD_M1_001_TABLES = set(PRD_M1_001_COLUMNS)
 
-#: Forbidden execution-plane vocabulary (AGENTS.md / PRD 1.2). A facade database
-#: must never grow a workers table, a lease, a worker id or a second queue/DLQ.
-BANNED_TOKENS = ("workers", "lease_token", "lease_expires_at", "worker_id")
+#: Tables ADR-0002 moved into the Server and J2 lands as migrations 003/004
+#: (``docs/program/schema-design.md`` section 3). Their presence is *required*
+#: now: these read paths are the new execution plane, and asserting they exist is
+#: what keeps the migration from silently regressing.
+EXECUTION_PLANE_TABLES = {
+    "execution_commands",
+    "attempts",
+    "protocol_meta",
+    "worker_observations",
+    "result_artifacts",
+}
+
+#: Every table a facade database may contain: the M1 surface plus the J2
+#: execution plane. Exact-set equality is intentional - a *new* table that is in
+#: neither set still fails the migration review.
+FACADE_TABLES = PRD_M1_001_TABLES | EXECUTION_PLANE_TABLES
+
+#: O1 re-scope (ADR-0002): the execution plane now lives in the Server, so
+#: `worker_observations` (and its `worker_id` observation column) is legitimate
+#: and was removed from this list. What must never appear is a lease, an expiry
+#: or a second queue/DLQ/scheduler - those prohibitions are unchanged and are
+#: asserted against both the live schema and the migration files themselves.
+#: `expires_at` is the generic shape of the forbidden column family; a bare
+#: English word like "deadline" is deliberately NOT banned, because the M1
+#: migration code legitimately uses it as an internal retry-budget name.
+BANNED_TOKENS = (
+    "workers",
+    "lease_token",
+    "lease_expires_at",
+    "expires_at",
+    "dead_letter",
+    "retry_queue",
+    "dlq",
+    "scheduler",
+    "takeover",
+)
+
+#: Files whose DDL must not contain the execution-plane prohibitions.
+MIGRATION_FILES = ("001_facade_core.sql", "002_facade_extensions.sql",
+                   "003_execution_plane_core.sql", "004_observation_and_artifacts.sql")
+
+#: Versions applied by the repository's own migration chain (001+002 are the M1
+#: facade, 003/004 the J2 execution plane). Kept as one constant so a future
+#: migration bumps it in exactly one place instead of many.
+LATEST_MIGRATION_VERSIONS = [1, 2, 3, 4]
+
+
+def migration_sql(filename: str) -> str:
+    """A migration's SQL with ``--`` comment lines removed.
+
+    Comments are allowed to *name* the prohibitions (that is how the design
+    documents them); only executable DDL/statements are scanned.
+    """
+    text = (MIGRATIONS_DIR / filename).read_text(encoding="utf-8")
+    return "\n".join(
+        line for line in text.splitlines() if not line.strip().startswith("--")
+    )
 
 CLIENT_ID = "client-alpha"
 CLIENT_TOKEN_HASH = "0" * 64
@@ -248,12 +302,12 @@ def test_concurrent_first_open_and_migrate_converges(tmp_path):
     errors = [entry for entry in results if entry[0] == "error"]
     assert errors == []
     assert len(results) == threads
-    assert all(entry[2] == [1, 2] for entry in results)
+    assert all(entry[2] == LATEST_MIGRATION_VERSIONS for entry in results)
 
     connection = raw_connect(db_path)
     try:
         applied = connection.execute("SELECT version FROM schema_meta ORDER BY version").fetchall()
-        assert [row["version"] for row in applied] == [1, 2]
+        assert [row["version"] for row in applied] == LATEST_MIGRATION_VERSIONS
         assert table_names(connection) == FACADE_TABLES
         assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     finally:
@@ -280,10 +334,11 @@ def test_open_retries_the_wal_switch_instead_of_failing_locked(tmp_path):
 def test_empty_database_migrates_to_latest_version(tmp_path):
     database = open_db(tmp_path)
     try:
-        assert database.applied_versions() == [1, 2]
-        assert database.schema_version() == 2
+        assert database.applied_versions() == LATEST_MIGRATION_VERSIONS
+        assert database.schema_version() == LATEST_MIGRATION_VERSIONS[-1]
         names = table_names(database.connection)
         assert names == FACADE_TABLES
+        assert PRD_M1_001_TABLES | EXECUTION_PLANE_TABLES == names
     finally:
         database.close()
 
@@ -300,7 +355,7 @@ def test_run_migrations_is_idempotent_and_does_not_touch_schema(tmp_path):
         ]
         assert database.migrate() == []
         assert database.migrate() == []
-        assert database.applied_versions() == [1, 2]
+        assert database.applied_versions() == LATEST_MIGRATION_VERSIONS
         assert schema_snapshot(database.connection) == before_schema
         after_meta = [
             tuple(row)
@@ -312,7 +367,7 @@ def test_run_migrations_is_idempotent_and_does_not_touch_schema(tmp_path):
         # Re-opening the same file also applies nothing.
         reopened = open_db(tmp_path)
         try:
-            assert reopened.applied_versions() == [1, 2]
+            assert reopened.applied_versions() == LATEST_MIGRATION_VERSIONS
             assert schema_snapshot(reopened.connection) == before_schema
         finally:
             reopened.close()
@@ -320,8 +375,14 @@ def test_run_migrations_is_idempotent_and_does_not_touch_schema(tmp_path):
         database.close()
 
 
-def test_existing_001_database_upgrades_to_002(tmp_path):
-    """A job store created at M1-001 accepts 002 without losing rows."""
+def test_existing_001_database_upgrades_through_004_without_losing_rows(tmp_path):
+    """A job store created at M1-001 accepts 002+003+004 without losing rows.
+
+    This is also the "no data migration" check at its narrowest: the legacy
+    non-terminal Job written before the execution plane existed must come through
+    byte-identical, and it must NOT have been handed an `execution_commands` row
+    (a legacy Job is never auto-migrated into the new execution queue).
+    """
     root = migration_dir(
         tmp_path,
         "migrations_v1",
@@ -333,16 +394,46 @@ def test_existing_001_database_upgrades_to_002(tmp_path):
         assert "result_schema_version" not in columns_of(database.connection, "jobs")
         database.ensure_client(CLIENT_ID, CLIENT_TOKEN_HASH)
         job = create_job(database)
+        legacy_row = dict(
+            database.connection.execute("SELECT * FROM jobs WHERE id=?", (job["id"],)).fetchone()
+        )
+        legacy_outbox = [
+            dict(row)
+            for row in database.connection.execute(
+                "SELECT * FROM outbox WHERE job_id=?", (job["id"],)
+            ).fetchall()
+        ]
 
         applied = Database(tmp_path / "upgrade.sqlite3", migrations_dir=MIGRATIONS_DIR)
         try:
-            assert applied.applied_versions() == [1, 2]
-            assert applied.schema_version() == 2
+            assert applied.applied_versions() == LATEST_MIGRATION_VERSIONS
+            assert applied.schema_version() == LATEST_MIGRATION_VERSIONS[-1]
             assert "result_schema_version" in columns_of(applied.connection, "jobs")
             stored = applied.get_job(job["id"])
             assert stored is not None
             assert stored["status"] == "queued"
             assert stored["result_schema_version"] == "1"
+            # The legacy row (and its legacy submit intent) is untouched, apart
+            # from the 002 column which is a declared default addition.
+            assert stored["input_sha256"] == legacy_row["input_sha256"]
+            assert stored["progress"] == legacy_row["progress"] == 0
+            assert stored["dispatch_attempts"] == legacy_row["dispatch_attempts"] == 0
+            assert stored["metadata_json"] == legacy_row["metadata_json"]
+            assert stored["created_at"] == legacy_row["created_at"]
+            upgraded_outbox = [
+                dict(row)
+                for row in applied.connection.execute(
+                    "SELECT * FROM outbox WHERE job_id=?", (job["id"],)
+                ).fetchall()
+            ]
+            for before, after in zip(legacy_outbox, upgraded_outbox):
+                assert after["kind"] == before["kind"] == "submit"
+                assert after["payload_json"] == before["payload_json"]
+                assert after["status"] == before["status"]
+                assert after["command_id"] is None
+            assert applied.connection.execute(
+                "SELECT count(*) FROM execution_commands WHERE job_id=?", (job["id"],)
+            ).fetchone()[0] == 0
         finally:
             applied.close()
     finally:
@@ -489,7 +580,15 @@ def test_split_sql_statements_ignores_semicolons_in_literals_and_comments():
 
 
 def test_jobs_columns_match_prd_m1_001_exactly(tmp_path):
-    """M1-001 columns are exactly the PRD list; 002 adds exactly one column."""
+    """The frozen M1 Job/outbox columns keep their exact shape after 003/004.
+
+    O1 re-scope: the *table set* is no longer M1-only (ADR-0002 moved the
+    execution plane into the Server, so 003/004 legitimately add tables), but the
+    five frozen M1 tables keep every one of their PRD columns, in order, with
+    002's single addition to `jobs`. A new column on `jobs` remains a failure -
+    003/004 add no column to any M1 table except `outbox.command_id`, which is
+    asserted separately with its exact position.
+    """
     database = open_db(tmp_path)
     try:
         connection = database.connection
@@ -498,9 +597,16 @@ def test_jobs_columns_match_prd_m1_001_exactly(tmp_path):
             if table == "jobs":
                 # The only difference 002 is allowed to make.
                 assert actual == (*expected, "result_schema_version"), "column drift in jobs"
+            elif table == "outbox":
+                # 003 appends the publish-intent link; nothing else.
+                assert actual == (*expected, "command_id"), "column drift in outbox"
             else:
                 assert actual == expected, f"column drift in {table}"
+        assert PRD_M1_001_TABLES <= table_names(connection)
         assert table_names(connection) == FACADE_TABLES
+
+        outbox_types = column_types(connection, "outbox")
+        assert outbox_types["command_id"] == "TEXT"
 
         jobs_types = column_types(connection, "jobs")
         for column in (
@@ -547,7 +653,14 @@ def test_m1_001_ddl_is_verbatim_identical_to_the_prd_block():
 
 
 def test_002_adds_only_result_schema_version_and_query_indexes(tmp_path):
-    """002 must not add tables and must not add worker/lease columns."""
+    """The legacy M1 tables gain only the 002/003 additions - no worker/lease column.
+
+    O1 re-scope: 003/004 add whole new tables for the execution plane (asserted
+    present below), but every M1 table keeps its shape except for the two
+    documented additions: `jobs.result_schema_version` (002) and
+    `outbox.command_id` (003). Any other column or index on an M1 table still
+    fails, so the prohibition vocabulary cannot arrive through a new column.
+    """
     before = migration_dir(
         tmp_path,
         "migrations_only_001",
@@ -558,7 +671,12 @@ def test_002_adds_only_result_schema_version_and_query_indexes(tmp_path):
         base_tables = table_names(database.connection)
         base_columns = {table: columns_of(database.connection, table) for table in base_tables}
         base_indexes = {
-            table: index_names(database.connection, table) for table in base_tables
+            table: {
+                name
+                for name in index_names(database.connection, table)
+                if not name.startswith("sqlite_autoindex")
+            }
+            for table in base_tables
         }
     finally:
         database.close()
@@ -566,28 +684,34 @@ def test_002_adds_only_result_schema_version_and_query_indexes(tmp_path):
     upgraded = Database(tmp_path / "ext.sqlite3", migrations_dir=MIGRATIONS_DIR)
     try:
         connection = upgraded.connection
-        assert table_names(connection) == base_tables
+        # 003/004 add new tables; the M1 tables themselves stay present.
+        assert base_tables <= table_names(connection)
+        assert table_names(connection) == base_tables | EXECUTION_PLANE_TABLES
         for table, columns in base_columns.items():
             added = [column for column in columns_of(connection, table) if column not in columns]
             if table == "jobs":
                 assert added == ["result_schema_version"]
+            elif table == "outbox":
+                assert added == ["command_id"]
             else:
                 assert added == []
         assert column_types(connection, "jobs")["result_schema_version"] == "TEXT"
+        assert column_types(connection, "outbox")["command_id"] == "TEXT"
 
-        # Exactly the three documented query indexes, and no other new index.
+        # Exactly the documented query indexes on the M1 tables, nothing else.
         for table in base_tables:
-            added_indexes = index_names(connection, table) - base_indexes[table]
+            added_indexes = {
+                name
+                for name in index_names(connection, table)
+                if not name.startswith("sqlite_autoindex")
+            } - base_indexes[table]
             expected_added = {
                 "jobs": {"jobs_client_created", "jobs_reconcile"},
-                "outbox": {"outbox_due"},
+                "outbox": {"outbox_due", "outbox_command", "outbox_command_due"},
             }.get(table, set())
             assert added_indexes == expected_added, f"unexpected index on {table}"
 
         assert "jobs_client_created" in index_names(connection, "jobs")
-        assert index_names(connection, "outbox") - {
-            name for name in index_names(connection, "outbox") if name.startswith("sqlite_autoindex")
-        } == {"outbox_due"}
         assert PRD_M1_001_INDEXES <= index_names(connection, "jobs")
 
         ddl = {
@@ -602,6 +726,10 @@ def test_002_adds_only_result_schema_version_and_query_indexes(tmp_path):
         assert "WHERE upstream_request_id IS NOT NULL" in ddl["jobs_upstream"]
         assert ddl["jobs_dispatch"].startswith("CREATE INDEX")
         assert ddl["outbox_due"].startswith("CREATE INDEX")
+        # 003's publish-intent index: one publish intent per command, legacy
+        # `kind='submit'` rows unaffected because their command_id is NULL.
+        assert ddl["outbox_command"].startswith("CREATE UNIQUE INDEX")
+        assert "WHERE command_id IS NOT NULL" in ddl["outbox_command"]
     finally:
         upgraded.close()
 
@@ -609,9 +737,12 @@ def test_002_adds_only_result_schema_version_and_query_indexes(tmp_path):
 def test_no_worker_or_lease_vocabulary_anywhere_in_the_database(tmp_path):
     """Forbidden execution-plane vocabulary appears nowhere but in prohibitions.
 
-    `db.py` documents these terms only to say they do not exist (including the
-    in-process dispatcher claim), so the scan asserts that every occurrence sits
-    in a line that states the prohibition rather than implementing it.
+    O1 re-scope: `worker_id` is no longer banned - ADR-0002 moved the execution
+    plane into the Server, so `worker_observations.worker_id` is a legitimate
+    observation column and is asserted present. The *unchanged* prohibitions are
+    lease/expiry, a second queue, DLQ and a scheduler: those are checked against
+    the live schema, against every migration file's executable SQL, and against
+    `db.py` (where each mention must sit in a prohibition line).
     """
     database = open_db(tmp_path)
     try:
@@ -621,13 +752,37 @@ def test_no_worker_or_lease_vocabulary_anywhere_in_the_database(tmp_path):
         for token in BANNED_TOKENS:
             assert token not in ddl, f"forbidden vocabulary in schema: {token}"
 
+        # The new execution plane is present and its observation column is real.
+        assert columns_of(connection, "worker_observations")[0] == "worker_id"
+        assert columns_of(connection, "attempts")[3] == "worker_id"
+        assert {"execution_commands", "attempts", "result_artifacts"} <= table_names(connection)
+
+        # No migration file's *executable* SQL may introduce the prohibitions;
+        # the descriptive `--` comments are allowed to name them.
+        for filename in MIGRATION_FILES:
+            lowered = migration_sql(filename).lower()
+            for token in BANNED_TOKENS:
+                assert token not in lowered, f"{filename} introduces {token!r}"
+
         source_lines = Path(dbmod.__file__).read_text(encoding="utf-8").splitlines()
         for token in BANNED_TOKENS:
             for number, line in enumerate(source_lines, start=1):
                 if token not in line.lower():
                     continue
-                assert re.search(r"\bno\b|\bnot\b|never|forbid", line, re.IGNORECASE), (
-                    f"db.py:{number} mentions {token!r} outside a prohibition: {line.strip()}"
+                # A mention is acceptable when it sits inside a stated
+                # prohibition. The statement is prose and can wrap, so the
+                # window is the mention's own line plus its neighbours; what
+                # this rejects is a *definition* (a column name, a constant, an
+                # INSERT) that happens to carry a banned token with no
+                # prohibition nearby.
+                window = " ".join(source_lines[max(0, number - 3): number + 2])
+                assert re.search(
+                    r"\bno\b|\bnot\b|never|forbid|不含|不得|禁止|没有",
+                    window,
+                    re.IGNORECASE,
+                ), (
+                    f"db.py:{number} mentions {token!r} outside a prohibition: "
+                    f"{line.strip()}"
                 )
     finally:
         database.close()

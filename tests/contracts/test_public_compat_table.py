@@ -108,8 +108,38 @@ def test_progress_read_path_is_explicit():
     assert "不**读" in text or "不读" in text
 
 
+def _assertion_list() -> list[str]:
+    """The numbered items of section 11 (the J5 compatibility assertion list).
+
+    A numbered item may span several indented lines; they are joined so an
+    assertion never silently reads only the item's first line (J1-R3-L4).
+    """
+    section = _text().split("## 11.", 1)[1].split("\n## ", 1)[0]
+    items: list[str] = []
+    current: list[str] | None = None
+    for line in section.splitlines():
+        stripped = line.strip()
+        if re.match(r"^\d+\.\s", stripped):
+            if current is not None:
+                items.append(" ".join(current))
+            current = [stripped]
+        elif current is not None and stripped:
+            current.append(stripped)
+        elif current is not None:
+            items.append(" ".join(current))
+            current = None
+    if current is not None:
+        items.append(" ".join(current))
+    return items
+
+
+def _plain(text: str) -> str:
+    """Strip markdown emphasis/code markers so assertions read the actual words."""
+    return text.replace("**", "").replace("`", "")
+
+
 def test_old_submit_rows_are_historical_only():
-    """J1-R1-04: submit rows are never translated into JetStream commands."""
+    """J1-R1-04 / section 6.5: submit rows are never translated into commands."""
     text = _text()
     submit_lines = [line for line in text.splitlines() if "kind = 'submit'" in line or "kind='submit'" in line]
     assert submit_lines, "the legacy submit kind must be mapped"
@@ -118,6 +148,41 @@ def test_old_submit_rows_are_historical_only():
     assert "不映射" in joined or "不被发布到 JetStream" in joined
     # No data-migration mapping may survive in the row itself.
     assert "映射后发布" not in joined
+
+
+def test_assertion_14_locks_the_legacy_submit_disposition_on_its_own():
+    """J1-R3-L4: section 11.14 is asserted separately from section 6.5.
+
+    Locking both sections with one merged scan made a partial regression
+    invisible: reverting only 11.14 left the 6.5 lines intact and the merged
+    assertion green. This test reads the numbered item 14 alone, so a rollback of
+    that item fails here even when section 6.5 is still correct.
+    """
+    items = _assertion_list()
+    assert len(items) >= 14, f"section 11 must keep its numbered assertions, got {len(items)}"
+    item_14 = _plain(items[13])
+    assert "submit" in item_14, item_14
+    assert "历史只读" in item_14, item_14
+    assert "翻译" in item_14, item_14
+    assert "JetStream" in item_14 and "不被新 publisher 消费" in item_14, item_14
+    # The single-active-consumer constraint must be stated in the item itself.
+    assert "同时 active" in item_14, item_14
+    # And the message-safety rule stays attached to the same item.
+    assert "command 消息" in item_14 and "token" in item_14, item_14
+
+
+def test_assertion_list_still_covers_the_frozen_invariants():
+    """Guard the split above: the numbered list keeps its other load-bearing items."""
+    items = "\n".join(_assertion_list())
+    for required in (
+        "progress is None",
+        "dispatch_attempts",
+        "upstream.provider is None",
+        "jobs_idem",
+        "error envelope",
+        "source 安全",
+    ):
+        assert required in items, required
 
 
 def test_attempt_state_vocabulary_matches_the_schema_check():

@@ -455,6 +455,52 @@ def run_migrations(
     return newly_applied
 
 
+def _has_execution_commands(connection: sqlite3.Connection) -> bool:
+    """True when the 003 execution plane is present on this database.
+
+    J2 appends the execution plane; a database created before it (or a legacy
+    deployment that has not migrated yet) has no ``execution_commands`` table, and
+    the terminal-settlement step below must be a no-op there rather than a
+    ``no such table`` failure. The check is one ``sqlite_master`` lookup inside
+    the caller's already-open transaction.
+    """
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_commands'"
+    ).fetchone()
+    return row is not None
+
+
+def _settle_command_for_terminal_write(
+    connection: sqlite3.Connection,
+    job_id: str,
+    job_status: str,
+    *,
+    attempt_state: str | None = None,
+) -> None:
+    """Settle the Job's command in the same transaction as a terminal Job write.
+
+    Invariant (``docs/program/schema-design.md`` section 4.3): no Job may be
+    terminal while its execution command is still ``pending``/``sent``. The work
+    itself lives in :mod:`stt_hub.server.execution_store`; the import is local
+    because that module imports this one, and the helper is deliberately a no-op
+    on a database without the 003 execution plane (a legacy facade Job has no
+    command row and must not be given one - the no-data-migration boundary).
+    """
+    if not _has_execution_commands(connection):
+        return
+    from stt_hub.server.execution_store import (  # local import: module cycle
+        settle_command_for_job_terminal,
+    )
+
+    settle_command_for_job_terminal(
+        connection,
+        job_id,
+        job_status,
+        moment=utc_now_iso(),
+        attempt_state=attempt_state,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Cursor helpers
 # --------------------------------------------------------------------------- #
@@ -1345,6 +1391,14 @@ class Database:
                 " WHERE job_id=? AND status IN (?, ?)",
                 (OUTBOX_DONE, utc_now_iso(), job_id, OUTBOX_PENDING, OUTBOX_PROCESSING),
             )
+            if new_status in TERMINAL_STATES:
+                # Same transaction as the Job terminal write (see the helper).
+                _settle_command_for_terminal_write(
+                    connection,
+                    job_id,
+                    new_status,
+                    attempt_state="superseded" if new_status == "cancelled" else None,
+                )
             return self._job_row(connection, job_id)
 
         return self._write(work)
@@ -1431,6 +1485,12 @@ class Database:
                 "UPDATE outbox SET status=?, sent_at=COALESCE(sent_at, ?), last_error=NULL"
                 " WHERE job_id=? AND status IN (?, ?)",
                 (OUTBOX_DONE, utc_now_iso(), job_id, OUTBOX_PENDING, OUTBOX_PROCESSING),
+            )
+            # Cancel settles the command in the same transaction, and an active
+            # attempt of that command is superseded: the terminal-write invariant
+            # holds for the cancel path exactly as it does for `set_status`.
+            _settle_command_for_terminal_write(
+                connection, job_id, "cancelled", attempt_state="superseded"
             )
             return self._job_row(connection, job_id)
 

@@ -37,7 +37,7 @@
 1. `execution_commands`：一个 Job 的**一个逻辑执行命令**（canonical），承载
    command 生命周期与 begin 的 skip/execute 判定（protocol-v1 §2 command 状态集、§4 规则 1）。
 2. `attempts`：一次**被授权执行**，承载 begin 幂等、当前性判定与结果写权限
-   （protocol-v1 §4.2–§4.5、§5）。
+   （protocol-v1 §4 规则 2–5、§5）。
 3. `outbox` 扩展：新执行面在既有 outbox 表上增加 `command_id` 与 `kind='command'` 发布意图，
    保持"Job 与 outbox 同一 SQLite 事务"（C02/B04）字面成立（§3.3、§5.1）。
 4. `worker_observations`：Worker **最新观测**（incarnation/phase/capabilities/last_seen/
@@ -63,13 +63,13 @@
    列，判定不比较当前时间，也不存在"超时即 supersede"的分支。
 2. **没有后台扫描器**：新 attempt 只由**已认证 Worker 的 `begin`**创建；Server 没有任何
    定时器把 attempt 置为 `superseded`/`failed`，也不因 Job 长时间 `processing` 而创建 attempt。
-3. **supersede 由投递事实驱动**：protocol-v1 §4.4 的 supersede 输入是已认证 Worker 提交的
+3. **supersede 由投递事实驱动**：protocol-v1 §4 规则 3/4 的 supersede 输入是已认证 Worker 提交的
    `delivery_count`/`redelivered`（新投递/重投/旧 incarnation 遗留），不是超时。
 4. **投递、重投、MaxDeliver、延迟全在 JetStream**：Server 只有"发布意图"（outbox）与
    "command 生命周期"（`execution_commands`），没有自己的重投递机制（C02/§9）。
 5. **attempt 校验只 gate 结果写权限**：它决定 `source`/`progress`/`complete`/`fail` 是否
    被接受（protocol-v1 §5），不改 Job 之外的任何执行进程，也不承诺 GPU exactly-once。
-6. **唯一的 Server 主动动作（投递耗尽核对）只写终态**：见 §3.7 与 §4.3，它只读 `sent` 且
+6. **唯一的 Server 主动动作（投递耗尽核对）只写终态**：见本文 §3.7 与 §4.3，它只读 `sent` 且
    未结的 command，写 Job `failed` + command `exhausted`，**不创建 attempt、不重新投递、
    不按时间重复调度**，因此不是 retry/lease scheduler。
 
@@ -143,7 +143,7 @@ CREATE INDEX execution_commands_state ON execution_commands(state, updated_at, i
   进程重启、窗口外重复都不能为同一 Job 造出第二条命令。
 - `required_capabilities_json` 是 begin 时能力协商（protocol-v1 §11）的输入；不支持即
   durable `failed`（permanent，public `unsupported_option`），不静默降级。
-- `state` 域与 protocol-v1 §2 command 状态集的对应见 §4.1。
+- `state` 域与 protocol-v1 §2 command 状态集的对应见本文 §4.1。
 
 ### 3.2 `attempts`（每次被授权执行）
 
@@ -180,14 +180,14 @@ CREATE INDEX attempts_job ON attempts(job_id, created_at, id);
 
 要点与协议对应：
 
-- `attempts_begin_idempotency`：protocol-v1 §4.2"同 `(worker_id, incarnation,
+- `attempts_begin_idempotency`：protocol-v1 §4 规则 2"同 `(worker_id, incarnation,
   start_request_id)` 返回同一 `attempt_id`"的数据库级保证；重放走
   `INSERT`→`IntegrityError`→回读既有行（与 `jobs_idem` 的"输者回读胜者"同一模式），
   因此 Server crash 后重放不会新建 attempt。
-- `attempts_one_active_per_command`：protocol-v1 §4.5"同 command 任意时刻至多一个 active
+- `attempts_one_active_per_command`：protocol-v1 §4 规则 5"同 command 任意时刻至多一个 active
   attempt"由**部分唯一索引**强制，而不是只靠应用逻辑。supersede 因此是一次同事务的
   `UPDATE ... SET state='superseded'` + `INSERT ... state='active'`。
-- `broker_delivery_count`/`broker_redelivered`：记录**创建时观测到的投递事实**，供 §4.3
+- `broker_delivery_count`/`broker_redelivered`：记录**创建时观测到的投递事实**，供本文 §4.3
   的"同一次 broker 投递重放"判定在 Server 重启后仍然可复现；它们不是公开计数，
   也不写入 `jobs.dispatch_attempts`。
 - `reported_progress REAL` **可空**：`NULL` = 未报告 = unknown（protocol-v1 §12、
@@ -351,12 +351,12 @@ INSERT INTO protocol_meta(name, version, recorded_at)
 
 ## 4. 状态域与 protocol-v1 的逐条映射
 
-### 4.1 command 状态与 §4.1 skip 集合
+### 4.1 command 状态与 begin 的 skip 集合
 
 | `execution_commands.state` | 含义 | Job 公共状态 | begin 判定 |
 | --- | --- | --- | --- |
 | `pending` | 已 durable 创建，尚未观测到 puback | `queued`/`submitting` | 可 execute（见下） |
-| `sent` | publisher 已记录 puback（或 begin 观测到合法投递，§4.2） | `queued`/`submitting`/`processing` | execute |
+| `sent` | publisher 已记录 puback（或 begin 观测到合法投递，本文 §4.2 的 `pending`→`sent` 补记） | `queued`/`submitting`/`processing` | execute |
 | `satisfied` | canonical 结果已 durable 接受 | `completed` | **skip** |
 | `failed` | permanent 失败已 durable | `failed` | **skip** |
 | `cancelled` | Job 取消（queued/submitting 可靠；processing best-effort） | `cancelled` | **skip** |
@@ -426,7 +426,7 @@ protocol-v1 §2 的 command 状态集与 §4 的 skip 谓词（"command ∈
 - 幂等仲裁仍是 `jobs_idem` 唯一索引：输者回读胜者的 Job 并返回，其整个事务（含 command
   与 outbox）被回滚，因此**不产生第二个 Job，也不产生第二条 command/发布意图**（B04）。
   `execution_commands_job` 与 `outbox_command` 是第二、第三道防线。
-- 重启/去重窗口外重复投递不会创建第二 canonical Job：begin 走 §4.2，结果走 §4.4。
+- 重启/去重窗口外重复投递不会创建第二 canonical Job：begin 走本文 §4.2 的规则 2–4，结果走本文 §4.4。
 
 ### 5.2 result 提交顺序与各崩溃点（protocol-v1 §8）
 

@@ -68,6 +68,14 @@ THREADS = 8
 #: multi-thread one.
 PROCESSES = 8
 
+#: Versions the repository's own migration chain applies (001+002 M1 facade,
+#: 003/004 J2 execution plane). One constant so a future migration is a
+#: one-line change here instead of eight edits.
+LATEST_MIGRATION_VERSIONS = [1, 2, 3, 4]
+
+#: The repository's migration file names, in order.
+MIGRATION_FILENAMES = tuple(sorted(path.name for path in MIGRATIONS_DIR.glob("*.sql")))
+
 
 # --------------------------------------------------------------------------- #
 # Helpers
@@ -299,7 +307,7 @@ def test_open_of_a_migrated_database_takes_no_write_lock(tmp_path):
         database = Database(path, migrations_dir=MIGRATIONS_DIR)
         elapsed = time.monotonic() - started
         try:
-            assert database.applied_versions() == [1, 2]
+            assert database.applied_versions() == LATEST_MIGRATION_VERSIONS
         finally:
             database.close()
     finally:
@@ -318,7 +326,7 @@ def test_second_open_of_a_migrated_database_succeeds_under_a_held_write_lock(tmp
     try:
         second = Database(path, migrations_dir=MIGRATIONS_DIR)
         try:
-            assert second.applied_versions() == [1, 2]
+            assert second.applied_versions() == LATEST_MIGRATION_VERSIONS
         finally:
             second.close()
     finally:
@@ -355,12 +363,11 @@ def test_eight_threads_migrate_one_empty_database_without_a_write_lock_failure(t
 
     assert errors == [], f"construction errors under contention: {errors}"
     assert len(ok) == THREADS
-    assert all(versions == (1, 2) for versions in ok)
-    assert _schema_meta_rows(path) == [
-        (1, _schema_meta_rows(path)[0][1]),
-        (2, _schema_meta_rows(path)[1][1]),
-    ]
-    assert len(_schema_meta_rows(path)) == 2
+    assert all(versions == tuple(LATEST_MIGRATION_VERSIONS) for versions in ok)
+    rows = _schema_meta_rows(path)
+    assert [version for version, _ in rows] == LATEST_MIGRATION_VERSIONS
+    assert len(rows) == len(LATEST_MIGRATION_VERSIONS)
+    assert all(applied_at.endswith("Z") for _, applied_at in rows)
 
 
 def test_eight_threads_open_one_migrated_database_without_a_write_lock_failure(tmp_path):
@@ -370,8 +377,8 @@ def test_eight_threads_open_one_migrated_database_without_a_write_lock_failure(t
 
     assert errors == [], f"construction errors under contention: {errors}"
     assert len(ok) == THREADS
-    assert all(versions == (1, 2) for versions in ok)
-    assert len(_schema_meta_rows(path)) == 2
+    assert all(versions == tuple(LATEST_MIGRATION_VERSIONS) for versions in ok)
+    assert len(_schema_meta_rows(path)) == len(LATEST_MIGRATION_VERSIONS)
 
 
 # --------------------------------------------------------------------------- #
@@ -385,7 +392,7 @@ def test_eight_processes_migrate_one_empty_database_without_a_write_lock_failure
 
     assert failures == [], f"child processes failed: {failures}"
     assert succeeded == PROCESSES
-    assert [version for version, _ in _schema_meta_rows(path)] == [1, 2]
+    assert [version for version, _ in _schema_meta_rows(path)] == LATEST_MIGRATION_VERSIONS
     assert _table_names(path) >= {"schema_meta", "clients", "jobs", "outbox"}
 
 
@@ -404,13 +411,24 @@ def test_eight_processes_open_one_migrated_database_without_a_write_lock_failure
 # --------------------------------------------------------------------------- #
 
 
+#: The one migration the contention cases add on top of the repository's own
+#: chain. It is numbered after the real chain (which ends at 004) so the probe
+#: directory stays a strict superset: 001-004 are copied verbatim, so a database
+#: migrated with either directory is identical up to 004.
+PROBE_VERSION = 5
+PROBE_FILENAME = "005_contention_probe.sql"
+
+#: Versions a database migrated by the probe directory carries.
+PROBE_VERSIONS = LATEST_MIGRATION_VERSIONS + [PROBE_VERSION]
+
+
 def _pending_migrations_dir(tmp_path: Path) -> Path:
     """The repository's real migrations plus one extra pending migration."""
     root = tmp_path / "migrations_pending"
     root.mkdir(parents=True, exist_ok=True)
-    for name in ("001_facade_core.sql", "002_facade_extensions.sql"):
+    for name in MIGRATION_FILENAMES:
         (root / name).write_text((MIGRATIONS_DIR / name).read_text("utf-8"), encoding="utf-8")
-    (root / "003_contention_probe.sql").write_text(
+    (root / PROBE_FILENAME).write_text(
         "CREATE TABLE contention_probe(id TEXT PRIMARY KEY);\n", encoding="utf-8"
     )
     return root
@@ -430,11 +448,11 @@ def test_concurrent_first_application_of_a_pending_migration_happens_once(tmp_pa
 
     assert errors == [], f"construction errors under contention: {errors}"
     assert len(ok) == THREADS
-    assert all(versions == (1, 2, 3) for versions in ok)
+    assert all(versions == tuple(PROBE_VERSIONS) for versions in ok)
 
     rows = _schema_meta_rows(path)
-    assert [version for version, _ in rows] == [1, 2, 3]
-    assert len(rows) == 3, f"duplicate schema_meta rows: {rows}"
+    assert [version for version, _ in rows] == PROBE_VERSIONS
+    assert len(rows) == len(PROBE_VERSIONS), f"duplicate schema_meta rows: {rows}"
     assert "contention_probe" in _table_names(path)
 
 
@@ -442,13 +460,13 @@ def test_concurrent_second_open_of_a_pending_migration_happens_once(tmp_path):
     """The same race on an already-migrated database that gains 003 later."""
     root = _pending_migrations_dir(tmp_path)
     path = _migrated_db(tmp_path, "pending_later.sqlite3")  # creates 001+002 only
-    assert [version for version, _ in _schema_meta_rows(path)] == [1, 2]
+    assert [version for version, _ in _schema_meta_rows(path)] == LATEST_MIGRATION_VERSIONS
 
     ok, errors = _run_threads(path, THREADS, migrations_dir=root)
 
     assert errors == [], f"construction errors under contention: {errors}"
-    assert all(versions == (1, 2, 3) for versions in ok)
-    assert [version for version, _ in _schema_meta_rows(path)] == [1, 2, 3]
+    assert all(versions == tuple(PROBE_VERSIONS) for versions in ok)
+    assert [version for version, _ in _schema_meta_rows(path)] == PROBE_VERSIONS
 
 
 def test_concurrent_processes_apply_a_pending_migration_exactly_once(tmp_path):
@@ -458,7 +476,7 @@ def test_concurrent_processes_apply_a_pending_migration_exactly_once(tmp_path):
 
     assert failures == [], f"child processes failed: {failures}"
     assert succeeded == PROCESSES
-    assert [version for version, _ in _schema_meta_rows(path)] == [1, 2, 3]
+    assert [version for version, _ in _schema_meta_rows(path)] == PROBE_VERSIONS
 
 
 # --------------------------------------------------------------------------- #
@@ -619,7 +637,9 @@ def test_fingerprint_race_stays_green_under_constructor_pressure(tmp_path):
     connection = _raw_connect(db_path)
     try:
         assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == rounds
-        assert connection.execute("SELECT count(*) FROM schema_meta").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM schema_meta").fetchone()[0] == len(
+        LATEST_MIGRATION_VERSIONS
+    )
     finally:
         connection.close()
 
@@ -655,7 +675,7 @@ def test_pending_migration_under_a_held_write_lock_fails_with_a_clear_error(tmp_
     # Create the file without 003 so it is a known-good migrated database.
     base = Database(path, migrations_dir=MIGRATIONS_DIR)
     base.close()
-    assert [version for version, _ in _schema_meta_rows(path)] == [1, 2]
+    assert [version for version, _ in _schema_meta_rows(path)] == LATEST_MIGRATION_VERSIONS
 
     holder = _hold_write_lock(path)
     try:
@@ -667,13 +687,13 @@ def test_pending_migration_under_a_held_write_lock_fails_with_a_clear_error(tmp_
         _release(holder)
 
     message = str(excinfo.value)
-    assert "003_contention_probe.sql" in message
+    assert PROBE_FILENAME in message
     assert "locked" in message
     assert elapsed < 30, f"contended migration took {elapsed:.1f}s"
 
-    # Nothing half-applied: 003 is absent and 001/002 are untouched.
+    # Nothing half-applied: the probe is absent and 001-004 are untouched.
     assert "contention_probe" not in _table_names(path)
-    assert [version for version, _ in _schema_meta_rows(path)] == [1, 2]
+    assert [version for version, _ in _schema_meta_rows(path)] == LATEST_MIGRATION_VERSIONS
 
 
 def test_applied_versions_helper_is_read_only_on_a_locked_database(tmp_path):
@@ -684,7 +704,7 @@ def test_applied_versions_helper_is_read_only_on_a_locked_database(tmp_path):
         reader = _raw_connect(path)
         try:
             reader.execute("PRAGMA busy_timeout=2000")
-            assert applied_versions(reader) == [1, 2]
+            assert applied_versions(reader) == LATEST_MIGRATION_VERSIONS
         finally:
             reader.close()
     finally:
