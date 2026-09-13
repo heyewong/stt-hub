@@ -1133,6 +1133,7 @@ def test_the_jetstream_publisher_is_activated_by_the_j5_target_path_only():
         "ExhaustionMonitor",
         "nats_publisher_enabled",
         "STT_HUB_JS_PUBLISHER_ENABLED",
+        "nats_url",
         "jetstream",
     )
     for path in watched:

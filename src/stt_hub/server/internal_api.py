@@ -26,10 +26,12 @@ What this module is
   field of that body is accepted and **not** written into ``attempts``: attempt
   progress is the ``progress`` route's job (section 12).
 
-H1 (J1 section 2 / schema-design section 9.1) is unchanged by this module:
-mounting the internal routes activates nothing. No JetStream publisher is
-started, the public create path still writes ``kind='submit'`` and readiness is
-untouched - the J5 atomic cutover is what changes any of that.
+H1 (J1 section 2 / schema-design section 9.1): mounting the internal routes
+activates no execution-plane consumer by itself. As of J5 the atomic cutover has
+happened - public create writes ``kind='command'`` and the JetStream publisher is
+the production outbox consumer (the legacy dispatcher is no longer started, and
+the two are mutually exclusive) - so this module is the inbound half of a plane
+that is now live. It still owns no publishing and no readiness decision.
 
 Safety: every response body and log line carries ids, states, counts, hashes and
 fixed reason tokens only. Source locators, tokens, payload bytes, private paths
