@@ -447,8 +447,12 @@ protocol-v1 §2 的 command 状态集与 §4 的 skip 谓词（"command ∈
 | artifact 部分写入 | 无行、无 rename | 临时文件（不可见） | 清理临时文件；不产生"completed 但无 artifact" |
 
 **"绝不出现 `completed` 但 artifact 不存在"** 由三层保证：
-(i) `status='completed'` 只能由 §5.2 的事务写入，J2 不提供通用
-`set_status(...,'completed')` 写路径；(ii) 事务开始前文件已 `fsync` 并原子 rename 到
+(i) 通用 `Database.set_status(..., 'completed')` 对**带 `execution_commands` 行的 Job**
+由守卫 `require_committed_artifact_for_completion` 拒绝（`CompletedWithoutArtifactError`，
+J2-R1-01）：要求同一事务内已存在 committed artifact 行与 `result_locator_json`/
+`result_sha256`，否则整笔不写、也**不**把 command 结算为 `satisfied`。因此新执行面 Job 的
+`completed` 实际只能由 §5.2 的结果提交事务写入；legacy（无 command 行）Job 行为不变。
+(ii) 事务开始前文件已 `fsync` 并原子 rename 到
 最终 locator；(iii) canonical 读取路径按 `result_sha256` 校验
 （`result_artifacts_attempt_hash` 可直接定位被接受的内容，供 `already_accepted` 判定）。
 SQLite 的 CHECK 不能跨表表达该不变式，因此它在 J2 以存储不变量测试固定（§8）。
@@ -541,6 +545,9 @@ J2 必须用**新契约测试**证明以下存储侧不变式（每条给出可�
 9. **B05/B09·completed ⇒ artifact 存在**：对每个 `status='completed'` 的 Job，
    `result_locator_json`/`result_sha256` 非空、存在一行 `state='committed'` 且三值一致、
    文件存在且 `sha256` 匹配；不存在"completed 但无 artifact"的行。
+   **跨路径负向测试（J2-R1-01）**：对带 command 行的 Job 直接走通用
+   `set_status(..., 'completed')` 必须被 `CompletedWithoutArtifactError` 拒绝，且 Job 状态、
+   command 状态、artifact 行数、各表计数**均不变**；无 command 行的 legacy Job 仍可完成。
 10. **崩溃点**（§5.2 四行）：临时文件未 rename、rename 后未 commit、commit 后未 ACK、
     部分写；每点可用文件/DB 中间态直接建模断言。
 11. **终态结算**：任何 Job→终态写都在同事务把 command 结算为终态；

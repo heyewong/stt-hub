@@ -316,7 +316,7 @@ Server 处理顺序（**固定**）：
 | 崩溃点 | 结果 | 恢复 |
 | --- | --- | --- |
 | rename 前 | 无 artifact、Job 仍 processing | 重投 → 新 attempt 重新执行 |
-| rename 后、DB commit 前 | 孤儿 artifact，Job 仍 processing | 重投重执行覆盖同一 locator；孤儿按 retention 回收 |
+| rename 后、DB commit 前 | 孤儿 artifact，Job 仍 processing | 重投产生**新 attempt**，结果提交为该 attempt 生成**新的 `artifact_id`/locator**（不覆盖旧文件）；崩溃 attempt 的孤儿文件按 retention 回收 |
 | DB commit 后、响应/ACK 前 | Job completed，消息未 ACK | 重投 → `complete` 返回 `already_accepted` → ACK，**不再调用 backend** |
 | DB commit 前进程崩溃但 artifact 部分写 | temp 未 rename | temp 清理；不产生"completed 但无 artifact" |
 

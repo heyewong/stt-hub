@@ -168,6 +168,16 @@ class AttemptStateError(store.StoreError):
     """The attempt is not current (or is not writable) for the requested write."""
 
 
+class CompletedWithoutArtifactError(store.StoreError):
+    """A new-plane Job was about to become ``completed`` without an artifact.
+
+    Raised on the generic terminal write path (J2-R1-01). A Job with an
+    ``execution_commands`` row may only reach ``completed`` through
+    :func:`submit_result`, which writes the committed artifact and the Job's
+    result columns in the same transaction.
+    """
+
+
 class AttemptIdentityReusedError(store.InvalidInputError):
     """A ``start_request_id`` was reused for a different command/Job.
 
@@ -1312,6 +1322,44 @@ def settle_command_for_job_terminal(
             (attempt_state, moment, moment, job_id),
         )
     return int(cursor.rowcount)
+
+
+def require_committed_artifact_for_completion(
+    connection: sqlite3.Connection, job_id: str
+) -> None:
+    """Refuse "completed but no artifact" on the generic terminal write path.
+
+    J2-R1-01: ``Database.set_status(..., 'completed')`` is a *generic* status
+    write that knows nothing about results. For a Job with an
+    ``execution_commands`` row, ``completed`` is only reachable through
+    :func:`submit_result`, which writes the committed ``result_artifacts`` row
+    and the Job's ``result_locator_json``/``result_sha256``/``status='completed'``
+    in ONE transaction (protocol-v1 section 8). Any other path that would mark
+    such a Job ``completed`` is refused here, inside the caller's write
+    transaction, so nothing is written and the command is not settled.
+
+    A legacy facade Job (no command row) is left alone: it has no artifact-backed
+    completion contract, and its existing behaviour must not change.
+    """
+    command = connection.execute(
+        "SELECT 1 FROM execution_commands WHERE job_id=?", (job_id,)
+    ).fetchone()
+    if command is None:
+        return  # legacy facade Job: unchanged
+    committed = connection.execute(
+        "SELECT 1 FROM result_artifacts WHERE job_id=? AND state='committed'",
+        (job_id,),
+    ).fetchone()
+    job = connection.execute(
+        "SELECT result_locator_json, result_sha256 FROM jobs WHERE id=?", (job_id,)
+    ).fetchone()
+    locator = job["result_locator_json"] if job is not None else None
+    digest = job["result_sha256"] if job is not None else None
+    if committed is None or not locator or not digest:
+        raise CompletedWithoutArtifactError(
+            "job has an execution command but no committed artifact; "
+            "completed is only reachable through the result commit"
+        )
 
 
 def settle_exhausted(

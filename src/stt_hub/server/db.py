@@ -501,6 +501,25 @@ def _settle_command_for_terminal_write(
     )
 
 
+def _require_committed_artifact_for_completed(
+    connection: sqlite3.Connection, job_id: str
+) -> None:
+    """Guard the generic ``completed`` write against "completed but no artifact".
+
+    Same local-import/no-op-on-legacy-database shape as
+    :func:`_settle_command_for_terminal_write`: on a database without the 003
+    execution plane there is no command row and nothing to guard, and a Job that
+    simply has no command row keeps its existing behaviour.
+    """
+    if not _has_execution_commands(connection):
+        return
+    from stt_hub.server.execution_store import (  # local import: module cycle
+        require_committed_artifact_for_completion,
+    )
+
+    require_committed_artifact_for_completion(connection, job_id)
+
+
 # --------------------------------------------------------------------------- #
 # Cursor helpers
 # --------------------------------------------------------------------------- #
@@ -1375,6 +1394,13 @@ class Database:
                 sets.append("started_at=?")
                 values.append(utc_now_iso())
             if new_status == "completed":
+                # J2-R1-01: a Job with an execution command may only reach
+                # `completed` through the result commit, which writes the
+                # committed artifact and the result columns in one transaction.
+                # This generic path would otherwise produce "completed but no
+                # artifact"; refuse it before anything is written (so the
+                # command is not settled either). Legacy Jobs are unaffected.
+                _require_committed_artifact_for_completed(connection, job_id)
                 sets.append("completed_at=?")
                 values.append(utc_now_iso())
             if new_status == "cancelled":

@@ -312,19 +312,32 @@ def test_supersede_swaps_the_active_attempt_inside_one_transaction(tmp_path):
         observed: list[tuple[str, str]] = []
 
         def observer() -> None:
-            # Every observation must see exactly one active attempt.
-            for _ in range(50):
-                rows = [
-                    row["state"]
-                    for row in database.connection.execute(
-                        "SELECT state FROM attempts WHERE command_id=?", (accepted["command_id"],)
-                    ).fetchall()
-                ]
-                observed.append(tuple(sorted(rows)))
+            # Every observation must see exactly one active attempt: a separate
+            # connection sees only committed snapshots, and `_write` runs the
+            # supersede inside one `BEGIN IMMEDIATE` transaction, so the reader
+            # must never catch a half-applied swap (0 or 2 active).
+            #
+            # It must be a *separate* connection: the store's connection is
+            # `isolation_level=None` and shared with the writer thread, so a read
+            # on it can straddle the writer's statement scan (a test artifact
+            # that once produced a spurious ('active','active') tuple).
+            reader = sqlite3.connect(str(database.path), timeout=30.0)
+            reader.row_factory = sqlite3.Row
+            try:
+                for _ in range(50):
+                    rows = [
+                        row["state"]
+                        for row in reader.execute(
+                            "SELECT state FROM attempts WHERE command_id=?",
+                            (accepted["command_id"],),
+                        ).fetchall()
+                    ]
+                    observed.append(tuple(sorted(rows)))
+            finally:
+                reader.close()
 
-        # A concurrent reader thread is serialized by the store lock, so a
-        # half-applied supersede could only appear if the two writes were not in
-        # one transaction. The structural assertion below is the real check.
+        # The structural assertion below is the real check: the swap is one
+        # transaction, so no interleaving of the two writes is observable.
         thread = threading.Thread(target=observer)
         thread.start()
         new = begin(database, accepted, start_request_id="sr_2", incarnation="inc_" + "d" * 32)
@@ -338,7 +351,7 @@ def test_supersede_swaps_the_active_attempt_inside_one_transaction(tmp_path):
         ).fetchone()[0]
         assert active == 1
         for snapshot in observed:
-            assert snapshot.count("active") <= 1, snapshot
+            assert snapshot.count("active") == 1, snapshot
     finally:
         database.close()
 
@@ -1664,3 +1677,101 @@ def test_artifact_root_refuses_a_locator_that_escapes_it(tmp_path):
     for key in ("../outside.json", "results/../../outside.json"):
         with pytest.raises((dbmod.InvalidInputError, dbmod.StoreError)):
             store.read(store.locator_json(key))
+
+
+# --------------------------------------------------------------------------- #
+# J2-R1-01: "completed but no artifact" is impossible on every write path
+# --------------------------------------------------------------------------- #
+
+
+def test_generic_completed_write_is_refused_when_the_job_has_a_command(tmp_path):
+    """The generic status path must not complete a new-plane Job.
+
+    J2-R1-01: `set_status(..., 'completed')` knows nothing about results, so for
+    a Job with an `execution_commands` row it would produce exactly the state
+    protocol-v1 section 8 forbids: `completed` with no committed artifact. The
+    guard refuses it inside the write transaction, so nothing is written and the
+    command is not settled to `satisfied` either.
+    """
+    database = open_db(tmp_path)
+    try:
+        accepted, granted = grant(database, tmp_path)
+        job_id = accepted["job"]["id"]
+        database.set_status(job_id, "submitting", expected_status="queued")
+        database.set_status(job_id, "processing")
+        before = counts(database)
+
+        with pytest.raises(es.CompletedWithoutArtifactError):
+            database.set_status(job_id, "completed")
+
+        job = database.get_job(job_id)
+        assert job["status"] == "processing", "the Job must not become completed"
+        assert not job["result_locator_json"]
+        assert not job["result_sha256"]
+        assert command_row(database, accepted["command_id"])["state"] not in es.COMMAND_TERMINAL_STATES
+        assert artifact_rows(database, granted.attempt_id) == []
+        assert counts(database) == before, "a refused write must write nothing"
+    finally:
+        database.close()
+
+
+def test_generic_completed_write_is_unchanged_for_a_job_without_a_command(tmp_path):
+    """A legacy facade Job (no command row) keeps its existing behaviour."""
+    database = open_db(tmp_path)
+    try:
+        job = database.create_job(
+            client_id=CLIENT_ID,
+            source_type="url",
+            source_locator_json='{"host":"source.invalid","path":"p"}',
+            model="whisperx-large-v3",
+            metadata_json="{}",
+            outbox_kind="submit",
+            outbox_payload_json='{"command":"submit"}',
+        )
+        database.set_status(job["id"], "submitting")
+        database.set_status(job["id"], "processing")
+        database.set_status(job["id"], "completed")
+        assert database.get_job(job["id"])["status"] == "completed"
+    finally:
+        database.close()
+
+
+def test_the_completion_guard_leaves_the_real_result_commit_working(tmp_path, artifacts):
+    """The guard must not block the one legitimate completion path."""
+    database = open_db(tmp_path)
+    try:
+        accepted = accept(database)
+        granted = begin(database, accepted)
+        outcome = es.submit_result(
+            database, attempt_id=granted.attempt_id, file_store=artifacts,
+            inline_result_json='{"text":"placeholder"}',
+        )
+        assert outcome.kind == "accepted" and outcome.wrote is True
+        job = database.get_job(accepted["job"]["id"])
+        assert job["status"] == "completed"
+        assert artifact_rows(database, granted.attempt_id)[0]["state"] == "committed"
+    finally:
+        database.close()
+
+
+def test_a_completed_job_is_never_missing_its_artifact_across_the_schema(tmp_path, artifacts):
+    """The global invariant, asserted over every completion path in this suite."""
+    database = open_db(tmp_path)
+    try:
+        accepted = accept(database)
+        granted = begin(database, accepted)
+        es.submit_result(
+            database, attempt_id=granted.attempt_id, file_store=artifacts,
+            inline_result_json='{"text":"placeholder"}',
+        )
+        for row in database.connection.execute(
+            "SELECT id, result_locator_json, result_sha256 FROM jobs WHERE status='completed'"
+        ).fetchall():
+            committed = database.connection.execute(
+                "SELECT 1 FROM result_artifacts WHERE job_id=? AND state='committed'",
+                (row["id"],),
+            ).fetchone()
+            assert committed is not None, f"completed Job {row['id']} has no committed artifact"
+            assert row["result_locator_json"] and row["result_sha256"]
+    finally:
+        database.close()
