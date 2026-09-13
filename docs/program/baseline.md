@@ -47,7 +47,9 @@ git ls-files --modified --others --exclude-standard | sort \
 ```
 
 存档快照核对：`docs/archive/nyralei-facade-2026-09-13/` 下 22 份文档对其
-`git show HEAD:<path>` 逐个 sha256 比对全部相同；`INDEX.md` 为新增索引。
+`git show 313ff7d:<path>`（即 `2f4f22f^`，本文档切换前的原路径内容）逐个 sha256
+比对全部相同（22/22）；`INDEX.md` 为新增索引。
+锚点必须用切换前 commit `313ff7d`：用切换后 HEAD 会得到 0/22。
 
 **不伪造实现/集成 SHA**：J0 无 runtime 改动，因此本包不存在"实现候选 SHA"，
 只有文档/清点候选（见 J0 evidence）。

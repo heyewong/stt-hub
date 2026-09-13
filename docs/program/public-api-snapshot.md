@@ -58,9 +58,13 @@
 
 ## 4. 请求选项
 
-canonical：`file`、`model`、`language`、`diarize`、`min_speakers`、`max_speakers`。
+canonical：`file`、`model`、`language`、`diarize`、`min_speakers`、`max_speakers`、
+`metadata`。
 OpenAI async：`file`、`model`、`language`、`diarize`、`response_format`、
 `timestamp_granularities[]`。
+
+- `metadata`：可选 JSON **object**，UTF-8 编码后 ≤8192 字节；回显在每个 Job 文档中
+  （客户端记账用途，非正文）。
 
 - `response_format` ∈ {`json`(默认), `verbose_json`, `text`, `srt`}；其余 `400 invalid_request`。
 - `timestamp_granularities[]` ∈ {`segment`, `word`}；**`char` → `400 unsupported_option`**
