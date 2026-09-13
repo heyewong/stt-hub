@@ -469,6 +469,8 @@ def test_no_tracked_nas_artifact_carries_a_secret_shaped_value():
         "build-and-deploy.sh": DRIVER_PATH,
         "compose.env.example": COMPOSE_ENV_PATH,
         "secrets/README.md": SECRETS_README_PATH,
+        "smoke_public_e2e.py": NAS_DIR / "smoke_public_e2e.py",
+        "verify_endpoints.py": NAS_DIR / "verify_endpoints.py",
     }
     for label, path in cases.items():
         text = path.read_text(encoding="utf-8")

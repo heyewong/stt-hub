@@ -495,6 +495,53 @@ REMOTE
   rm -f "$script"
 }
 
+# --------------------------------------------------------------------------- #
+# verify-endpoints / smoke
+#
+# Both run a tracked Python script from the Server image on the compose network,
+# with the secret directory mounted read-only. They are the *functional*
+# acceptance steps: the endpoint check measures liveness on both published
+# bindings, the readiness breakdown, the three-principal separation and the
+# metrics surface; the smoke check drives one or more Jobs through
+# public create -> outbox -> JetStream -> Worker begin/source/complete -> public
+# result. Neither prints a credential.
+# --------------------------------------------------------------------------- #
+cmd_verify_endpoints() {
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+set -e
+$DOCKER run --rm --network stt-hub_default -u 10001:10001 \\
+  -v $NAS_ROOT/secrets:/run/secrets:ro \\
+  -v $NAS_ROOT/app/deploy/nas:/smoke:ro \\
+  stt-hub-server:j8 python /smoke/verify_endpoints.py \\
+    --server http://server:8080 \\
+    --public http://<lan-ip-a>:8188 \\
+    --public http://<forgejo-host>:8188
+REMOTE
+  say "verifying endpoints (liveness, readiness breakdown, panel auth, metrics)"
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
+cmd_smoke() {
+  local jobs="${1:-1}"
+  [[ "$jobs" =~ ^[0-9]+$ ]] || die "job count must be a number"
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+set -e
+$DOCKER run --rm --network stt-hub_default -u 10001:10001 \\
+  -v $NAS_ROOT/secrets:/run/secrets:ro \\
+  -v $NAS_ROOT/app/deploy/nas:/smoke:ro \\
+  stt-hub-server:j8 python /smoke/smoke_public_e2e.py \\
+    --server http://server:8080 --jobs $jobs
+REMOTE
+  say "driving $jobs Job(s) through the NAS transport"
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
 case "${1:-}" in
   preflight) shift; cmd_preflight "$@" ;;
   gen-secrets) shift; cmd_gen_secrets "$@" ;;
@@ -502,6 +549,8 @@ case "${1:-}" in
   build) shift; cmd_build "$@" ;;
   prepare) shift; cmd_prepare "$@" ;;
   up) shift; cmd_up "$@" ;;
+  verify-endpoints) shift; cmd_verify_endpoints "$@" ;;
+  smoke) shift; cmd_smoke "$@" ;;
   restart) shift; cmd_restart "$@" ;;
   status) shift; cmd_status "$@" ;;
   down) shift; cmd_down "$@" ;;
