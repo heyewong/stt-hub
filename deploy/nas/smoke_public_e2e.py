@@ -93,6 +93,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--poll-interval", type=float, default=0.5, help="seconds between polls"
     )
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help=(
+            "create the Jobs and stop: used to build a deliberate backlog while "
+            "no Worker is running, so the Server's outbox/publisher behaviour "
+            "and RSS under pending load can be observed before drain"
+        ),
+    )
     args = parser.parse_args(argv)
 
     import httpx
@@ -152,6 +161,13 @@ def main(argv: list[str] | None = None) -> int:
         # 2. Poll each job and record the *sequence* of states actually seen.
         #    The sequence is the evidence that the job moved through the
         #    execution plane rather than being answered from a cache.
+        if args.no_wait:
+            summary["state_paths"] = []
+            summary["jobs"] = created
+            summary["ok"] = summary["created"] == args.jobs and not summary["errors"]
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            return 0 if summary["ok"] else 1
+
         for job_id in created:
             seen: list[str] = []
             deadline = time.monotonic() + args.timeout

@@ -532,7 +532,13 @@ REMOTE
 
 cmd_smoke() {
   local jobs="${1:-1}"
+  local no_wait=""
   [[ "$jobs" =~ ^[0-9]+$ ]] || die "job count must be a number"
+  if [[ "${2:-}" == "--no-wait" ]]; then
+    no_wait="--no-wait"
+  elif [[ -n "${2:-}" ]]; then
+    die "usage: smoke [JOBS] [--no-wait]"
+  fi
   local script
   script="$(mktemp)"
   cat >"$script" <<REMOTE
@@ -541,22 +547,104 @@ $DOCKER run --rm --network stt-hub_default -u 10001:10001 \\
   -v $NAS_ROOT/secrets:/run/secrets:ro \\
   -v $NAS_ROOT/app/deploy/nas:/smoke:ro \\
   stt-hub-server:j8 python /smoke/smoke_public_e2e.py \\
-    --server http://server:8080 --jobs $jobs
+    --server http://server:8080 --jobs $jobs $no_wait
 REMOTE
-  say "driving $jobs Job(s) through the NAS transport"
+  if [[ -n "$no_wait" ]]; then
+    say "creating $jobs Job(s) without waiting (deliberate backlog)"
+  else
+    say "driving $jobs Job(s) through the NAS transport"
+  fi
   run_remote_script "$script"
   rm -f "$script"
+}
+
+# --------------------------------------------------------------------------- #
+# resources
+#
+# One snapshot of what the two containers actually cost on this host: container
+# memory/CPU, the main process's VmRSS/VmHWM and thread count, the JetStream
+# stream state, the host's free memory / load / swap-in+swap-out counters and
+# the deployment's disk footprint. Repeated snapshots taken while a backlog is
+# created and drained are what the J8 resource evidence is built from; this
+# command exists so the *shape* of the measurement is reproducible and so a
+# later operator can re-measure the same numbers.
+# --------------------------------------------------------------------------- #
+cmd_resources() {
+  local label="${1:-snapshot}"
+  [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || die "label must match [A-Za-z0-9._-]+"
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+echo "=== snapshot $label \$(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+echo "--- docker stats"
+$DOCKER stats --no-stream --format '{{.Name}} mem={{.MemUsage}} cpu={{.CPUPerc}}' stt-hub-server stt-hub-nats
+echo "--- main process"
+for c in stt-hub-server stt-hub-nats; do
+  p=\$($DOCKER inspect -f '{{.State.Pid}}' \$c)
+  echo "\$c pid=\$p"
+  grep -E '^(VmRSS|VmHWM|Threads)' /proc/\$p/status 2>/dev/null | sed 's/^/  /'
+done
+echo "--- container CPU time"
+$DOCKER stats --no-stream --format '{{.Name}} cpu={{.CPUPerc}}' stt-hub-server stt-hub-nats
+echo "--- jetstream stream state"
+wget -q -O - http://127.0.0.1:8222/jsz?streams=1 2>/dev/null | tr ',' '\n' | grep -E '"(name|messages|bytes|consumer_count|num_pending)"' | head -20
+echo "--- host"
+free -m
+cat /proc/loadavg
+grep -E '^(pswpin|pswpout)' /proc/vmstat
+echo "--- deployment disk (KiB)"
+du -sk $NAS_ROOT/state $NAS_ROOT/nats 2>/dev/null
+REMOTE
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
+# --------------------------------------------------------------------------- #
+# harness
+#
+# Starts/stops the `harness` profile's synthetic Worker. This is evidence
+# tooling, not part of the deployment: the harness runs the GPU-free
+# deterministic backend so the NAS *transport* can be exercised end to end
+# without the 4070. `stop` removes the container rather than only stopping it,
+# so a later `up` cannot silently bring a second consumer back.
+# --------------------------------------------------------------------------- #
+cmd_harness() {
+  local action="${1:?usage: harness start|stop|logs|ps}"
+  case "$action" in
+    start)
+      say "starting the synthetic harness Worker (profile: harness)"
+      compose "--profile harness up -d worker-harness"
+      compose "ps"
+      ;;
+    stop)
+      say "stopping and removing the synthetic harness Worker"
+      compose "--profile harness stop worker-harness" || true
+      compose "--profile harness rm -f worker-harness" || true
+      compose "ps"
+      ;;
+    logs)
+      nas_sudo "$DOCKER logs --tail 60 stt-hub-worker-harness"
+      ;;
+    ps)
+      nas_sudo "$DOCKER ps -a --filter name=stt-hub-worker-harness --format '{{.Names}} {{.Status}}'"
+      ;;
+    *)
+      die "usage: harness start|stop|logs|ps"
+      ;;
+  esac
 }
 
 case "${1:-}" in
   preflight) shift; cmd_preflight "$@" ;;
   gen-secrets) shift; cmd_gen_secrets "$@" ;;
   harness-env) shift; cmd_harness_env "$@" ;;
+  harness) shift; cmd_harness "$@" ;;
   build) shift; cmd_build "$@" ;;
   prepare) shift; cmd_prepare "$@" ;;
   up) shift; cmd_up "$@" ;;
   verify-endpoints) shift; cmd_verify_endpoints "$@" ;;
   smoke) shift; cmd_smoke "$@" ;;
+  resources) shift; cmd_resources "$@" ;;
   restart) shift; cmd_restart "$@" ;;
   status) shift; cmd_status "$@" ;;
   down) shift; cmd_down "$@" ;;
