@@ -57,18 +57,27 @@ def tone_wav(seconds: float = 1.0, rate: int = 16_000) -> bytes:
     """A deterministic 440 Hz tone as a mono 16-bit PCM WAV.
 
     Generated rather than read from a fixture so the smoke test has no external
-    input and its bytes are reproducible from this file alone.
+    input and its bytes are reproducible from this file alone. One second of
+    frames is built once and repeated, so a multi-megabyte payload costs almost
+    nothing to produce - which is what makes the large-upload RSS probe
+    practical on a two-core NAS.
     """
+    one_second = bytearray()
+    for index in range(rate):
+        value = int(12_000 * math.sin(2 * math.pi * 440.0 * index / rate))
+        one_second += struct.pack("<h", value)
+    whole = int(seconds)
+    remainder = seconds - whole
+    frames = bytes(one_second) * whole
+    if remainder:
+        frames += bytes(one_second[: int(remainder * rate) * 2])
+
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as handle:
         handle.setnchannels(1)
         handle.setsampwidth(2)
         handle.setframerate(rate)
-        frames = bytearray()
-        for index in range(int(seconds * rate)):
-            value = int(12_000 * math.sin(2 * math.pi * 440.0 * index / rate))
-            frames += struct.pack("<h", value)
-        handle.writeframes(bytes(frames))
+        handle.writeframes(frames)
     return buffer.getvalue()
 
 
@@ -94,6 +103,16 @@ def main(argv: list[str] | None = None) -> int:
         "--poll-interval", type=float, default=0.5, help="seconds between polls"
     )
     parser.add_argument(
+        "--input-mb",
+        type=float,
+        default=None,
+        help=(
+            "size of the synthesized upload in MiB (default: one second, ~32 KiB). "
+            "Used to put the Server's spooled-upload path and the Worker's "
+            "source relay under a realistic large payload"
+        ),
+    )
+    parser.add_argument(
         "--no-wait",
         action="store_true",
         help=(
@@ -108,7 +127,11 @@ def main(argv: list[str] | None = None) -> int:
 
     token = read_token()
     headers = {"Authorization": f"Bearer {token}"}
-    payload = tone_wav()
+    if args.input_mb:
+        # 16-bit mono at 16 kHz = 32 000 bytes per second of audio.
+        payload = tone_wav(seconds=args.input_mb * 1024 * 1024 / 32_000.0)
+    else:
+        payload = tone_wav()
     digest = hashlib.sha256(payload).hexdigest()
 
     summary: dict[str, Any] = {

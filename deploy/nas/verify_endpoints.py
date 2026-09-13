@@ -150,7 +150,16 @@ def main(argv: list[str] | None = None) -> int:
                 body = operator_json.json()
                 detail["keys"] = sorted(body.keys())
                 detail["job_count"] = len(body.get("jobs") or [])
-                detail["worker_count"] = len(body.get("workers") or [])
+                # The panel reports the single Worker under the `worker` key
+                # (ADR-0002 keeps exactly one); count whatever it actually sent
+                # rather than assuming a key name.
+                single = body.get("worker")
+                if isinstance(single, dict):
+                    detail["worker_count"] = 1
+                elif isinstance(single, list):
+                    detail["worker_count"] = len(single)
+                else:
+                    detail["worker_count"] = 0
                 # The panel's own aggregate counts are the honest answer to
                 # "did every Job reach a terminal state", so they are recorded
                 # verbatim (they carry counts and states, never content).
