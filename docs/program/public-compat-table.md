@@ -75,7 +75,7 @@ result/artifact schema、source types、cursor/limit、以及全部请求选项�
 | `min_speakers` | int 或 null | keep | C01 speaker options | 保留，语义不变（协议 §11 同上） |
 | `max_speakers` | int 或 null | keep | C01 speaker options | 保留，语义不变 |
 | `metadata` | JSON object，回显，≤8192 字节 | keep | C01；快照 §4 | 保留；继续参与 fingerprint，且不得进入日志/metrics/broker 消息（C05、协议 §2） |
-| `dispatch_attempts` | `int(row.get("dispatch_attempts") or 0)` | deprecate-null | C02 计数隔离；baseline §9.2；协议 §0 | 新 Job 恒为 `0`（不再增长）；历史 Job 返回历史只读值；**禁止**把 `delivery_count`/attempt 数写进该列，见 §6.3 |
+| `dispatch_attempts` | `int(row.get("dispatch_attempts") or 0)` | keep-semantics-change（字段保留，值对新 Job 恒 `0`，**不是** null；与 §6.3 一致） | C02 计数隔离；baseline §9.2；协议 §0 | 新 Job 恒为 `0`（不再增长）；历史 Job 返回历史只读值；**禁止**把 `delivery_count`/attempt 数写进该列，见 §6.3 |
 | `upstream` | `{provider, request_id}` | deprecate-null | C01 允许历史/null/弃用；不伪造 Nyralei | 子对象保留、值按 §6.1 处置 |
 | `result` | `{json, txt, srt}` locator 或全 `null` | keep | C01 result API；快照 §6 | 保留「只公示真实存在的制品」语义 |
 | `error` | `{code, message, retryable}` 或 null | keep | C01 error envelope 子集 | 保留；code 限 14 个错误码，message 继续为安全摘要（C05/B12） |
@@ -319,8 +319,10 @@ code→HTTP/retryable 单一映射整体 keep（C01；`server/errors.py` 为唯�
     internal 错误码（`stale_attempt`/`terminal_job`/`already_accepted`/`conflict_result`/
     `version_unsupported`/…）不进入 public `ERROR_CODES`；client/operator 凭据不能访问
     `/internal/*`，Worker 凭据不能调用 public Job 写路由。
-14. **迁移映射**：旧 `outbox.kind='submit'` 行在新链路只被唯一 publisher 消费；
-    旧 dispatcher 与新 publisher 不同时消费同一行（无双写）；
+14. **迁移映射**：旧 `outbox.kind='submit'` 行**仅历史只读**——**不**被翻译为 command、
+    **不**发布到 JetStream、**不**被新 publisher 消费（§6.5；PRD §9「旧非终态不自动迁入
+    新执行队列」）；J5 原子切换后新 public create 写 `kind='command'`。旧 dispatcher 与新
+    publisher **任何时刻不得同时 active**（无双写、无双消费）；
     command 消息中不含音频字节/transcript/私有路径/预签名 URL/token。
 
 ## 12. 弃用时间线

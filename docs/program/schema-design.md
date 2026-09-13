@@ -35,7 +35,7 @@
 ### 1.1 本设计新增的持久结构
 
 1. `execution_commands`：一个 Job 的**一个逻辑执行命令**（canonical），承载
-   command 生命周期与 begin 的 skip/execute 判定（protocol-v1 §4.1）。
+   command 生命周期与 begin 的 skip/execute 判定（protocol-v1 §2 command 状态集、§4 规则 1）。
 2. `attempts`：一次**被授权执行**，承载 begin 幂等、当前性判定与结果写权限
    （protocol-v1 §4.2–§4.5、§5）。
 3. `outbox` 扩展：新执行面在既有 outbox 表上增加 `command_id` 与 `kind='command'` 发布意图，
@@ -143,7 +143,7 @@ CREATE INDEX execution_commands_state ON execution_commands(state, updated_at, i
   进程重启、窗口外重复都不能为同一 Job 造出第二条命令。
 - `required_capabilities_json` 是 begin 时能力协商（protocol-v1 §11）的输入；不支持即
   durable `failed`（permanent，public `unsupported_option`），不静默降级。
-- `state` 域与 protocol-v1 §4.1 的对应见 §4.1。
+- `state` 域与 protocol-v1 §2 command 状态集的对应见 §4.1。
 
 ### 3.2 `attempts`（每次被授权执行）
 
@@ -236,9 +236,13 @@ CREATE TABLE worker_observations(
   last_activity_at TEXT,
   error_class TEXT,
   error_at TEXT,
+  gpu_vram_free_bytes INTEGER,
+  gpu_vram_total_bytes INTEGER,
   updated_at TEXT NOT NULL,
   CHECK (phase IN ('loading','idle','working','error')),
-  CHECK (json_valid(capabilities_json))
+  CHECK (json_valid(capabilities_json)),
+  CHECK (gpu_vram_free_bytes IS NULL OR gpu_vram_free_bytes >= 0),
+  CHECK (gpu_vram_total_bytes IS NULL OR gpu_vram_total_bytes >= 0)
 );
 CREATE INDEX worker_observations_seen ON worker_observations(last_seen_at, worker_id);
 ```
@@ -255,6 +259,9 @@ CREATE INDEX worker_observations_seen ON worker_observations(last_seen_at, worke
   offline（protocol-v1 §3.1/§12）。
 - 与 `attempts.last_activity_at` 分工：`last_seen_at` 只表示进程报活，`last_activity_at`
   表示执行进展；**不得**用 `last_seen_at` 证明 pipeline 健康（protocol-v1 §3.1）。
+- **GPU/VRAM 观测**：`gpu_vram_free_bytes`/`gpu_vram_total_bytes` 可空列，由 status 路由的
+  `gpu` 字段写入（PRD §7 面板需要）；**NULL = 未观测/unknown**，不是 `0`——面板须按 unknown
+  显示，不得把缺失渲染为 0。DDL 的 CHECK 只约束非负，不强制存在。
 - 不含任何 secret 字段：Worker 身份与 secret 由配置（secret 文件）提供，
   `worker_id` 是身份字符串，本表不存 token/hash。单 Worker 下这是 ADR-0002
   "配置固定 Worker identity + secret"的最小落地；将来多 Worker 若要库内身份表，
@@ -355,10 +362,10 @@ INSERT INTO protocol_meta(name, version, recorded_at)
 | `cancelled` | Job 取消（queued/submitting 可靠；processing best-effort） | `cancelled` | **skip** |
 | `exhausted` | 投递耗尽且无结果（protocol-v1 §9） | `failed`（`upstream_failed`/`retryable=false`） | **skip** |
 
-protocol-v1 §4.1 的"command 已满足或终结（`completed`/`failed`/`cancelled`/`exhausted`）"
-在本设计中落为：`completed` → command `satisfied`（Job `completed`），其余三个同名对应；
-begin 的 skip 谓词是 **Job 终态 或 command ∈ {satisfied, failed, cancelled, exhausted}**。
-两种写法判定结果相同（都不会创建 attempt）；本文把它写死，消除"以后决定"的空洞。
+protocol-v1 §2 的 command 状态集与 §4 的 skip 谓词（"command ∈
+`satisfied`/`failed`/`cancelled`/`exhausted` 或 Job 终态"）在本设计中落为下表：
+`completed` Job → command `satisfied`，其余同名对应。两种写法判定结果相同
+（都不创建 attempt）；本文把它写死，消除"以后决定"的空洞。
 
 ### 4.2 begin 决策（唯一创建/复用 attempt 的规则，§4 顺序不变量）
 
@@ -454,8 +461,10 @@ SQLite 的 CHECK 不能跨表表达该不变式，因此它在 J2 以存储不�
   （是按次恢复，不是按时间抢占）；写入只有 `Database._write` 一条路径。
 - **落配置**：单 Server 进程（一个容器/一个服务单元）、单 publisher，
   由部署配置与启动路径保证；legacy dispatcher 与新 publisher **互斥**：
-  同一进程不得同时启动两者，readiness 在两者同时启用时 fail-closed
-  （J3 落实；动机见 §8 交接风险 H1）。
+  同一进程不得同时启动两者，readiness 在两者同时启用时 fail-closed。
+  **切换时点是 J5 的原子切换**（不是 J3）：J3 只引入 transport，**不在生产启动路径激活**
+  新 publisher，生产消费者仍是 legacy dispatcher；J5 才移除 legacy dispatcher、
+  激活新 publisher 并改写 public create（动机见 §8 交接风险 H1，时序见 §6 汇总规则 2）。
 - 多 writer/多 Server 属 ADR-0002 冻结范围之外，不靠 schema 声称安全；
   J7/J8 以"单进程 + 单 publisher"为部署前提做 readiness 与资源验收。
 
@@ -549,9 +558,12 @@ J2 必须用**新契约测试**证明以下存储侧不变式（每条给出可�
 - J2 只落地 schema/store 与内部接口，**不得**在 `server/intake.py` 等启动路径上启用新
   命令创建（public create 继续写 `kind='submit'`，直到 J5 接线）；否则在旧 dispatcher
   仍在运行时，新命令的发布意图会被静默退休。
-- J3 用新 publisher 替换 outbox 消费者时，必须在同一次改动中移除/停用 legacy dispatcher
-  的启动，并让 readiness 在"两者同时启用"时 fail-closed；J3 证据需证明
-  `kind='command'` 行不会被 legacy 路径改写状态。
+- J3 引入新 publisher，但**不在生产启动路径激活**它（command 行只由隔离测试/内部驱动
+  产生），生产 outbox 消费者仍是 legacy dispatcher；因此 J3–J5 之间**不存在**"有 submit 行
+  却无消费者"的窗口。
+- **J5 做原子切换**：必须在同一次改动中移除/停用 legacy dispatcher 的启动、激活新 publisher、
+  并改写 public create；readiness 在"两者同时启用"时 fail-closed。J3 的证据需证明隔离测试中
+  `kind='command'` 行不会被 legacy 路径改写状态；J5 的证据需证明切换后不再有 submit 生产。
 - 这条不是语义变更，而是两个消费者在同一张表上的互斥约束；若不接受该约束，
   备选是让新执行面不使用 `outbox`（见开放项 O2），但那会改变 B04 的措辞解释。
 
@@ -583,10 +595,11 @@ J2 必须用**新契约测试**证明以下存储侧不变式（每条给出可�
 - **O2（outbox 复用 vs 独立队列表）**：本设计让新执行面复用 `outbox` 以保持
   "Job+outbox 同事务"（B04/C02）字面成立（§3.3）。若 lead 倾向让
   `execution_commands` 自身充当发布队列（outbox 仅供旧面），需明确 B04 的措辞解释。
-- **O3（command 终态集合）**：`failed`/`cancelled` 是本设计对 protocol-v1 §4.1
-  "终结集合"的落库澄清（skip 行为不变）。若 protocol-v1 要冻结为仅
+- **O3（command 终态集合）**：`failed`/`cancelled` 是本设计对 protocol-v1 §2
+  command 状态集"终结集合"的落库澄清（skip 行为不变）。**已由 §9.1 决策采纳**
+  （含 `failed`/`cancelled`）。以下为当时保留的备选分析：若 protocol-v1 只冻结为
   `{pending, sent, satisfied, exhausted}`，begin 的 skip 谓词需改为同时看 Job 终态——
-  行为等价，但两文档必须同时修订（protocol-v1 已冻结，需 lead 决定修订方式）。
+  行为等价，但两文档必须同时修订。
 - **O4（新 id 前缀）**：`attempt_id`=`att_`+32 hex、`artifact_id`=`art_`+32 hex 为本文新增；
   `cmd_`/`tr_` 已冻结。若 lead 希望统一开前缀清单，请在 J2 前追加到 protocol-v1。
 - **O5（Worker 身份存储）**：本设计不建凭据表，Worker 身份与 secret 由配置注入（§3.4）。
@@ -596,7 +609,7 @@ J2 必须用**新契约测试**证明以下存储侧不变式（每条给出可�
 
 | ID | 决策 | 交接约束 |
 | --- | --- | --- |
-| H1 | **确认风险成立**，按"单一 publisher、不双写两个执行面"处理：J2 不在启动/公开路径启用新命令创建；J3 替换消费者时同改移除 legacy dispatcher，并让 readiness 在两者同启时 fail-closed | J2/J3；已同步写入 `protocol-v1.md` §2 |
+| H1 | **确认风险成立**，按"单一 publisher、不双写两个执行面"处理：J2 不在启动/公开路径启用新命令创建；J3 引入 transport 但**不在生产启动路径激活**新 publisher（生产消费者仍是 legacy dispatcher）；**J5 原子切换**（移除 legacy dispatcher + 激活新 publisher + public 改写），readiness 在两者同启时 fail-closed | J2/J3/J5；已同步 `protocol-v1.md` §2、本文件 §5.3/§6 规则2/§8、`public-compat-table.md` §6.5 |
 | O1 | **确认属测试演进，不是语义放宽**。旧 M1 测试把"facade-only 边界"（5 张表、`applied_versions==[1,2]`、`BANNED_TOKENS` 含 `worker_id`）写成硬断言，ADR-0002 已把执行面移入 Server，故 J2 必须重定其范围。**条件**：只能放宽"表集合/schema 版本/执行面词汇"，必须保留 lease/DLQ/第二队列/通用调度器禁令，且**不得**放宽幂等、终态、SSRF、result/artifact 原子性等语义断言 | J2；重定后的测试须在 evidence 中逐条列出"放宽了什么、保留了什么" |
 | O2 | **采纳复用 `outbox`**（新增 `kind='command'` + `command_id`），保持 B04/C02"Job+outbox 同事务"字面成立；不新建第二个发布队列。代价是必须执行 H1 的单一消费者约束 | J2/J3 |
 | O3 | **采纳落库澄清**：command 状态集含 `failed`/`cancelled`。已同步修订 `protocol-v1.md` §2（新增 command 状态集与 skip 谓词）与 §4，两文档一致 | 已在 J1 内修订 |

@@ -279,6 +279,35 @@ def test_protocol_doc_defines_the_atomic_consumer_cutover():
     assert "不**翻译为 command" in text or "不翻译为 command" in text
 
 
+def test_all_design_docs_agree_on_the_consumer_cutover():
+    """J1-R2-01: the cutover is J5-atomic in every document, with no stale J3 text."""
+    docs = {
+        "protocol-v1": _program_doc("protocol-v1.md"),
+        "public-compat-table": _program_doc("public-compat-table.md"),
+        "schema-design": _program_doc("schema-design.md"),
+    }
+    for name, text in docs.items():
+        assert "原子切换" in text, name
+        assert "不在生产启动路径激活" in text, name
+    schema = docs["schema-design"]
+    # The superseded "J3 replaces the consumer" instruction must not survive.
+    assert "J3 落实" not in schema
+    assert "J3 用新 publisher 替换 outbox 消费者" not in schema
+    assert "（J3 落实" not in schema
+    # And the J3-removes-legacy handoff text must be gone.
+    assert "J3 证据需证明" not in schema or "J5" in schema
+    assert "只被唯一 publisher 消费" not in docs["public-compat-table"]
+
+
+def test_schema_design_persists_the_worker_gpu_observation():
+    """The status route reports GPU/VRAM; the schema must have somewhere to put it."""
+    schema = _program_doc("schema-design.md")
+    assert "gpu_vram_free_bytes" in schema
+    assert "gpu_vram_total_bytes" in schema
+    # Unknown must be NULL, not 0.
+    assert "NULL = 未观测" in schema or "NULL = 未观测/unknown" in schema
+
+
 def test_protocol_doc_declares_id_shapes_and_limits():
     text = _program_doc("protocol-v1.md")
     assert "^cmd_[0-9a-f]{32}$" in text or "`cmd_` + 32 位小写 hex" in text

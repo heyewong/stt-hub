@@ -208,9 +208,9 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 2. 同 `(worker_id, incarnation, start_request_id)` 已有 attempt → **先校验**该 attempt 的
    `command_id`/`job_id` 与本次 begin 一致：一致则返回**同一** `attempt_id`（begin 重放幂等，
    不新建）；不一致 → `400 invalid_payload`（`start_request_id_reused_for_other_command`）。
-3. 现有 active attempt **且 `worker_id`、`incarnation` 三者相同**，且 `broker.delivery_count`
-   与 `broker.redelivered` **均存在且与创建该 attempt 时记录的投递事实相等** →
-   返回该 active attempt（同一次投递的重投重放，不新建）。
+3. 现有 active attempt **且其 `worker_id`、`incarnation` 与本次 begin 相同**，且
+   `broker.delivery_count` 与 `broker.redelivered` **均存在且与创建该 attempt 时记录的
+   投递事实相等** → 返回该 active attempt（同一次投递的重投重放，不新建）。
 4. 否则（新投递 / 崩溃后的重投 / **不同 incarnation** / **投递事实缺失或不等**）→
    **supersede**：将旧 active attempt 置 `superseded`，创建新 attempt 为 `active`。
 5. 同 command 任意时刻**至多一个** active attempt。
@@ -262,7 +262,7 @@ Worker **一律 ACK**，不尝试写 canonical 结果、不把 `conflict_result`
 | 获得执行授权 | `execute` | 执行 pipeline |
 | 结果被 durable 接受 | `200 accepted` | **ACK** |
 | 重复 complete 且内容相同 | `200 already_accepted` | **ACK**（跳过 GPU） |
-| complete 内容与已接受结果冲突（Job 非终态） | `409 conflict_result` | **ACK**（command 实际已满足）；对本地该 attempt 记 permanent fail（§9），不重投 |
+| complete 内容与已接受结果冲突（**仅在终态优先规则不适用时**，即 Job 非终态） | `409 conflict_result` | **ACK**（command 实际已满足）；对本地该 attempt 记 permanent fail（§9），不重投 |
 | 非 current attempt | `409 stale_attempt` | 停止提交；见下"stale ACK 规则" |
 | Job 已终态 | `409 terminal_job` | **ACK**；按终态处理 |
 | Worker 凭据缺失/无效 | `401 unauthorized` | 不 ACK；Worker 配置错误，上报运维，不自旋重试 |
