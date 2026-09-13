@@ -63,6 +63,43 @@ def _scalar(connection: sqlite3.Connection, query: str) -> int | None:
     return int(row[0]) if row is not None else None
 
 
+#: Table -> the columns whose values, in sorted order, identify the rows. The
+#: digest covers ids and states only: no filename, locator, payload, token or
+#: transcript text ever enters it, so it is safe to put in evidence.
+_IDENTITY_COLUMNS: dict[str, tuple[str, ...]] = {
+    "jobs": ("id", "status"),
+    "outbox": ("id", "kind", "status"),
+    "execution_commands": ("id", "state", "job_id"),
+    "attempts": ("id", "command_id", "state", "worker_id"),
+}
+
+
+def _identity_digest(connection: sqlite3.Connection, table: str, columns: tuple[str, ...]) -> str | None:
+    """A stable digest of the table's ``(id, state)`` rows.
+
+    Counts alone cannot tell "the same 164 rows" from "164 different rows"; a
+    digest over the ordered identity columns can, and it is what makes the
+    restart/SIGTERM/restore comparisons statements about the same rows rather
+    than about the same totals.
+    """
+    import hashlib
+
+    try:
+        rows = connection.execute(
+            f"SELECT {', '.join(columns)} FROM {table} ORDER BY {columns[0]}"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    digest = hashlib.sha256()
+    for row in rows:
+        digest.update(
+            ("|".join("" if value is None else str(value) for value in row) + "\n").encode(
+                "utf-8"
+            )
+        )
+    return digest.hexdigest()[:16]
+
+
 def fingerprint(monitor_url: str | None) -> dict[str, Any]:
     report: dict[str, Any] = {}
     connection = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
@@ -74,6 +111,10 @@ def fingerprint(monitor_url: str | None) -> dict[str, Any]:
             connection, "execution_commands", "state"
         )
         report["attempts_by_state"] = _grouped(connection, "attempts", "state")
+        for table, columns in _IDENTITY_COLUMNS.items():
+            report[f"{table}_identity_digest"] = _identity_digest(
+                connection, table, columns
+            )
     finally:
         connection.close()
 
