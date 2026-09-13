@@ -156,6 +156,36 @@ ENV_COMMAND_MAX_BYTES = "STT_HUB_COMMAND_MAX_BYTES"
 ENV_OUTBOX_MAX_PENDING = "STT_HUB_OUTBOX_MAX_PENDING"
 ENV_JS_PUBLISHER_ENABLED = "STT_HUB_JS_PUBLISHER_ENABLED"
 
+# --------------------------------------------------------------------------- #
+# J4: internal Worker HTTP v1 (Server side of the protocol)
+# --------------------------------------------------------------------------- #
+#
+# These are the *Server's* view of the single Worker: the identity it accepts and
+# the secret it compares (constant time, hash to hash), plus the payload and
+# observation bounds protocol-v1 sections 3/10/12 name. The Worker process has
+# its own variables (``STT_HUB_SERVER_URL``, ``STT_HUB_STALL_TIMEOUT_SECONDS``,
+# ...): those are read by ``stt_hub.worker.config``, not here, because the Server
+# never needs the broker URL, the backend or the stall budget.
+#: Worker identity accepted on ``X-Worker-Id``. Single Worker (ADR-0002): this
+#: is a configured identity, not a database table (schema-design O5).
+ENV_WORKER_ID = "STT_HUB_WORKER_ID"
+#: Worker secret, compared as ``sha256`` against the presented bearer token. No
+#: default: an unset secret makes ``/internal/v1`` answer 401 (fail closed)
+#: rather than accepting any caller.
+ENV_WORKER_TOKEN = "STT_HUB_WORKER_TOKEN"
+#: Ordinary internal JSON body ceiling (protocol-v1 section 3).
+ENV_INTERNAL_JSON_MAX_BYTES = "STT_HUB_INTERNAL_JSON_MAX_BYTES"
+#: Inline result ceiling (protocol-v1 sections 3/8). Keep it in step with
+#: the execution-store module's own inline gate, which is the authority.
+ENV_MAX_INLINE_RESULT_BYTES = "STT_HUB_MAX_INLINE_RESULT_BYTES"
+#: Streamed ``result-artifact`` ceiling.
+ENV_MAX_RESULT_ARTIFACT_BYTES = "STT_HUB_MAX_RESULT_ARTIFACT_BYTES"
+#: ``last_seen_at`` staleness threshold: past this, a panel must show
+#: ``offline``/``unknown`` - never ``healthy``/0 (protocol-v1 section 3.1).
+ENV_WORKER_STALE_SECONDS = "STT_HUB_WORKER_STALE_SECONDS"
+#: Lifetime of one short-lived source authorization (protocol-v1 section 7).
+ENV_SOURCE_GRANT_TTL_SECONDS = "STT_HUB_SOURCE_GRANT_TTL_SECONDS"
+
 #: Not in the PRD section 9 list. WP3 part 2 requires "presigned passthrough by
 #: default, controlled relay as the fallback" but the PRD names no switch for it;
 #: these six variables are that switch plus the credential material. All six are
@@ -260,6 +290,35 @@ DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_COMMAND_MAX_BYTES = 4096
 DEFAULT_OUTBOX_MAX_PENDING = 10_000
 
+# --------------------------------------------------------------------------- #
+# J4 defaults: internal Worker HTTP v1
+# --------------------------------------------------------------------------- #
+
+#: Ordinary internal JSON ceiling, 64 KiB (protocol-v1 section 3). ``progress``
+#: and ``worker/status`` are capped tighter by the route itself (8 KiB): they are
+#: small observation documents, and a large body there is a caller bug.
+DEFAULT_INTERNAL_JSON_MAX_BYTES = 65_536
+
+#: Inline result ceiling, 1 MiB (protocol-v1 section 3/8). Mirrors
+#: the execution-store module's own gate; the store remains the authority.
+DEFAULT_MAX_INLINE_RESULT_BYTES = 1_048_576
+
+#: Streamed artifact ceiling, 8 MiB. Larger than the inline budget because this
+#: is the path a big result is supposed to take; the Server still refuses a body
+#: past this instead of writing it, and the canonical result is never broadcast
+#: through the broker (PRD section 6).
+DEFAULT_MAX_RESULT_ARTIFACT_BYTES = 8_388_608
+
+#: ``last_seen_at`` staleness threshold, 60 seconds (protocol-v1 section 3.1).
+#: Read-time derivation only: nothing is written when it lapses, and there is no
+#: scanner that flips a row to ``offline``.
+DEFAULT_WORKER_STALE_SECONDS = 60.0
+
+#: Source grant lifetime, 5 minutes (protocol-v1 section 7). Deliberately short:
+#: the authorization only has to survive from "begin" to "the first byte", and a
+#: Worker that needs it again asks for a fresh one.
+DEFAULT_SOURCE_GRANT_TTL_SECONDS = 300.0
+
 #: Default connect timeout for a URL source relay, in seconds. Deliberately
 #: short: a source host that cannot complete a TCP/TLS handshake in ten seconds
 #: is not a source this facade should be waiting on before it has even started
@@ -307,6 +366,7 @@ SECRET_FIELDS = (
     "garage_access_key",
     "garage_secret_key",
     "garage_session_token",
+    "worker_token",
 )
 
 #: Number of hex characters kept when fingerprinting a secret. Twelve hex
@@ -610,6 +670,20 @@ class Settings:
     #: ``stt_hub.server.jetstream.assert_single_active_consumer``.
     nats_publisher_enabled: bool = False
 
+    # -- J4: internal Worker HTTP v1 (mounted; the publisher stays off) ------ #
+    #: The one Worker identity ``/internal/v1`` accepts (single Worker,
+    #: ADR-0002). Client/operator credentials never match it, and the Worker
+    #: credential never matches a client.
+    worker_id: str = "w1"
+    #: Worker secret. ``None`` (the default) makes every ``/internal/*`` request
+    #: answer 401: an unconfigured Server exposes no internal surface at all.
+    worker_token: str | None = field(default=None, repr=False)
+    internal_json_max_bytes: int = DEFAULT_INTERNAL_JSON_MAX_BYTES
+    max_inline_result_bytes: int = DEFAULT_MAX_INLINE_RESULT_BYTES
+    max_result_artifact_bytes: int = DEFAULT_MAX_RESULT_ARTIFACT_BYTES
+    worker_stale_seconds: float = DEFAULT_WORKER_STALE_SECONDS
+    source_grant_ttl_seconds: float = DEFAULT_SOURCE_GRANT_TTL_SECONDS
+
     # -- construction ------------------------------------------------------- #
 
     @classmethod
@@ -813,6 +887,26 @@ class Settings:
                 env, ENV_OUTBOX_MAX_PENDING, default=DEFAULT_OUTBOX_MAX_PENDING
             ),
             nats_publisher_enabled=_flag(env, ENV_JS_PUBLISHER_ENABLED, default=False),
+            # -- J4 internal Worker HTTP v1 (mounted; nothing activated) ---- #
+            worker_id=_optional(env, ENV_WORKER_ID) or "w1",
+            worker_token=_optional_secret(env, ENV_WORKER_TOKEN),
+            internal_json_max_bytes=_positive_int(
+                env, ENV_INTERNAL_JSON_MAX_BYTES, default=DEFAULT_INTERNAL_JSON_MAX_BYTES
+            ),
+            max_inline_result_bytes=_positive_int(
+                env, ENV_MAX_INLINE_RESULT_BYTES, default=DEFAULT_MAX_INLINE_RESULT_BYTES
+            ),
+            max_result_artifact_bytes=_positive_int(
+                env,
+                ENV_MAX_RESULT_ARTIFACT_BYTES,
+                default=DEFAULT_MAX_RESULT_ARTIFACT_BYTES,
+            ),
+            worker_stale_seconds=_positive_float(
+                env, ENV_WORKER_STALE_SECONDS, default=DEFAULT_WORKER_STALE_SECONDS
+            ),
+            source_grant_ttl_seconds=_positive_float(
+                env, ENV_SOURCE_GRANT_TTL_SECONDS, default=DEFAULT_SOURCE_GRANT_TTL_SECONDS
+            ),
         )
 
     # -- derived paths ------------------------------------------------------ #

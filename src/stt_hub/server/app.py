@@ -69,6 +69,7 @@ from stt_hub.server import auth as auth_module
 from stt_hub.server import errors as errors_module
 from stt_hub.server import db as store
 from stt_hub.server import intake as intake_module
+from stt_hub.server import internal_api
 from stt_hub.server.errors import (
     _STORE_EXCEPTIONS,
     ApiError,
@@ -1214,6 +1215,16 @@ def create_app(
             raise ApiError("internal_error", "artifact is missing")
 
         return FileResponse(path, media_type=media_type)
+
+    # -- internal Worker surface (J4) --------------------------------------- #
+    #
+    # ``/internal/v1`` is mounted here and nowhere else. Mounting is the *whole*
+    # J4 runtime change: it activates no publisher, rewrites no public create
+    # path and touches no readiness check (H1 - J5 owns the atomic cutover). The
+    # API is authenticated against the configured Worker identity/secret only, so
+    # a client credential cannot reach it, and its canonical decisions are calls
+    # into the J2 store rather than a second state machine.
+    internal_api.install_internal_api(app)
 
     # The header stamping middleware has to sit *outside* everything Starlette
     # builds, including `ServerErrorMiddleware`, because an exception handler

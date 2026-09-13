@@ -1532,6 +1532,15 @@ def test_no_production_module_creates_a_command_outside_the_store():
     J3 switch defaults to ``false``. Nothing else was widened: the store module
     is still unique, ``db.py``'s reference is still a function-local import, and
     no public path may name ``accept_command`` or ``kind='command'``.
+
+    **J4 re-scope (widened, and only this)**: ``server/internal_api.py`` -- the
+    authenticated ``/internal/v1`` Worker surface J4 mounts -- is a fourth
+    permitted reader (begin/source/progress/result/fail/status/command, all
+    through the store's own calls). It is permitted because it still creates no
+    command: the assertions below keep ``accept_command``/``kind='command'`` out
+    of ``intake.py``/``app.py``, and J4 adds no production publisher. The
+    permitted set stays exact, so a fifth reader is still a deliberate decision
+    that has to change this test.
     """
     sources = {
         f"stt_hub/{path.relative_to(SRC_ROOT).as_posix()}": path.read_text(encoding="utf-8")
@@ -1541,14 +1550,18 @@ def test_no_production_module_creates_a_command_outside_the_store():
     store_modules = {name for name in sources if name.endswith("server/execution_store.py")}
     assert len(store_modules) == 1, sorted(store_modules)
 
-    # Nothing outside the store module, db.py's settlement seam and the J3
-    # transport imports it. The allowed set is exact, so a fourth reader is a
-    # deliberate decision that has to change this test, not an accident.
+    # Nothing outside the store module, db.py's settlement seam, the J3
+    # transport and the J4 internal surface imports it. The allowed set is
+    # exact, so a fifth reader is a deliberate decision that has to change this
+    # test, not an accident.
     transport_modules = {name for name in sources if name.endswith("server/jetstream.py")}
     assert len(transport_modules) == 1, sorted(transport_modules)
+    internal_modules = {name for name in sources if name.endswith("server/internal_api.py")}
+    assert len(internal_modules) == 1, sorted(internal_modules)
     allowed = (
         store_modules
         | transport_modules
+        | internal_modules
         | {name for name in sources if name.endswith("server/db.py")}
     )
     for name, text in sources.items():

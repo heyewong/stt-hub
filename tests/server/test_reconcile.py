@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -1225,3 +1226,81 @@ def test_every_declared_counter_is_a_real_attribute() -> None:
     for name in Metrics.DISPATCH_COUNTERS:
         assert hasattr(Metrics, name), name
         assert isinstance(getattr(Metrics(), name), int), name
+
+
+# --------------------------------------------------------------------------- #
+# 7. J2-R2-O1: the new execution plane cannot reach the legacy completion path
+# --------------------------------------------------------------------------- #
+
+
+def test_a_new_plane_job_can_never_reach_the_legacy_completion_path(
+    database: store.Database, settings: Settings
+) -> None:
+    """J2-R2-O1: `CompletedWithoutArtifactError` cannot meet this reconciler.
+
+    J2-R2-O1 recorded that ``CompletedWithoutArtifactError`` is a ``StoreError``
+    while ``_store_result`` only catches ``InvalidTransitionError``. J4 mounts the
+    internal Worker surface but does **not** wire the new execution plane into the
+    public path (H1), and the two still cannot meet, for two independent reasons:
+
+    * a new-plane Job carries an ``execution_commands`` row and keeps
+      ``reconcile_after`` NULL, so :meth:`Reconciler.due_jobs` never selects it;
+    * even with a deadline forced onto it, ``upstream_request_id`` is NULL for
+      every new-plane Job (schema-design section 6), so ``reconcile_job`` takes
+      the no-correlation branch and never enters ``_reconcile_result``.
+
+    The second half pins that the completion guard is still armed: a generic
+    ``set_status(..., 'completed')`` for such a Job is refused and nothing moves.
+    """
+    from stt_hub.server import execution_store as es  # noqa: PLC0415 - local on purpose
+
+    command_id = es.new_command_id()
+    job_id = "tr_" + uuid.uuid4().hex
+    payload = es.command_payload_json(
+        command_id=command_id, job_id=job_id, source_type="upload", model=MODEL
+    )
+    es.accept_command(
+        database,
+        client_id=CLIENT_ID,
+        source_type="upload",
+        source_locator_json=json.dumps({"kind": "file", "key": "inputs/placeholder.bin"}),
+        model=MODEL,
+        outbox_payload_json=payload,
+        job_id=job_id,
+        command_id=command_id,
+    )
+    database.set_status(job_id, "submitting")
+    es.begin_attempt(
+        database,
+        command_id=command_id,
+        job_id=job_id,
+        worker_id="w1",
+        incarnation="inc_" + "a" * 32,
+        start_request_id="sr_" + uuid.uuid4().hex,
+        delivery_count=1,
+        redelivered=False,
+    )
+
+    # 1. Not selected: no reconcile deadline, and the new plane never sets one.
+    ledger = _ledger()
+    client = _ordered_client(settings, ledger)
+    reconciler = _reconciler(database, settings, client, recorder=_recorder())
+    assert database.get_job(job_id)["reconcile_after"] is None
+    assert reconciler.due_jobs(now=10 ** 9) == []
+
+    # 2. Even forced onto the reconcile path, the correlation branch stops it
+    #    before any result write (and therefore before the completed guard).
+    database.set_reconcile_after(job_id, 0.0)
+    assert {row["id"] for row in reconciler.due_jobs(now=1.0)} == {job_id}
+    outcome = reconciler.reconcile_job(job_id, now=2.0)
+    assert outcome.action in {ACTION_UNCHANGED, ACTION_FAILED, ACTION_PENDING}
+    assert ledger == []  # no upstream call is even attempted without a request id
+    assert database.get_job(job_id)["status"] in {"processing", "failed"}
+    assert database.get_job(job_id)["result_locator_json"] is None
+
+    # 3. The guard itself is unchanged: the generic completed write is refused.
+    database.set_reconcile_after(job_id, None)
+    with pytest.raises(es.CompletedWithoutArtifactError):
+        database.set_status(job_id, "completed")
+    assert database.get_job(job_id)["status"] != "completed"
+    assert es.read_command(database, command_id)["state"] == "sent"

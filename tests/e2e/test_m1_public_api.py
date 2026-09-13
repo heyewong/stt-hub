@@ -84,6 +84,20 @@ EXPECTED_PATHS: dict[str, set[str]] = {
     "/v1/audio/transcriptions": {"post"},
 }
 
+#: The frozen internal Worker surface J4 mounts (protocol-v1 section 3). It is
+#: deliberately **not** in :data:`EXPECTED_PATHS`: this set is checked only in
+#: the raw route table and must never appear in the public OpenAPI document.
+EXPECTED_INTERNAL_PATHS = {
+    "/internal/v1/attempts/begin",
+    "/internal/v1/attempts/{attempt_id}/source",
+    "/internal/v1/attempts/{attempt_id}/progress",
+    "/internal/v1/attempts/{attempt_id}/result-artifact",
+    "/internal/v1/attempts/{attempt_id}/complete",
+    "/internal/v1/attempts/{attempt_id}/fail",
+    "/internal/v1/worker/status",
+    "/internal/v1/commands/{command_id}",
+}
+
 #: Sentinel for "the client did not send this field at all", which is different
 #: from sending it as ``null`` (a rejected value for ``version_id``).
 _UNSET: object = object()
@@ -2930,23 +2944,54 @@ def test_openapi_paths_are_exactly_the_public_route_set(app) -> None:
 
 
 def test_no_worker_or_internal_route_exists(app) -> None:
+    """The facade exposes no worker protocol on any **public** route.
+
+    **J4 re-scope (ADR-0002, and only this).** Until J4 this test asserted that
+    the words ``internal``/``worker`` could not appear in *any* route path at
+    all, because the facade had no execution plane. ADR-0002 moved the execution
+    plane into the Server, and J4 mounts the frozen internal Worker surface at
+    ``/internal/v1``: those eight routes are a *deliberate* part of the Server,
+    not a leaked public API. What stays forbidden is exactly what the old
+    assertion protected - the public surface must never carry internal
+    vocabulary, the internal surface must not be advertised in the public
+    OpenAPI document, and no route anywhere may expose a second worker protocol
+    (``workers``/``register``/``heartbeat``/``claim``/``lease``/``admin``).
+
+    The widening is bounded on both sides: the internal paths are pinned to the
+    frozen eight, so an *extra* internal route - or a public route that happens
+    to be named ``/progress`` - still fails here.
+    """
     paths = list(app.openapi()["paths"])
     routes = [getattr(route, "path", "") for route in app.router.routes]
     documents = app.openapi()
 
+    # 1. The public OpenAPI contract advertises no internal vocabulary: the
+    #    internal routes are mounted with ``include_in_schema=False``
+    #    (protocol-v1 section 3: not part of public v1).
     for path in paths:
         lowered = path.lower()
         for token in FORBIDDEN_PATH_TOKENS:
             assert token not in lowered.split("/"), f"{path} exposes {token!r}"
-
-    for path in routes:
-        lowered = str(path).lower()
-        for token in FORBIDDEN_PATH_TOKENS:
-            assert token not in lowered.split("/"), f"route {path} exposes {token!r}"
-
     serialized = json.dumps(documents).lower()
     for token in ("worker", "lease", "heartbeat"):
         assert token not in serialized
+
+    # 2. In the raw route table (which /metrics labels and the router uses) the
+    #    only paths carrying internal vocabulary are exactly the frozen internal
+    #    surface. Everything else is still scanned with the original list, and
+    #    the second-worker-protocol words are refused anywhere at all.
+    internal_routes = {
+        str(route) for route in routes if "internal" in str(route).lower().split("/")
+    }
+    assert internal_routes == EXPECTED_INTERNAL_PATHS, sorted(internal_routes)
+    for path in routes:
+        if str(path) in EXPECTED_INTERNAL_PATHS:
+            continue
+        lowered = str(path).lower()
+        for token in FORBIDDEN_PATH_TOKENS:
+            assert token not in lowered.split("/"), f"route {path} exposes {token!r}"
+    for token in ("register", "heartbeat", "claim", "lease", "admin", "workers"):
+        assert not any(token in str(path).lower().split("/") for path in routes)
 
 
 def test_openapi_document_has_no_worker_auth_scheme(app) -> None:

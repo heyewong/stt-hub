@@ -80,8 +80,12 @@ __all__ = [
     "accept_command",
     "begin_attempt",
     "is_current_attempt",
+    "attempt_authorization",
     "report_progress",
     "submit_result",
+    "complete_uploaded_result",
+    "stage_result_upload",
+    "result_locator_json",
     "fail_attempt",
     "settle_exhausted",
     "record_publish_ack",
@@ -92,9 +96,15 @@ __all__ = [
     "list_attempts",
     "get_artifact",
     "list_artifacts",
+    "read_command",
+    "read_command_for_job",
+    "read_attempt",
+    "read_attempt_history",
+    "read_committed_artifact",
     "command_payload_json",
     "record_worker_observation",
     "get_worker_observation",
+    "MAX_RESULT_ARTIFACT_BYTES",
 ]
 
 # --------------------------------------------------------------------------- #
@@ -135,6 +145,14 @@ REQUIRED_CAPABILITIES = frozenset({"word_timestamps", "diarization"})
 
 #: Inline result ceiling (protocol-v1 section 3).
 MAX_INLINE_RESULT_BYTES = 1048576
+
+#: Hard ceiling for a streamed ``result-artifact`` upload. The internal route
+#: enforces the configured budget first; this constant is the module-level
+#: ceiling the store itself will not write past, so a misconfigured deployment
+#: cannot turn the artifact upload into an unbounded write. It only bounds
+#: *bytes*: a result larger than this must be split by the caller, not silently
+#: truncated.
+MAX_RESULT_ARTIFACT_BYTES = 8388608
 
 #: The Job status each terminal command state settles to (schema-design §4.1).
 #: Kept as one table so the command and Job vocabularies cannot drift apart.
@@ -365,6 +383,37 @@ class _Staged:
     size_bytes: int
 
 
+def _result_key(job_id: str, artifact_id: str) -> str:
+    """The one relative key layout for a canonical result artifact file.
+
+    Kept as a single function so :meth:`ResultFileStore.stage` and
+    :func:`result_locator_json` (used when ``complete`` references a previously
+    uploaded artifact) can never drift apart.
+    """
+    return f"results/{job_id}/{artifact_id}.json"
+
+
+def _file_locator_json(relative_key: str) -> str:
+    """The Server-owned ``{"kind": "file", "key": ...}`` locator document."""
+    return canonical_json({"kind": "file", "key": relative_key})
+
+
+def result_locator_json(job_id: str, artifact_id: str) -> str:
+    """Locator document for a result artifact uploaded for ``job_id``.
+
+    ``artifact_id`` is validated against the frozen ``art_`` + 32 hex shape
+    (protocol-v1 section 0) before it is used to build a relative key, so a
+    caller cannot smuggle a traversal into the key. The returned document is a
+    *relative* locator: never an absolute path, a presigned URL or a credential
+    (C04).
+    """
+    if not _ID_RE.match(job_id or "") or not job_id.startswith("tr_"):
+        raise store.InvalidInputError(f"bad job id: {job_id!r}")
+    if not _ID_RE.match(artifact_id or "") or not artifact_id.startswith("art_"):
+        raise store.InvalidInputError(f"bad artifact id: {artifact_id!r}")
+    return _file_locator_json(_result_key(job_id, artifact_id))
+
+
 class ResultFileStore:
     """Server-owned artifact files under one configured root.
 
@@ -382,7 +431,7 @@ class ResultFileStore:
     # -- locator plumbing --------------------------------------------------- #
 
     def locator_json(self, relative_key: str) -> str:
-        return canonical_json({"kind": "file", "key": relative_key})
+        return _file_locator_json(relative_key)
 
     @staticmethod
     def locator_key(locator_json: str) -> str:
@@ -419,7 +468,7 @@ class ResultFileStore:
         if not isinstance(data, (bytes, bytearray)):
             raise store.InvalidInputError("result payload must be bytes")
         _require_text(job_id, "job_id")
-        key = f"results/{job_id}/{artifact_id or new_artifact_id()}.json"
+        key = _result_key(job_id, artifact_id or new_artifact_id())
         path = self.root / key
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + f".tmp-{uuid.uuid4().hex[:12]}")
@@ -667,6 +716,53 @@ def list_artifacts(connection: sqlite3.Connection, job_id: str) -> list[dict[str
     return [dict(row) for row in rows]
 
 
+# -- locked reads (the public surface for the internal HTTP layer) ----------- #
+#
+# The internal routes never touch a connection: they call these Database-level
+# readers, which run on the store's single read path (same connection, same
+# RLock). They are lookups, not decisions.
+
+
+def read_command(database: store.Database, command_id: str) -> dict[str, Any] | None:
+    """The command row, or ``None`` (crash-recovery query, begin diagnostics)."""
+    return database._read(lambda connection: get_command(connection, command_id))
+
+
+def read_attempt(database: store.Database, attempt_id: str) -> dict[str, Any] | None:
+    """One attempt row, or ``None`` for an unknown id."""
+    return database._read(lambda connection: get_attempt(connection, attempt_id))
+
+
+def read_command_for_job(database: store.Database, job_id: str) -> dict[str, Any] | None:
+    """The canonical command of ``job_id``, or ``None`` for a legacy Job."""
+    return database._read(lambda connection: get_command_for_job(connection, job_id))
+
+
+def read_attempt_history(database: store.Database, command_id: str) -> list[dict[str, Any]]:
+    """Every attempt of one command, oldest first (the recovery view)."""
+    return database._read(lambda connection: list_attempts(connection, command_id))
+
+
+def read_committed_artifact(
+    database: store.Database, attempt_id: str
+) -> dict[str, Any] | None:
+    """The attempt's ``committed`` result artifact row, if a result was accepted.
+
+    Used by the recovery query so a redelivered command can be answered with
+    "already accepted, hash X" without re-running anything (protocol-v1
+    section 8).
+    """
+
+    def work(connection: sqlite3.Connection) -> dict[str, Any] | None:
+        return _row(
+            connection,
+            "SELECT * FROM result_artifacts WHERE attempt_id=? AND state='committed'",
+            (attempt_id,),
+        )
+
+    return database._read(work)
+
+
 def _active_attempt(connection: sqlite3.Connection, command_id: str) -> dict[str, Any] | None:
     return _row(
         connection,
@@ -698,6 +794,40 @@ def is_current_attempt(
         if job is None or job["status"] in TERMINAL_STATES:
             return None
         return attempt
+
+    return database._read(work)
+
+
+def attempt_authorization(database: store.Database, attempt_id: str) -> ResultOutcome:
+    """Classify one attempt-scoped write request (protocol-v1 section 5).
+
+    This is the *shared authorization predicate* the internal routes use before
+    they do any work: ``"accepted"`` means the attempt is current (active, the
+    active attempt of its command, and its Job is not terminal); otherwise the
+    result is ``"terminal_job"`` (the Job is already terminal) or
+    ``"stale_attempt"`` (unknown, superseded, done, failed, or no longer the
+    active attempt).
+
+    It is the same rule ``report_progress``/``submit_result``/``fail_attempt``
+    apply inside their own transactions - exposed as a read so a route that only
+    *reads* (for example the short-lived source authorization) can answer
+    exactly the same way instead of growing a second interpretation.
+    """
+
+    _require_text(attempt_id, "attempt_id")
+
+    def work(connection: sqlite3.Connection) -> ResultOutcome:
+        attempt = get_attempt(connection, attempt_id)
+        if attempt is None:
+            return ResultOutcome("stale_attempt", None, attempt_id)
+        job_id = str(attempt["job_id"])
+        job = store.Database._job_row_or_none(connection, job_id)
+        if job is None or job["status"] in TERMINAL_STATES:
+            return ResultOutcome("terminal_job", job_id, attempt_id)
+        active = _active_attempt(connection, str(attempt["command_id"]))
+        if attempt["state"] != "active" or active is None or active["id"] != attempt_id:
+            return ResultOutcome("stale_attempt", job_id, attempt_id)
+        return ResultOutcome("accepted", job_id, attempt_id)
 
     return database._read(work)
 
@@ -1018,6 +1148,101 @@ def submit_result(
         )
 
     return database._write(work)
+
+
+def stage_result_upload(
+    database: store.Database,
+    *,
+    attempt_id: str,
+    data: bytes | bytearray,
+    file_store: ResultFileStore,
+) -> ResultOutcome:
+    """Durably stage uploaded result bytes for a **current** attempt.
+
+    The artifact path of protocol-v1 section 8: the Worker streams a large
+    result with ``result-artifact`` and references the returned ``artifact_id``
+    when it calls ``complete``. Order here is the same fixed order
+    :func:`submit_result` uses - authorization first, bytes second:
+
+    1. :func:`attempt_authorization`: a non-current attempt is refused and a
+       terminal Job is refused, and in either case **no byte is written**;
+    2. the bytes go through :meth:`ResultFileStore.stage` (temp -> ``fsync`` ->
+       atomic rename) at the deterministic ``results/<job>/<artifact>.json``
+       locator that :func:`result_locator_json` recomputes for ``complete``.
+
+    No database row is written here: the staged file only becomes a canonical
+    result in :func:`complete_uploaded_result`, which is where the committed
+    artifact row and the Job's result columns appear together. A staged file
+    that is never completed has no row and is an ordinary retention candidate
+    (it can never be read as this Job's result), which is why an interrupted
+    upload cannot produce "completed but no artifact".
+    """
+    if not isinstance(data, (bytes, bytearray)):
+        raise store.InvalidInputError("result payload must be bytes")
+    payload = bytes(data)
+    if len(payload) > MAX_RESULT_ARTIFACT_BYTES:
+        raise store.InvalidInputError("result artifact exceeds the upload budget")
+    permission = attempt_authorization(database, attempt_id)
+    if permission.kind != "accepted" or permission.job_id is None:
+        return permission
+    staged = file_store.stage(permission.job_id, payload)
+    return ResultOutcome(
+        "staged",
+        permission.job_id,
+        attempt_id,
+        artifact_id=staged.artifact_id,
+        sha256=staged.sha256,
+        locator_json=staged.locator_json,
+        size_bytes=staged.size_bytes,
+        wrote=True,
+    )
+
+
+def complete_uploaded_result(
+    database: store.Database,
+    *,
+    attempt_id: str,
+    file_store: ResultFileStore,
+    artifact_id: str,
+    sha256: str,
+    size_bytes: int,
+    result_schema_version: str = RESULT_SCHEMA_VERSION,
+    now: str | None = None,
+) -> ResultOutcome:
+    """Commit a previously uploaded artifact as the canonical result.
+
+    ``complete``'s artifact branch: the Worker references the ``artifact_id`` it
+    received from ``result-artifact`` together with the ``sha256``/``size_bytes``
+    the Server reported. The locator is **recomputed** from the attempt's Job and
+    the artifact id (never taken from the request), and the bytes on disk are
+    verified against the declared hash before :func:`submit_result` runs its
+    fixed commit order. A missing or mismatched upload is ``invalid_payload``:
+    the Worker re-uploads rather than completing with bytes the Server cannot
+    account for.
+    """
+    _require_sha256(sha256)
+    if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+        raise store.InvalidInputError("size_bytes must be a non-negative integer")
+    attempt = read_attempt(database, attempt_id)
+    if attempt is None:
+        # Unknown attempt: the submit path answers stale_attempt, which is the
+        # honest classification (it is not current because it does not exist).
+        return ResultOutcome("stale_attempt", None, attempt_id)
+    locator = result_locator_json(str(attempt["job_id"]), artifact_id)
+    try:
+        file_store.read(locator, expected_sha256=sha256)
+    except (OSError, store.StoreError) as exc:
+        raise store.InvalidInputError("uploaded result artifact is unavailable") from exc
+    return submit_result(
+        database,
+        attempt_id=attempt_id,
+        file_store=file_store,
+        staged_locator_json=locator,
+        sha256=sha256,
+        size_bytes=size_bytes,
+        result_schema_version=result_schema_version,
+        now=now,
+    )
 
 
 def _attempt_row(database: store.Database, attempt_id: str) -> dict[str, Any]:

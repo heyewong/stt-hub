@@ -1,0 +1,611 @@
+"""J4 unit layer: the Worker harness (fake transport + fake backend).
+
+Every test here drives the real :class:`~stt_hub.worker.harness.WorkerHarness`
+with a scripted :class:`~tests.worker.fakes.FakeInternal` and a
+:class:`~tests.worker.fakes.FakeConsumer`, so the *protocol* decisions are what
+is asserted - begin/skip, source refresh, the section 6 ACK/NAK action table,
+the section 9 failure classification, the section 10 stall budget and the
+section 8 "durably committed, redelivered, do not call the backend again".
+
+No broker, no socket, no GPU. The real-broker + real-Server slice lives in
+``tests/integration/``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from typing import Any
+
+import pytest
+
+from stt_hub import contracts as c
+from stt_hub.worker.backends import BackendError, BackendRequest, SyntheticBackend
+from stt_hub.worker.client import InternalResponse
+from stt_hub.worker.config import WorkerConfig
+from stt_hub.worker.harness import (
+    ACKED,
+    HELD,
+    NAKED,
+    NOOP,
+    PERMANENT_ERROR_CLASSES,
+    STOPPED,
+    TRANSIENT_ERROR_CLASSES,
+    WorkerHarness,
+    classify_failure,
+)
+
+from .fakes import (
+    FakeConsumer,
+    FakeDelivery,
+    FakeInternal,
+    RecordingBackend,
+    expired_grant,
+    future_grant,
+)
+
+COMMAND_ID = "cmd_" + "a" * 32
+JOB_ID = "tr_" + "b" * 32
+INCARNATION = "inc_" + "c" * 32
+
+
+def command_payload(command_id: str = COMMAND_ID, job_id: str = JOB_ID, **extra: Any) -> bytes:
+    body = {
+        "schema": "stt.command",
+        "protocol_version": "1",
+        "command_id": command_id,
+        "job_id": job_id,
+        "source_type": "upload",
+        "required_capabilities": [],
+    }
+    body.update(extra)
+    return json.dumps(body).encode("utf-8")
+
+
+def config(**overrides: Any) -> WorkerConfig:
+    values: dict[str, Any] = {
+        "worker_id": "w1",
+        "worker_token": "placeholder-worker-token",
+        "server_url": "http://127.0.0.1:1",
+        "nats_url": "nats://127.0.0.1:2",
+        "incarnation": INCARNATION,
+        "stall_timeout_seconds": 0.3,
+        "status_interval_seconds": 30.0,
+        "ack_wait_seconds": 60.0,
+    }
+    values.update(overrides)
+    return WorkerConfig(**values)
+
+
+def build(
+    *,
+    internal: FakeInternal | None = None,
+    backend: Any = None,
+    deliveries: list[FakeDelivery] | None = None,
+    **config_overrides: Any,
+) -> tuple[WorkerHarness, FakeConsumer, FakeInternal, Any]:
+    consumer = FakeConsumer(deliveries)
+    internal = internal or FakeInternal()
+    backend = backend if backend is not None else RecordingBackend()
+    harness = WorkerHarness(
+        config=config(**config_overrides),
+        consumer=consumer,
+        internal=internal,
+        backend=backend,
+    )
+    return harness, consumer, internal, backend
+
+
+def run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+# --------------------------------------------------------------------------- #
+# 1. begin decisions and the skip path
+# --------------------------------------------------------------------------- #
+
+
+def test_skip_is_acked_without_fetching_a_source_or_calling_the_backend() -> None:
+    internal = FakeInternal(begin_action="skip", begin_source=None)
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert delivery.acks == 1 and delivery.naks == []
+    assert backend.calls == 0
+    assert internal.methods() == ["begin"]
+
+
+def test_execute_fetches_source_and_commits_the_result_before_acking() -> None:
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, internal, backend = build(deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert outcome.detail == "accepted"
+    assert delivery.acks == 1
+    assert backend.calls == 1
+    assert internal.methods() == ["begin", "progress", "progress", "complete", "status"]
+    completed = internal.call_bodies("complete")[0]
+    assert completed["inline"] is True
+
+
+def test_the_begin_body_carries_the_broker_delivery_facts() -> None:
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload(), delivery_count=3, redelivered=True)
+    harness, _, internal, _ = build(deliveries=[delivery])
+
+    run(harness.run_once())
+
+    begin = internal.call_bodies("begin")[0]
+    assert begin["broker"] == {
+        "stream": "STT_TASKS",
+        "consumer": "stt-worker",
+        "delivery_count": 3,
+        "redelivered": True,
+    }
+    assert begin["incarnation"] == INCARNATION
+    assert begin["start_request_id"].startswith("sr_")
+
+
+def test_a_foreign_or_truncated_command_is_naked_and_never_acked() -> None:
+    delivery = FakeDelivery(command_id="cmd_" + "0" * 32, payload=b"not-a-command")
+    harness, _, internal, backend = build(deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == NAKED
+    assert delivery.naks and delivery.acks == 0
+    assert internal.methods() == []
+    assert backend.calls == 0
+
+
+def test_a_command_whose_id_disagrees_with_the_delivery_is_refused() -> None:
+    delivery = FakeDelivery(command_id="cmd_" + "9" * 32, payload=command_payload())
+    harness, _, internal, _ = build(deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == NAKED
+    assert internal.methods() == []
+
+
+def test_no_delivery_is_a_noop() -> None:
+    harness, _, internal, backend = build(deliveries=[])
+    outcome = run(harness.run_once())
+    assert outcome.action == NOOP
+    assert internal.methods() == [] and backend.calls == 0
+
+
+# --------------------------------------------------------------------------- #
+# 2. the section 6 ACK/NAK action table
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "code,body,expected",
+    [
+        ("terminal_job", {"job_state": "cancelled"}, ACKED),
+        ("stale_attempt", {"job_state": "processing"}, HELD),
+        ("broker_pressure", {}, NAKED),
+        ("internal_error", {}, NAKED),
+        ("invalid_payload", {}, STOPPED),
+        ("unauthorized", {}, STOPPED),
+        ("version_unsupported", {}, STOPPED),
+        (
+            "capability_unsupported",
+            {"job_state": "failed", "command_state": "failed"},
+            ACKED,
+        ),
+        ("conflict_result", {"job_state": "completed"}, ACKED),
+        ("source_unavailable", {}, NAKED),
+    ],
+)
+def test_begin_refusals_follow_the_frozen_action_table(
+    code: str, body: dict[str, Any], expected: str
+) -> None:
+    internal = FakeInternal()
+    internal.program("begin", InternalResponse(409 if expected == HELD else 400, {"error": {"code": code}, **body}))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == expected, (code, outcome)
+    assert backend.calls == 0
+    if expected == ACKED:
+        assert delivery.acks == 1 and delivery.naks == []
+    elif expected == HELD:
+        assert delivery.acks == 0 and delivery.naks == [] and consumer.holds == ["stale_attempt"]
+    elif expected == NAKED:
+        assert delivery.naks and delivery.acks == 0
+    else:
+        assert delivery.acks == 0 and delivery.naks == []
+
+
+def test_stale_attempt_after_a_commit_holds_the_delivery_and_never_acks() -> None:
+    internal = FakeInternal()
+    internal.program(
+        "complete",
+        InternalResponse(409, {"error": {"code": "stale_attempt"}, "job_state": "processing"}),
+    )
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == HELD
+    assert backend.calls == 1  # it really executed; only the write was refused
+    assert delivery.acks == 0 and delivery.naks == []
+    assert harness.stale_refusals >= 1
+
+
+def test_a_result_that_could_not_be_accepted_is_never_acked() -> None:
+    internal = FakeInternal()
+    internal.program("complete", InternalResponse(500, {"error": {"code": "internal_error"}}))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == NAKED
+    assert delivery.acks == 0 and delivery.naks
+
+
+def test_server_unreachable_on_begin_is_a_nak_not_an_ack() -> None:
+    internal = FakeInternal()
+    internal.fail_transport("begin")
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == NAKED
+    assert outcome.detail == "server_unreachable"
+    assert delivery.naks and delivery.acks == 0
+    assert backend.calls == 0
+
+
+# --------------------------------------------------------------------------- #
+# 3. already-committed redelivery must not run the backend again (section 8)
+# --------------------------------------------------------------------------- #
+
+
+def test_a_redelivered_command_stops_at_begin_and_never_calls_the_backend() -> None:
+    # First delivery: execute and commit.
+    first = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, internal, backend = build(deliveries=[first])
+    assert run(harness.run_once()).action == ACKED
+    assert backend.calls == 1
+
+    # The same command is redelivered (the ACK was lost, or the Worker crashed
+    # after the commit): the Server's begin answers skip, so the backend is not
+    # called a second time.
+    redelivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload(), delivery_count=2, redelivered=True)
+    consumer.push(redelivery)
+    internal.begin_action = "skip"
+    internal.begin_source = None
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert outcome.detail == "skip"
+    assert backend.calls == 1
+    assert redelivery.acks == 1
+
+
+def test_an_already_accepted_complete_is_acked_without_re_executing() -> None:
+    internal = FakeInternal()
+    internal.program(
+        "complete",
+        InternalResponse(200, {"action": "already_accepted", "job_state": "completed", "command_state": "satisfied"}),
+    )
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert outcome.detail == "already_accepted"
+    assert backend.calls == 1
+    assert delivery.acks == 1
+
+
+def test_conflict_result_is_acked_and_recorded_as_a_local_permanent_failure() -> None:
+    internal = FakeInternal()
+    internal.program(
+        "complete",
+        InternalResponse(409, {"error": {"code": "conflict_result"}, "job_state": "completed"}),
+    )
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert harness.local_permanent_failures.get("conflict_result") == 1
+
+
+# --------------------------------------------------------------------------- #
+# 4. failure classification and stall budget (sections 9/10)
+# --------------------------------------------------------------------------- #
+
+
+def test_classify_failure_splits_permanent_from_transient() -> None:
+    for error_class in PERMANENT_ERROR_CLASSES:
+        assert classify_failure(error_class) == "permanent", error_class
+    for error_class in TRANSIENT_ERROR_CLASSES:
+        assert classify_failure(error_class) == "transient", error_class
+    # An unknown class is never silently permanent.
+    assert classify_failure("something_new") == "transient"
+
+
+def test_a_transient_backend_failure_is_reported_then_naked() -> None:
+    internal = FakeInternal()
+    internal.program(
+        "fail",
+        InternalResponse(200, {"action": "retry", "retryable": True, "job_state": None, "command_state": None}),
+    )
+    backend = RecordingBackend(error=BackendError("upstream_timeout", "upstream blip", retryable=True))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, backend=backend, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == NAKED
+    assert outcome.detail == "upstream_timeout"
+    assert delivery.naks and delivery.acks == 0
+    assert internal.call_bodies("fail")[0]["error_class"] == "upstream_timeout"
+    # The Worker reported the failure but did not invent a durable one.
+    assert [entry["phase"] for entry in internal.statuses][-1] in {"idle", "error"}
+
+
+def test_a_permanent_backend_failure_is_acked_after_the_server_settles_it() -> None:
+    internal = FakeInternal()  # default fail -> accepted (durable)
+    backend = RecordingBackend(error=BackendError("invalid_input", "unusable input"))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, backend=backend, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert outcome.detail == "invalid_input"
+    assert delivery.acks == 1
+    assert internal.call_bodies("fail")[0]["error_class"] == "invalid_input"
+    assert harness.local_permanent_failures.get("invalid_input") == 1
+
+
+def test_a_stalled_pipeline_is_terminated_best_effort_and_reported_transient() -> None:
+    internal = FakeInternal()
+    internal.program(
+        "fail",
+        InternalResponse(200, {"action": "retry", "retryable": True}),
+    )
+    backend = RecordingBackend(block_forever=True)
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(
+        internal=internal,
+        backend=backend,
+        deliveries=[delivery],
+        stall_timeout_seconds=0.15,
+    )
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == NAKED
+    assert outcome.detail == "pipeline_stalled"
+    assert backend.cancelled is True
+    assert backend.terminated == 1
+    assert internal.call_bodies("fail")[0]["error_class"] == "pipeline_stalled"
+    assert delivery.naks and delivery.acks == 0
+    assert any(entry.get("error_class") == "pipeline_stalled" for entry in internal.statuses)
+
+
+def test_a_stall_that_the_server_settles_permanently_is_acked() -> None:
+    internal = FakeInternal()
+    internal.program("fail", InternalResponse(200, {"action": "accepted", "job_state": "failed"}))
+    backend = RecordingBackend(block_forever=True)
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, backend=backend, deliveries=[delivery], stall_timeout_seconds=0.15)
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert delivery.acks == 1 and delivery.naks == []
+
+
+# --------------------------------------------------------------------------- #
+# 5. delivery exhaustion (section 9)
+# --------------------------------------------------------------------------- #
+
+
+def test_reaching_max_deliver_reports_exhaustion_and_acks_without_executing() -> None:
+    internal = FakeInternal()
+    internal.program("fail", InternalResponse(200, {"action": "accepted", "command_state": "exhausted"}))
+    delivery = FakeDelivery(
+        command_id=COMMAND_ID, payload=command_payload(), delivery_count=5, redelivered=True
+    )
+    harness, _, _, backend = build(internal=internal, deliveries=[delivery], max_deliver=5)
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert outcome.detail == "delivery_exhausted"
+    assert backend.calls == 0
+    assert internal.call_bodies("fail")[0]["error_class"] == "delivery_exhausted"
+    assert delivery.acks == 1
+
+
+def test_below_max_deliver_the_command_still_executes() -> None:
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload(), delivery_count=4, redelivered=True)
+    harness, _, _, backend = build(deliveries=[delivery], max_deliver=5)
+    assert run(harness.run_once()).action == ACKED
+    assert backend.calls == 1
+
+
+# --------------------------------------------------------------------------- #
+# 6. source authorization refresh (section 7)
+# --------------------------------------------------------------------------- #
+
+
+def test_an_expired_grant_is_refreshed_before_execution() -> None:
+    internal = FakeInternal(begin_source=expired_grant(), source_grant=future_grant(token="fresh"))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert internal.methods().count("source") == 1
+    assert harness.source_refreshes == 1
+    assert backend.calls == 1
+
+
+def test_a_valid_grant_is_used_without_a_refresh() -> None:
+    internal = FakeInternal(begin_source=future_grant())
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, deliveries=[delivery])
+
+    run(harness.run_once())
+
+    assert "source" not in internal.methods()
+    assert harness.source_refreshes == 0
+
+
+def test_a_missing_grant_is_fetched_from_the_source_route() -> None:
+    internal = FakeInternal(begin_source=None, source_grant=future_grant(token="fetched"))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, deliveries=[delivery])
+
+    assert run(harness.run_once()).action == ACKED
+    assert internal.methods().count("source") == 1
+
+
+def test_an_unrecoverable_source_becomes_a_permanent_failure() -> None:
+    internal = FakeInternal(begin_source=None)
+    for _ in range(3):
+        internal.program("source", InternalResponse(409, {"error": {"code": "source_unavailable"}}))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert internal.call_bodies("fail")[0]["error_class"] == "source_unavailable"
+    assert backend.calls == 0
+
+
+def test_a_stale_attempt_during_source_refresh_holds_the_delivery() -> None:
+    internal = FakeInternal(begin_source=None)
+    for _ in range(3):
+        internal.program("source", InternalResponse(409, {"error": {"code": "stale_attempt"}, "job_state": "processing"}))
+    internal.program(
+        "fail",
+        InternalResponse(409, {"error": {"code": "stale_attempt"}, "job_state": "processing"}),
+    )
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, _, backend = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == HELD
+    assert delivery.acks == 0 and delivery.naks == []
+    assert consumer.holds == ["stale_attempt"]
+    assert backend.calls == 0
+
+
+# --------------------------------------------------------------------------- #
+# 7. progress observation, status heartbeat and lifecycle
+# --------------------------------------------------------------------------- #
+
+
+def test_backend_progress_is_forwarded_and_never_invented() -> None:
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, internal, _ = build(deliveries=[delivery])
+
+    run(harness.run_once())
+
+    values = [body["progress"] for body in internal.call_bodies("progress")]
+    # The synthetic backend reports exactly its own segment boundaries; the
+    # harness adds nothing and invents no percentage.
+    assert values == [0.5, 1.0]
+
+
+def test_start_reports_loading_then_idle_and_stop_closes_the_consumer() -> None:
+    harness, consumer, internal, _ = build(deliveries=[])
+
+    run(harness.start())
+    assert consumer.started is True
+    assert [entry["phase"] for entry in internal.statuses] == ["loading", "idle"]
+
+    run(harness.stop())
+    assert consumer.stopped is True
+
+
+def test_run_forever_stops_on_a_configuration_refusal() -> None:
+    internal = FakeInternal()
+    internal.program("begin", InternalResponse(401, {"error": {"code": "unauthorized"}}))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, consumer, _, _ = build(internal=internal, deliveries=[delivery, delivery])
+
+    async def drive() -> None:
+        stop = asyncio.Event()
+        await harness.run_forever(stop_event=stop, fetch_timeout=0.01)
+
+    run(drive())
+    # It stopped after the first refusal instead of spinning on the second.
+    assert len([name for name in internal.methods() if name == "begin"]) == 1
+
+
+def test_recover_queries_the_durable_command_state() -> None:
+    internal = FakeInternal()
+    internal.program("command", InternalResponse(200, {"command_id": COMMAND_ID, "action": "skip"}))
+    harness, _, _, _ = build(internal=internal, deliveries=[])
+
+    response = run(harness.recover(COMMAND_ID))
+
+    assert response.body["action"] == "skip"
+
+
+# --------------------------------------------------------------------------- #
+# 8. the synthetic backend through the harness
+# --------------------------------------------------------------------------- #
+
+
+def test_the_committed_document_is_the_canonical_shape_with_no_fabricated_timing() -> None:
+    recorded: list[BackendRequest] = []
+    backend = RecordingBackend(SyntheticBackend(diarization=True), on_call=recorded.append)
+    internal = FakeInternal()
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload(required_capabilities=["diarization"]))
+    harness, _, _, _ = build(internal=internal, backend=backend, deliveries=[delivery])
+
+    assert run(harness.run_once()).action == ACKED
+
+    completed = [body for name, body in internal.calls if name == "complete"]
+    assert completed[0]["inline"] is True
+    # Re-run the backend here to inspect the document it produced (the fake
+    # client keeps only the decision, not the payload).
+    document = SyntheticBackend(diarization=True).transcribe(
+        recorded[0], cancel=lambda: False, progress=lambda value: None
+    )
+    normalized = c.validate_canonical_result(document)
+    assert normalized["backend"] == "synthetic"
+    assert normalized["alignment_precision"] == "none"
+    assert all(segment.get("start") is None and segment.get("end") is None for segment in normalized["segments"])
+    assert normalized["segments"][0]["speaker"] == "SYNTHETIC_SPEAKER_00"
+
+
+def test_a_result_larger_than_the_inline_budget_takes_the_artifact_path() -> None:
+    internal = FakeInternal()
+    internal.program("complete", InternalResponse(413, {"error": {"code": "invalid_payload"}}))
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, deliveries=[delivery])
+
+    outcome = run(harness.run_once())
+
+    assert outcome.action == ACKED
+    assert internal.methods().count("upload_result") == 1
+    assert [body["inline"] for body in internal.call_bodies("complete")] == [True, False]

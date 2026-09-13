@@ -393,6 +393,22 @@ class Reconciler:
         except store.InvalidTransitionError:
             self._count("reconcile_completed_late")
             return ReconcileOutcome(ACTION_UNCHANGED, REASON_TERMINAL, job_id)
+        # NOTE (J2-R2-O1): the generic completed write also refuses a Job that has
+        # an `execution_commands` row but no committed artifact, raising
+        # `CompletedWithoutArtifactError` - a `store.StoreError`, deliberately
+        # *not* an `InvalidTransitionError`, so it is not caught above and would
+        # propagate as a store failure (503) instead of being misread as "the row
+        # moved". That guard must not be weakened.
+        #
+        # It is unreachable from here without a J5-style wiring, and J4 does not
+        # provide one: this method is only reached with a non-empty
+        # `upstream_request_id`, and a new-plane Job never has one (schema-design
+        # section 6 - the legacy correlation column stays NULL), so a Job with an
+        # execution command never reaches the result route in the first place.
+        # `test_a_new_plane_job_can_never_reach_the_legacy_completion_path` pins
+        # both halves: the selection/correlation path and the guard itself. If a
+        # future package ever lets a new-plane Job into this method, the right
+        # change is an explicit handler here, not a weaker guard in the store.
         self._count("reconcile_completed")
         return ReconcileOutcome(
             ACTION_COMPLETED, REASON_RESULT_READY, job_id, status=updated.get("status")

@@ -6,11 +6,18 @@ pinned image
     nats:2.10-alpine
     sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
 
-by ``docker run -d --rm --name <unique> -p 127.0.0.1:<free port>:4222
--v <per-test tmpdir>:/data nats:2.10-alpine -js -sd /data``. Each test gets its
-own temporary volume, its own dynamically chosen loopback port and its own
+by ``docker run -d --name <unique> -p 127.0.0.1:<free port>:4222
+-v <per-test tmpdir>:/data nats:2.10-alpine -js -sd /data`` - deliberately without
+``--rm``, because the outage and restart slices stop a container and start it
+again and ``--rm`` would delete it on the first exit. Each test gets its own
+temporary volume, its own dynamically chosen loopback port and its own
 container, and both are destroyed on teardown - so nothing is shared and nothing
-survives.
+survives. (J3-R1-L1: this docstring used to show ``--rm``, which the fixture
+never used; the recipe is now stated once, consistently.)
+
+The broker plumbing itself lives in ``tests/nats_broker.py`` so the J4
+integration slice can reuse exactly the same recipe, digest check, dynamic port
+allocation and teardown.
 
 What is asserted here is only what a real broker can prove (execution-plan J3):
 
@@ -38,13 +45,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import shutil
-import socket
-import subprocess
 import time
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -54,166 +56,35 @@ from stt_hub.server import db as dbmod
 from stt_hub.server import execution_store as es
 from stt_hub.server import jetstream as js
 from stt_hub.server.db import Database
+from nats_broker import (  # noqa: E402 - tests/ is on sys.path via tests/conftest.py
+    NATS_IMAGE,
+    NATS_IMAGE_DIGEST,
+    NatsBroker,
+    broker_or_skip,
+)
 
 MIGRATIONS_DIR = Path(dbmod.__file__).resolve().parent / "migrations"
-
-NATS_IMAGE = "nats:2.10-alpine"
-#: The immutable digest this gate was written against. A local image with a
-#: different digest is not silently used: the test skips and says so.
-NATS_IMAGE_DIGEST = "sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
-DOCKER_CANDIDATES = (
-    "/usr/local/bin/docker",
-    "/opt/homebrew/bin/docker",
-    "/usr/bin/docker",
-)
 
 CLIENT_ID = "client-alpha"
 CLIENT_TOKEN_HASH = "0" * 64
 WORKER_ID = "w1"
 
 
-# --------------------------------------------------------------------------- #
-# docker plumbing
-# --------------------------------------------------------------------------- #
-
-
-def _find_docker() -> str | None:
-    found = shutil.which("docker")
-    if found:
-        return found
-    for candidate in DOCKER_CANDIDATES:
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
-
-
-def _docker(*args: str, timeout: float = 60.0) -> subprocess.CompletedProcess[bytes]:
-    docker = _find_docker()
-    assert docker is not None
-    return subprocess.run(
-        [docker, *args],
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
-
-
-def _free_loopback_port() -> int:
-    """A currently free port on 127.0.0.1 (the broker is published there only)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-
-
-def _wait_for_port(port: int, *, timeout: float = 20.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return True
-        except OSError:
-            time.sleep(0.1)
-    return False
-
-
-@dataclass
-class NatsBroker:
-    """A running, isolated ``nats-server`` container."""
-
-    docker: str
-    name: str
-    port: int
-    data_dir: Path
-
-    @property
-    def url(self) -> str:
-        return f"nats://127.0.0.1:{self.port}"
-
-    def restart(self) -> None:
-        proc = _docker("restart", self.name)
-        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-400:]
-        assert _wait_for_port(self.port), "broker did not come back after restart"
-
-    def stop(self) -> None:
-        _docker("stop", self.name)
-
-    def start(self) -> None:
-        _docker("start", self.name)
-        assert _wait_for_port(self.port)
-
-    def destroy(self) -> None:
-        _docker("rm", "-f", self.name)
-
-
 @pytest.fixture()
 def nats_broker(tmp_path: Path, loopback: None) -> Any:
-    """Start one isolated real broker, or skip when docker is unavailable.
+    """One isolated real broker for this test, or a skip when docker is absent.
 
     The ``loopback`` fixture is a *dependency* (not a convenience): the guard in
     ``tests/conftest.py`` refuses every connection unless the test holds the
-    hatch, and the readiness probe plus the client both connect to 127.0.0.1.
-    A skip - never a failure - is the outcome on a machine without docker, and
-    the reason names exactly what was missing.
+    hatch. All the plumbing (image digest check, dynamic port, teardown) is the
+    shared ``tests/nats_broker.py`` recipe.
     """
-    docker = _find_docker()
-    if docker is None:
-        pytest.skip(
-            "docker is unavailable (no 'docker' on PATH and none of the known "
-            "absolute paths exist), so the real-broker gate cannot run"
-        )
-    version = _docker("version", "--format", "{{.Server.Version}}")
-    if version.returncode != 0:
-        pytest.skip(
-            "the docker CLI is present but no daemon answered 'docker version', "
-            "so the real-broker gate cannot run"
-        )
-    inspect = _docker("image", "inspect", NATS_IMAGE, "--format", "{{index .RepoDigests 0}}")
-    if inspect.returncode != 0:
-        pytest.skip(
-            f"the pinned image {NATS_IMAGE} is not present locally and this gate "
-            "does not pull images from the network"
-        )
-    if NATS_IMAGE_DIGEST not in inspect.stdout.decode("utf-8", "replace"):
-        pytest.skip(
-            f"the local {NATS_IMAGE} image is not the pinned digest "
-            f"{NATS_IMAGE_DIGEST}; refusing to treat another build as the gate"
-        )
-
-    name = f"stt-hub-j3-{uuid.uuid4().hex[:12]}"
-    data_dir = tmp_path / "nats-data"
-    data_dir.mkdir()
-    port = _free_loopback_port()
-    # No `--rm`: the outage and restart tests stop a container and start it
-    # again, and `--rm` removes a container the moment it exits (verified: after
-    # `docker stop` the container is gone and `docker start` answers "No such
-    # container"). Isolation is unchanged - the teardown always destroys the
-    # container and its temporary volume, including after a failed test.
-    run = _docker(
-        "run",
-        "-d",
-        "--name",
-        name,
-        "-p",
-        f"127.0.0.1:{port}:4222",
-        "-v",
-        f"{data_dir}:/data",
-        NATS_IMAGE,
-        "-js",
-        "-sd",
-        "/data",
-    )
-    if run.returncode != 0:
-        pytest.skip(
-            "could not start the isolated nats-server container: "
-            + run.stderr.decode("utf-8", "replace")[-200:]
-        )
-    broker = NatsBroker(docker=docker, name=name, port=port, data_dir=data_dir)
+    broker = broker_or_skip(tmp_path, prefix="stt-hub-j3")
     try:
-        if not _wait_for_port(port):
-            pytest.skip("the isolated nats-server did not accept a loopback connection")
         yield broker
     finally:
         broker.destroy()
+
 
 
 # --------------------------------------------------------------------------- #

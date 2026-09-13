@@ -194,12 +194,33 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_COMMAND_MAX_BYTES",
         "STT_HUB_OUTBOX_MAX_PENDING",
         "STT_HUB_JS_PUBLISHER_ENABLED",
+        # J4 internal Worker HTTP v1: the Server's Worker identity/secret and the
+        # payload/observation bounds, plus the Worker process's own variables
+        # (its env file is parsed by this same grammar, so its keys belong here).
+        # Declaring them activates nothing.
+        "STT_HUB_WORKER_ID",
+        "STT_HUB_WORKER_TOKEN",
+        "STT_HUB_INTERNAL_JSON_MAX_BYTES",
+        "STT_HUB_MAX_INLINE_RESULT_BYTES",
+        "STT_HUB_MAX_RESULT_ARTIFACT_BYTES",
+        "STT_HUB_WORKER_STALE_SECONDS",
+        "STT_HUB_SOURCE_GRANT_TTL_SECONDS",
+        "STT_HUB_SERVER_URL",
+        "STT_HUB_STALL_TIMEOUT_SECONDS",
+        "STT_HUB_WORKER_STATUS_INTERVAL_SECONDS",
+        "STT_HUB_WORKER_ACK_WAIT_SECONDS",
+        "STT_HUB_WORKER_HTTP_TIMEOUT_SECONDS",
+        "STT_HUB_WORKER_BACKEND",
+        "STT_HUB_WORKER_MODELS",
+        "STT_HUB_WORKER_MAX_DELIVER",
+        "STT_HUB_WORKER_INCARNATION",
         # ``_FILE`` indirections for the secret variables.
         "STT_HUB_CLIENT_TOKEN_FILE",
         "STT_HUB_NYRALEI_TOKEN_FILE",
         "STT_HUB_GARAGE_ACCESS_KEY_FILE",
         "STT_HUB_GARAGE_SECRET_KEY_FILE",
         "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
+        "STT_HUB_WORKER_TOKEN_FILE",
     }
 )
 
