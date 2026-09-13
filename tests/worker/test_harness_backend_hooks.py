@@ -197,3 +197,18 @@ def test_a_broken_observation_hook_never_breaks_the_heartbeat() -> None:
     run(harness.start())
     assert phases(internal) == ["loading", "idle"]
     assert all("gpu" not in entry for entry in internal.statuses)
+
+
+def test_the_permanent_failure_sets_are_identical_across_modules():
+    """J6-R1-02: the two permanent sets must not drift apart.
+
+    J6 checked the adapter's table against each side separately, which would still
+    pass if the harness and the Server disagreed with each other. This asserts the
+    two sets are *the same object's contents*, so a change on one side fails here.
+    """
+    from stt_hub.server import internal_api
+    from stt_hub.worker import harness as harness_module
+
+    assert set(harness_module.PERMANENT_ERROR_CLASSES) == set(
+        internal_api._PERMANENT_FAILURE_CLASSES
+    )
