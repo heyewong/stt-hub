@@ -1,0 +1,314 @@
+# stt-hub NAS deployment unit (J8) - NATS JetStream + the stt-hub Server.
+#
+# This file describes exactly two long-running services and one opt-in test
+# harness:
+#
+#   nats              JetStream + FileStore, the durable task transport
+#   server            the stt-hub Server: API + SQLite WAL + outbox publisher
+#                     + read-only operator panel, in ONE process
+#   worker-harness    (profile `harness`, not started by `up`) the *synthetic*
+#                     backend worker, used only to prove the NAS transport path
+#                     end to end without a GPU. It is not the production Worker
+#                     and it is not the B10 gate; the production Worker is a
+#                     separate deployment on the 4070 host.
+#
+# What this file deliberately does NOT contain:
+#
+#   * Garage. The `garage` container and `garage-nginx-proxy` are owned by an
+#     existing deployment on this host: their localhost binding (127.0.0.1:3900
+#     and 127.0.0.1:3905) and their Tailscale exposure are never changed here.
+#     This file only *points at* the existing Garage through the Tailscale
+#     address and through a bucket created for stt-hub (see the runbook). It
+#     never defines, starts, stops, reconfigures or mounts anything of Garage's.
+#   * any execution-plane service other than the file below: no Kafka, no
+#     second queue, no second consumer, no scheduler, no second Server replica.
+#     `STT_HUB_SINGLE_PROCESS=true` plus exactly one Server service is the
+#     whole topology; a second replica would create the duplicate-publisher
+#     window the outbox design exists to avoid.
+#   * any credential value. Every credential is a docker *secret* mounted
+#     read-only under `/run/secrets/`, reached by the server through the
+#     `<VAR>_FILE` form of the ranked secret contract
+#     (`src/stt_hub/secrets.py`). Nothing credential-shaped is an
+#     `environment:` entry, so `docker inspect` on the Server shows a path.
+#
+# Port policy (see the runbook for the reasoning and the pre-flight check):
+#
+#   * the Server is published on the LAN address **and** the Tailscale address,
+#     two explicit bindings rather than `0.0.0.0`, so it is reachable from the
+#     LAN and from the tailnet and from nowhere else;
+#   * NATS is published on **loopback and Tailscale only**. It is never on the
+#     LAN address, and it is never reachable from outside the tailnet. The
+#     Server reaches it over the compose network by service name (`nats:4222`),
+#     so the published port exists only for the future cross-host Worker over
+#     Tailscale and for local operations;
+#   * the NATS monitoring port is loopback-only.
+#
+# Every image is pinned: NATS by manifest-list digest, the Server by the tag
+# `deploy/nas/build-and-deploy.sh` gave the image it built from a recorded
+# commit on this host.
+#
+# Nothing here performs a deployment action on its own: it is an artifact,
+# applied by an operator following `docs/program/runbook-nas-deploy.md`.
+
+name: stt-hub
+
+services:
+  nats:
+    # Fixed version, pinned by manifest-list digest. The digest is the one the
+    # NAS itself resolved on 2026-09-13 with `docker pull nats:2.10-alpine`; it
+    # is byte-identical to the digest the local J3/J4 real-broker tests used,
+    # so the transport acceptance on the NAS runs against the same server
+    # binary as the local gate.
+    image: nats:2.10-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
+    container_name: stt-hub-nats
+    restart: unless-stopped
+
+    # `-js` enables JetStream; `-sd /data` puts the FileStore on the bind mount.
+    # `-m 8222` is the monitoring endpoint the healthcheck uses. There is no
+    # `--cluster`/`--routes` and no second server: a single node is the whole
+    # broker, and JetStream's own file store is the durability boundary (see
+    # the runbook's RPO statement - this is a single-node broker, so it does
+    # not promise zero loss across a power cut).
+    command: ["-js", "-sd", "/data", "-m", "8222", "-n", "stt-hub-nats"]
+
+    volumes:
+      # JetStream FileStore + stream/consumer metadata. Owned by the image's
+      # `nats` user (uid 1000) - the runbook's `chown 1000:1000` step.
+      - type: bind
+        source: ${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}/nats
+        target: /data
+
+    ports:
+      # Loopback: local operations and the on-host smoke checks.
+      - "127.0.0.1:${STT_HUB_NATS_PORT:-4222}:4222"
+      # Tailscale: the future cross-host Worker. NOT the LAN address.
+      - "${STT_HUB_NAS_TAILSCALE_IP:-<forgejo-host>}:${STT_HUB_NATS_PORT:-4222}:4222"
+      # Monitoring, loopback only.
+      - "127.0.0.1:${STT_HUB_NATS_MONITOR_PORT:-8222}:8222"
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8222/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    stop_grace_period: 20s
+
+  server:
+    # Built on this host from a recorded commit by
+    # `deploy/nas/build-and-deploy.sh`; the tag carries the commit so an
+    # operator can tell which source is running without inspecting the image.
+    image: ${STT_HUB_SERVER_IMAGE:-stt-hub-server:j8}
+    container_name: stt-hub-server
+    restart: unless-stopped
+    depends_on:
+      nats:
+        condition: service_started
+
+    # Secrets are *files*, never environment values. Each is mounted read-only
+    # at /run/secrets/<name> and reached through the `<VAR>_FILE` indirection:
+    #
+    #   STT_HUB_CLIENT_TOKEN_FILE         public API bearer token
+    #   STT_HUB_WORKER_TOKEN_FILE         /internal/v1 worker bearer token
+    #   STT_HUB_OPERATOR_TOKEN_FILE       read-only panel bearer token
+    #   STT_HUB_SOURCE_GRANT_SECRET_FILE  HMAC key for source-download grants
+    #   STT_HUB_GARAGE_CREDENTIALS_FILE   KEY=VALUE document (access + secret)
+    #
+    # The four token files hold the **bare value**; the Garage file is a
+    # `KEY=VALUE` document naming STT_HUB_GARAGE_ACCESS_KEY and
+    # STT_HUB_GARAGE_SECRET_KEY. Both shapes are the ones
+    # `stt_hub.secrets.load_secret` documents and tests.
+    secrets:
+      - stt_hub_client_token
+      - stt_hub_worker_token
+      - stt_hub_operator_token
+      - stt_hub_source_grant_secret
+      - stt_hub_garage_credentials
+
+    environment:
+      # -- process shape --------------------------------------------------- #
+      # Required: this is one process doing HTTP + retention + the single
+      # active outbox publisher.
+      STT_HUB_SINGLE_PROCESS: "true"
+
+      # -- durable state --------------------------------------------------- #
+      # The one writable path in the container: SQLite (WAL) + input/result
+      # storage. Bind-mounted from the host, owned by uid 10001.
+      STT_HUB_DB: "/var/lib/stt-hub/jobs.db"
+      STT_HUB_STORAGE: "/var/lib/stt-hub/storage"
+
+      # -- credentials: paths only, never values --------------------------- #
+      STT_HUB_CLIENT_TOKEN_FILE: "/run/secrets/stt_hub_client_token"
+      STT_HUB_WORKER_TOKEN_FILE: "/run/secrets/stt_hub_worker_token"
+      STT_HUB_OPERATOR_TOKEN_FILE: "/run/secrets/stt_hub_operator_token"
+      STT_HUB_SOURCE_GRANT_SECRET_FILE: "/run/secrets/stt_hub_source_grant_secret"
+
+      # -- client identity ------------------------------------------------- #
+      STT_HUB_CLIENT_ID: ${STT_HUB_CLIENT_ID:-default}
+      STT_HUB_DEFAULT_MODEL: ${STT_HUB_DEFAULT_MODEL:-whisperx-large-v3}
+
+      # -- upstream: informational on the J5 topology ---------------------- #
+      # J5 removed the legacy Nyralei dispatcher from the production entrypoint
+      # (`stt_hub.asgi` starts the JetStream publisher instead), but the base
+      # URL is still a required setting and `/readyz` still reports the
+      # upstream check. `.invalid` is the reserved TLD that can never resolve,
+      # so a deployment that never intends to talk to Nyralei cannot
+      # accidentally reach a real host; the token is deliberately unset
+      # (the Nyralei token is optional) because nothing on this topology
+      # presents it.
+      STT_HUB_NYRALEI_BASE_URL: ${STT_HUB_NYRALEI_BASE_URL:-http://nyralei.invalid:8000}
+      STT_HUB_NYRALEI_VERSION: ${STT_HUB_NYRALEI_VERSION:-0000000000000000000000000000000000000000}
+      STT_HUB_NYRALEI_TIMEOUT_SECONDS: "30"
+
+      # -- JetStream transport (the production outbox consumer) ------------ #
+      # `nats` is the compose service name: the Server reaches the broker over
+      # the project network, not through the published port.
+      STT_HUB_NATS_URL: "nats://nats:4222"
+      STT_HUB_JS_PUBLISHER_ENABLED: "true"
+
+      # -- limits, retention and disk posture ------------------------------ #
+      STT_HUB_MAX_UPLOAD_BYTES: "262144000"
+      STT_HUB_MAX_URL_BYTES: "2147483648"
+      STT_HUB_INPUT_RETENTION_DAYS: "7"
+      STT_HUB_RESULT_RETENTION_DAYS: "30"
+      STT_HUB_CLEANUP_INTERVAL_SECONDS: "900"
+      # 0 = no ceiling. The Alpha deployment runs without a high-water mark
+      # first (the J8 resource observation measures how fast storage actually
+      # grows); the runbook records how to set a real ceiling.
+      STT_HUB_STORAGE_HIGH_WATER_BYTES: "0"
+      STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES: "0"
+
+      # -- read-only operator panel ---------------------------------------- #
+      # The operator credential is configured (so `/operator` answers 200
+      # rather than 401); the broker observer is left at its default cadence.
+      STT_HUB_OPERATOR_STALE_SECONDS: "120"
+      STT_HUB_OPERATOR_MAX_JOBS: "50"
+
+      # -- Garage object source: the EXISTING host Garage, new bucket ------ #
+      # Enabled: the endpoint and bucket are both set, so the access key and
+      # secret key become required and are read from the mounted document.
+      # The endpoint is the host's **Tailscale** address, which is the only
+      # address the existing Garage answers on (its S3 port is bound to
+      # 127.0.0.1 and, by the host's own tailscaled proxy, to the tailnet).
+      # Nothing here changes that binding; pointing at it is the whole
+      # interaction.
+      STT_HUB_GARAGE_ENDPOINT: ${STT_HUB_GARAGE_ENDPOINT:-http://<forgejo-host>:3900}
+      STT_HUB_GARAGE_BUCKET: ${STT_HUB_GARAGE_BUCKET:-stt-hub-alpha}
+      STT_HUB_GARAGE_ACCESS_KEY_FILE: "/run/secrets/stt_hub_garage_credentials"
+      STT_HUB_GARAGE_SECRET_KEY_FILE: "/run/secrets/stt_hub_garage_credentials"
+      STT_HUB_GARAGE_MODE: "passthrough"
+      STT_HUB_GARAGE_REGION: "garage"
+      STT_HUB_GARAGE_PRESIGN_TTL_SECONDS: "900"
+      STT_HUB_GARAGE_PATH_STYLE: "true"
+
+      # -- Extended, off --------------------------------------------------- #
+      STT_OPENAI_SYNC_ENABLED: "false"
+
+    volumes:
+      - type: bind
+        source: ${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}/state
+        target: /var/lib/stt-hub
+
+    ports:
+      # Two explicit bindings - LAN and Tailscale - instead of `0.0.0.0`. The
+      # host has the LAN address on eth0 and the Tailscale address on
+      # tailscale0 (two different interfaces), so publishing to each named
+      # address keeps the Server reachable from both while leaving every other
+      # host interface (and every docker bridge) unpublished.
+      - "${STT_HUB_NAS_LAN_IP:-<lan-ip-a>}:${STT_HUB_SERVER_PORT:-8188}:8080"
+      - "${STT_HUB_NAS_TAILSCALE_IP:-<forgejo-host>}:${STT_HUB_SERVER_PORT:-8188}:8080"
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+
+    healthcheck:
+      # Liveness only. `/readyz` is deliberately not wired in: it reports the
+      # broker and the optional capabilities, and a container restart driven by
+      # it would turn a broker blip into a restart loop.
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+    # SIGTERM first, and long enough for the publisher/cleanup loops to finish
+    # their pass and for SQLite to close cleanly.
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+
+  # ------------------------------------------------------------------------ #
+  # Test harness, NOT part of the deployment.
+  #
+  # `profiles: ["harness"]` means `docker compose up -d` never starts this
+  # service: it runs only when it is named explicitly, and its output is one
+  # Job's worth of transport evidence, not a production Worker. The production
+  # Worker is the single GPU Worker on the 4070 host (B10), and this container
+  # must not be left running.
+  #
+  # It exists because the NAS acceptance needs the *transport* half of the new
+  # link - public create -> outbox -> JetStream -> begin/source/complete ->
+  # canonical result - on the real host, and that half does not need a GPU. The
+  # backend is `synthetic`, which the J4/J6 code keeps deliberately
+  # GPU-independent and deterministic.
+  #
+  # Credential injection: `WorkerConfig.from_env` reads
+  # `STT_HUB_WORKER_TOKEN` directly (it does not resolve a `_FILE` indirection
+  # for the Worker's own token - J4 behaviour, recorded as a J8 observation).
+  # Passing it as `environment:` would put the value in `docker inspect`, so
+  # this harness instead gets an `STT_HUB_ENV_FILE` - a *file* parsed by
+  # `stt_hub.secrets.load_environ` into a mapping, which never touches
+  # `os.environ` and therefore never appears in `/proc/<pid>/environ` or
+  # `docker inspect`. The file is one of the deployment's 0600 secret files.
+  # ------------------------------------------------------------------------ #
+  worker-harness:
+    profiles: ["harness"]
+    image: ${STT_HUB_SERVER_IMAGE:-stt-hub-server:j8}
+    container_name: stt-hub-worker-harness
+    restart: "no"
+    depends_on:
+      nats:
+        condition: service_started
+      server:
+        condition: service_started
+    command: ["python", "-m", "stt_hub.worker.run"]
+    secrets:
+      - stt_hub_worker_env
+    environment:
+      STT_HUB_ENV_FILE: "/run/secrets/stt_hub_worker_env"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+
+secrets:
+  # Files on the deployment host, each mode 0600, owned by the operator account
+  # and readable by the container only because it is mounted. They never live in
+  # git, in the image or in this compose file, and no value from them reaches
+  # the container environment - only the `/run/secrets/` path does.
+  #
+  # Exactly one spelling per credential: the runbook generates these files with
+  # `deploy/nas/build-and-deploy.sh --gen-secrets` (or the documented `openssl`
+  # one-liners) and never echoes their contents.
+  stt_hub_client_token:
+    file: ${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}/secrets/stt_hub_client_token
+  stt_hub_worker_token:
+    file: ${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}/secrets/stt_hub_worker_token
+  stt_hub_operator_token:
+    file: ${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}/secrets/stt_hub_operator_token
+  stt_hub_source_grant_secret:
+    file: ${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}/secrets/stt_hub_source_grant_secret
+  stt_hub_garage_credentials:
+    file: ${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}/secrets/stt_hub_garage_credentials
+  stt_hub_worker_env:
+    file: ${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}/secrets/stt_hub_worker_env

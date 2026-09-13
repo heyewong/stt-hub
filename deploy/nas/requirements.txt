@@ -1,0 +1,48 @@
+# Server runtime dependencies for the NAS image, pinned to the versions the
+# local J0-J7 test runs actually used (Python 3.12.13; the direct-dependency
+# closure of `pyproject.toml`'s `[project].dependencies`).
+#
+# Why an explicit file instead of `pip install .` alone:
+#
+# * the NAS image is built on the deployment host, and `pip install .` resolves
+#   transitive dependencies at build time. Two builds a week apart would then
+#   produce two different servers with the same source SHA. This file removes
+#   that degree of freedom.
+# * `nats-py==2.15.0` is a *hard* pin in `pyproject.toml` already (J3), because
+#   the transport depends on specific client behaviour. The rest are pinned here
+#   to the versions in the tested local environment.
+#
+# The list is `pip freeze` of the project's `.venv` minus test-only packages
+# (pytest, pluggy, iniconfig, packaging, Pygments) and minus the editable
+# self-install; the project itself is installed separately with `--no-deps`.
+# `deploy/nas/Dockerfile` installs this file first, then the package, so the
+# image's `pip freeze` is exactly this list plus `stt-hub`.
+#
+# Updating: change a pin here, rebuild, and record the new `pip freeze` in the
+# package evidence. Never add a credential, index URL or token to this file -
+# it is tracked in git.
+
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+certifi==2026.7.22
+click==8.5.0
+fastapi==0.141.1
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.8.0
+httpx==0.28.1
+idna==3.19
+nats-py==2.15.0
+pydantic==2.13.5
+pydantic_core==2.46.5
+python-dotenv==1.2.3
+python-multipart==0.0.32
+PyYAML==6.0.3
+starlette==1.6.0
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+uvicorn==0.52.4
+uvloop==0.22.1
+watchfiles==1.2.0
+websockets==17.1
