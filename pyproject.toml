@@ -43,6 +43,17 @@ test = ["pytest>=8,<9"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# The SQL migrations are *data*, not Python, so `packages.find` alone does not
+# ship them. They are loaded at start-up from
+# `Path(stt_hub.server.db.__file__).parent / "migrations"` (`discover_migrations`
+# raises `MigrationError: migrations directory not found` when the directory is
+# absent), so a wheel built without this block produces an image that cannot
+# start - which is exactly what the first J8 NAS deployment hit. Adding the
+# declaration ships `001`-`004` alongside the package without changing the
+# migration files themselves or how a source checkout finds them.
+[tool.setuptools.package-data]
+"stt_hub.server" = ["migrations/*.sql"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

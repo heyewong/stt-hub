@@ -141,6 +141,20 @@ REMOTE
 
 # --------------------------------------------------------------------------- #
 # gen-secrets
+#
+# Ownership, not just mode, is load-bearing here. `docker compose` outside swarm
+# mode does **not** copy a `secrets: file:` into the container's tmpfs the way
+# `docker service create` does: it bind-mounts the host file at
+# `/run/secrets/<name>`. The container therefore reads the *host* file with the
+# *container process's* uid, which is 10001 (the image's service user). A
+# root-owned 0600 file is readable by the operator and by root and by nobody
+# else, so the Server starts, fails to read its client token and exits 1 - which
+# is exactly what happened on the first J8 attempt and is recorded in the
+# evidence file.
+#
+# The fix keeps the file at 0600 and gives it to the account the container runs
+# as. The operator retains access through sudo (the deployment root is 0700 and
+# owned by the operator, so nothing about this is world-readable).
 # --------------------------------------------------------------------------- #
 cmd_gen_secrets() {
   local script
@@ -152,11 +166,15 @@ mkdir -p "\$d"
 chmod 700 "\$d"
 gen() {
   if [ -s "\$d/\$1" ]; then
-    echo "present \$1 mode \$(stat -c %a "\$d/\$1") bytes \$(stat -c %s "\$d/\$1")"
+    echo "present \$1"
   else
     ( umask 077; openssl rand -hex 32 > "\$d/\$1" )
-    echo "created \$1 mode \$(stat -c %a "\$d/\$1") bytes \$(stat -c %s "\$d/\$1")"
+    echo "created \$1"
   fi
+  # 0600 and owned by the container's uid: see the comment above this function.
+  chmod 600 "\$d/\$1"
+  chown 10001:10001 "\$d/\$1"
+  echo "        mode \$(stat -c %a "\$d/\$1") owner \$(stat -c %u "\$d/\$1") bytes \$(stat -c %s "\$d/\$1")"
 }
 gen stt_hub_client_token
 gen stt_hub_worker_token
@@ -164,13 +182,58 @@ gen stt_hub_operator_token
 gen stt_hub_source_grant_secret
 for f in stt_hub_garage_credentials stt_hub_worker_env; do
   if [ -s "\$d/\$f" ]; then
-    echo "present \$f mode \$(stat -c %a "\$d/\$f") (operator-supplied)"
+    chmod 600 "\$d/\$f"
+    chown 10001:10001 "\$d/\$f"
+    echo "present \$f mode \$(stat -c %a "\$d/\$f") owner \$(stat -c %u "\$d/\$f") (operator-supplied)"
   else
     echo "MISSING \$f (operator-supplied; see the runbook - not generated here)"
   fi
 done
-echo "--- directory listing (modes only)"
-ls -l "\$d" | awk '{print \$1, \$9}'
+echo "--- directory listing (modes and owners only)"
+ls -ln "\$d" | awk '{print \$1, \$3, \$4, \$9}'
+REMOTE
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
+# --------------------------------------------------------------------------- #
+# harness-env
+#
+# Builds the `harness` profile's worker environment document from the worker
+# token that already exists, so the token is copied host-side and never passes
+# through this workstation, a log or a command line.
+#
+# Why a document at all: `stt_hub.worker.WorkerConfig.from_env` reads
+# `STT_HUB_WORKER_TOKEN` directly and does **not** resolve a `_FILE` indirection
+# for the Worker's own token (J4 behaviour). Passing it as a container
+# `environment:` entry would put it in `docker inspect`, so the harness gets an
+# `STT_HUB_ENV_FILE` instead - a file that `stt_hub.secrets.load_environ` parses
+# into a mapping without ever writing to `os.environ`.
+# --------------------------------------------------------------------------- #
+cmd_harness_env() {
+  local worker_id="${1:-nas-harness-1}"
+  [[ "$worker_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "worker id must match [A-Za-z0-9._-]+"
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+set -e
+d=$NAS_ROOT/secrets
+umask 077
+src="\$d/stt_hub_worker_token"
+dst="\$d/stt_hub_worker_env"
+[ -s "\$src" ] || { echo "no worker token at \$src; run \`gen-secrets\` first" >&2; exit 1; }
+{
+  echo "STT_HUB_WORKER_ID=$worker_id"
+  printf 'STT_HUB_WORKER_TOKEN=%s\n' "\$(cat "\$src")"
+  echo "STT_HUB_SERVER_URL=http://server:8080"
+  echo "STT_HUB_NATS_URL=nats://nats:4222"
+  echo "STT_HUB_WORKER_BACKEND=synthetic"
+  echo "STT_HUB_WORKER_MODELS=whisperx-large-v3"
+} > "\$dst"
+chmod 600 "\$dst"
+chown 10001:10001 "\$dst"
+echo "wrote \$dst mode \$(stat -c %a \$dst) owner \$(stat -c %u \$dst); keys only:"
+sed -n 's/^\(STT_HUB_[A-Z_]*\)=.*/\1/p' "\$dst" | sed 's/^/  /'
 REMOTE
   run_remote_script "$script"
   rm -f "$script"
@@ -226,7 +289,9 @@ REMOTE
 # Ownership is the part that is easy to get wrong on Synology:
 #   state/    uid 10001 (the Server image's service user) - SQLite + artifacts
 #   nats/     uid 1000  (the nats image's user)          - JetStream FileStore
-#   secrets/  root/operator, 0600 files                   - see gen-secrets
+#   secrets/  operator-owned directory, 0600 files owned by uid 10001 (the
+#             container reads the *host* file through a compose bind mount, so
+#             the container's uid must be able to read it - see gen-secrets)
 #   backups/  uid 10001                                   - one-shot backup
 # --------------------------------------------------------------------------- #
 cmd_prepare() {
@@ -260,11 +325,23 @@ REMOTE
 }
 
 # --------------------------------------------------------------------------- #
-# up / status / down
+# up / restart / status / down
 # --------------------------------------------------------------------------- #
 cmd_up() {
   say "starting the deployment"
   compose "up -d"
+  compose "ps"
+}
+
+# `compose restart` sends SIGTERM, waits `stop_grace_period`, and starts the
+# container again with the same bind mounts. That is the "process restart"
+# probe: SQLite, the outbox and the JetStream FileStore must all come back with
+# the state they had. It is *not* a power-cut probe (see the runbook's RPO
+# statement).
+cmd_restart() {
+  local service="${1:-server}"
+  say "restarting $service (SIGTERM, then start)"
+  compose "restart $service"
   compose "ps"
 }
 
@@ -273,11 +350,14 @@ cmd_status() {
   local script
   script="$(mktemp)"
   cat >"$script" <<REMOTE
-echo "--- nats /healthz"
-wget -q -O - http://127.0.0.1:8222/healthz 2>/dev/null || echo "(monitor endpoint unreachable)"
+echo "--- server /healthz (LAN address)"
+wget -q -O - http://<lan-ip-a>:8188/healthz 2>/dev/null || echo "(LAN address unreachable)"
 echo
-echo "--- server /healthz"
-wget -q -O - http://127.0.0.1:8188/healthz 2>/dev/null || echo "(server unreachable)"
+echo "--- server /healthz (Tailscale address)"
+wget -q -O - http://<forgejo-host>:8188/healthz 2>/dev/null || echo "(tailnet address unreachable)"
+echo
+echo "--- nats /healthz (loopback monitoring)"
+wget -q -O - http://127.0.0.1:8222/healthz 2>/dev/null || echo "(monitor endpoint unreachable)"
 echo
 echo "--- host headroom"
 free -m | head -2
@@ -418,9 +498,11 @@ REMOTE
 case "${1:-}" in
   preflight) shift; cmd_preflight "$@" ;;
   gen-secrets) shift; cmd_gen_secrets "$@" ;;
+  harness-env) shift; cmd_harness_env "$@" ;;
   build) shift; cmd_build "$@" ;;
   prepare) shift; cmd_prepare "$@" ;;
   up) shift; cmd_up "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
   status) shift; cmd_status "$@" ;;
   down) shift; cmd_down "$@" ;;
   backup) shift; cmd_backup "$@" ;;
