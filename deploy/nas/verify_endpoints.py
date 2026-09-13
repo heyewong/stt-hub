@@ -151,6 +151,33 @@ def main(argv: list[str] | None = None) -> int:
                 detail["keys"] = sorted(body.keys())
                 detail["job_count"] = len(body.get("jobs") or [])
                 detail["worker_count"] = len(body.get("workers") or [])
+                # The panel's own aggregate counts are the honest answer to
+                # "did every Job reach a terminal state", so they are recorded
+                # verbatim (they carry counts and states, never content).
+                counts = body.get("counts")
+                if isinstance(counts, dict):
+                    detail["counts"] = {
+                        key: counts[key]
+                        for key in sorted(counts)
+                        if isinstance(counts[key], (int, str, bool, type(None)))
+                    }
+                worker = body.get("worker")
+                if isinstance(worker, dict):
+                    detail["worker"] = {
+                        key: worker[key]
+                        for key in ("state", "worker_id", "age_seconds", "stale")
+                        if key in worker
+                    }
+                elif isinstance(worker, list):
+                    detail["worker"] = [
+                        {
+                            key: item[key]
+                            for key in ("state", "worker_id", "age_seconds", "stale")
+                            if key in item
+                        }
+                        for item in worker
+                        if isinstance(item, dict)
+                    ]
             except ValueError:
                 detail["keys"] = ["<not json>"]
         record("operator_json_with_operator_token_200", operator_json.status_code == 200, detail)
