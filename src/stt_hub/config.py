@@ -50,6 +50,8 @@ __all__ = [
     "DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS",
     "DEFAULT_COMMAND_MAX_BYTES",
     "DEFAULT_OUTBOX_MAX_PENDING",
+    "DEFAULT_OPERATOR_BROKER_SAMPLE_SECONDS",
+    "DEFAULT_OPERATOR_MAX_JOBS",
     "DEFAULT_PUBLISH_INTERVAL_SECONDS",
     "DEFAULT_NATS_MAX_RECONNECT_ATTEMPTS",
     "DEFAULT_NATS_RECONNECT_TIME_WAIT_SECONDS",
@@ -241,6 +243,28 @@ ENV_SOURCE_TIMEOUT_SECONDS = "STT_HUB_SOURCE_TIMEOUT_SECONDS"
 #: in ``docs/evidence/m1/wp6.md`` (WP6).
 ENV_OPENAI_SYNC_ENABLED = "STT_OPENAI_SYNC_ENABLED"
 
+#: J7: the **operator** credential. It is a third principal, deliberately
+#: separate from the client token (owner-scoped public API) and the Worker token
+#: (``/internal/v1``): the read-only operations panel is authenticated against
+#: this value only, and no client or Worker credential can reach it
+#: (PRD section 7, C03/C06, acceptance B11/B12). Absent means "this deployment
+#: has no operator surface": every ``/operator`` request answers 401, which is
+#: the fail-closed reading of "no credential configured" - never a default
+#: allow. ``_require_optional_secret`` still refuses a *blank* value, because an
+#: empty assignment is a deployment that named the variable and supplied
+#: nothing.
+ENV_OPERATOR_TOKEN = "STT_HUB_OPERATOR_TOKEN"
+#: J7: how long a Worker observation may be silent before the panel must show
+#: ``offline`` instead of its last reported phase. Defaults to the Worker's own
+#: staleness threshold (``STT_HUB_WORKER_STALE_SECONDS``) so the panel and the
+#: protocol agree on what "stale" means unless an operator deliberately differs.
+ENV_OPERATOR_STALE_SECONDS = "STT_HUB_OPERATOR_STALE_SECONDS"
+#: J7: how often the read-only broker observation is refreshed, in seconds
+#: (``0`` disables it), and the panel's own job-list page cap. Neither touches
+#: the public list contract (``STT_HUB_*_LIST_LIMIT`` is unchanged).
+ENV_OPERATOR_BROKER_SAMPLE_SECONDS = "STT_HUB_OPERATOR_BROKER_SAMPLE_SECONDS"
+ENV_OPERATOR_MAX_JOBS = "STT_HUB_OPERATOR_MAX_JOBS"
+
 #: Default ``model`` when a create request omits one. Matches the canonical
 #: example in PRD section 4.1, so the documented Job shape is what an omitting
 #: client actually receives.
@@ -346,6 +370,24 @@ DEFAULT_MAX_RESULT_ARTIFACT_BYTES = 8_388_608
 #: scanner that flips a row to ``offline``.
 DEFAULT_WORKER_STALE_SECONDS = 60.0
 
+# --------------------------------------------------------------------------- #
+# J7 defaults: read-only operator panel
+# --------------------------------------------------------------------------- #
+
+#: Interval between read-only broker observation samples, 30 seconds. The
+#: sampler opens its own *client* connection and calls only the read-only
+#: ``stream_info``/``consumer_info`` paths; it never publishes, claims, ACKs or
+#: declares a stream. 30 seconds keeps the panel's broker numbers fresh without
+#: making the panel a second broker consumer, and ``0`` disables it entirely
+#: (the panel then reports broker metrics as ``unknown``).
+DEFAULT_OPERATOR_BROKER_SAMPLE_SECONDS = 30.0
+
+#: Maximum jobs the operator list returns in one response, 500. The panel is a
+#: human view of a single-NAS deployment, not a reporting API: a bounded page
+#: laid out oldest-first with explicit truncation is more useful (and more
+#: honest about being a page) than an unbounded table.
+DEFAULT_OPERATOR_MAX_JOBS = 500
+
 #: Source grant lifetime, 5 minutes (protocol-v1 section 7). Deliberately short:
 #: the authorization only has to survive from "begin" to "the first byte", and a
 #: Worker that needs it again asks for a fresh one.
@@ -404,6 +446,10 @@ SECRET_FIELDS = (
     # ``secrets.SECRET_VARIABLES`` already lists its environment variable - so
     # leaving it out here was a redaction hole, not a design choice.
     "source_grant_secret",
+    # J7: the operator credential of the read-only panel. It is a secret in the
+    # same sense as the client and Worker tokens, so it is excluded from
+    # ``repr``/``redacted`` and reported as a fingerprint only.
+    "operator_token",
 )
 
 #: Number of hex characters kept when fingerprinting a secret. Twelve hex
@@ -569,6 +615,28 @@ def _positive_float(env: Mapping[str, str], name: str, *, default: float) -> flo
     return value
 
 
+def _non_negative_float(env: Mapping[str, str], name: str, *, default: float) -> float:
+    """Read a float that may legitimately be zero (the J7 broker sample cadence).
+
+    ``0`` is a *meaning* here - "do not sample the broker at all, report its
+    metrics as unknown" - so :func:`_positive_float` would make the documented
+    off switch unreachable through the environment. A blank value is still a
+    refusal: the deployment named the variable and supplied nothing.
+    """
+    raw = env.get(name)
+    if raw is None:
+        return default
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"{name} must be a non-negative number")
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a non-negative number") from exc
+    if value < 0 or value != value or value in (float("inf"), float("-inf")):
+        raise ConfigError(f"{name} must be a non-negative number")
+    return value
+
+
 def _garage_mode(env: Mapping[str, str]) -> str:
     """Read ``STT_HUB_GARAGE_MODE``: ``passthrough`` or ``relay``.
 
@@ -730,6 +798,24 @@ class Settings:
     #: Source-grant signing secret (J5). ``None`` falls back to the Worker token
     #: in :meth:`SourceGrantIssuer.from_settings`; no secret at all = no grant.
     source_grant_secret: str | None = field(default=None, repr=False)
+
+    # -- J7: read-only operator panel ---------------------------------------- #
+    #: Operator credential for the read-only panel (PRD section 7). ``None``
+    #: (the default) means "this deployment exposes no operator surface": every
+    #: ``/operator`` request answers 401. It is a distinct principal from the
+    #: client and Worker tokens, and no code path accepts one in place of the
+    #: other (C03 scope separation).
+    operator_token: str | None = field(default=None, repr=False)
+    #: Silence after which a Worker observation is presented as ``offline``
+    #: instead of its last reported phase (protocol-v1 section 3.1).
+    operator_stale_seconds: float = DEFAULT_WORKER_STALE_SECONDS
+    #: Interval between read-only broker observation samples, in seconds. ``0``
+    #: disables sampling, and the panel then reports broker metrics as
+    #: ``unknown`` rather than inventing zeros.
+    operator_broker_sample_seconds: float = DEFAULT_OPERATOR_BROKER_SAMPLE_SECONDS
+    #: Response cap for the operator job list (the panel's own bound; the
+    #: public list contract is unchanged).
+    operator_max_jobs: int = DEFAULT_OPERATOR_MAX_JOBS
 
     # -- construction ------------------------------------------------------- #
 
@@ -970,6 +1056,23 @@ class Settings:
                 env, ENV_SOURCE_GRANT_TTL_SECONDS, default=DEFAULT_SOURCE_GRANT_TTL_SECONDS
             ),
             source_grant_secret=_optional_secret(env, ENV_SOURCE_GRANT_SECRET),
+            # -- J7 read-only operator panel (mounted; nothing activated) ---- #
+            # The operator credential is optional (a deployment may have no
+            # panel), but a *blank* value is a refusal: naming the variable and
+            # supplying nothing is a malformed deployment, and silently treating
+            # it as "no operator surface" would make a typo look like a policy.
+            operator_token=_optional_secret(env, ENV_OPERATOR_TOKEN),
+            operator_stale_seconds=_positive_float(
+                env, ENV_OPERATOR_STALE_SECONDS, default=DEFAULT_WORKER_STALE_SECONDS
+            ),
+            operator_broker_sample_seconds=_non_negative_float(
+                env,
+                ENV_OPERATOR_BROKER_SAMPLE_SECONDS,
+                default=DEFAULT_OPERATOR_BROKER_SAMPLE_SECONDS,
+            ),
+            operator_max_jobs=_positive_int(
+                env, ENV_OPERATOR_MAX_JOBS, default=DEFAULT_OPERATOR_MAX_JOBS
+            ),
         )
 
     # -- derived paths ------------------------------------------------------ #

@@ -1565,6 +1565,15 @@ def test_the_store_import_set_is_exactly_the_cutover_surface():
       (row-level progress read path, the publisher loop, the readiness check).
       The set stays exact: a new importer is still a deliberate decision that has
       to change this test.
+    * **J7 scope decision.** ``operator_api.py`` is added to the permitted set,
+      and the justification is unusually narrow: the read-only panel could not
+      show a Job's command/attempt/artifact timeline without reading the
+      execution plane, and routing those three reads through ``db.py`` would have
+      meant a second indirection layer over tables the store already owns. What
+      keeps the boundary honest is the assertion added below: the operator module
+      may reference **only** the read-only readers, and no writer name may appear
+      in it at all. The panel therefore cannot write the execution plane even by
+      accident.
     * ``asgi.py`` may switch the publisher on **through settings** but must not
       import the transport, the store, or the legacy dispatcher itself: the
       entrypoint only asks ``create_app`` for the target topology.
@@ -1594,12 +1603,36 @@ def test_the_store_import_set_is_exactly_the_cutover_surface():
             if name.endswith("server/db.py")
             or name.endswith("server/intake.py")
             or name.endswith("server/app.py")
+            # J7: the read-only operator panel (readers only - asserted below).
+            or name.endswith("operator_api.py")
         }
     )
     for name, text in sources.items():
         if name in allowed:
             continue
         assert "execution_store" not in text, f"{name} references the execution store"
+
+    # J7: the read-only panel reaches the execution store for *reads only*.
+    # Pinning which names it may use is what makes the widened allowlist a
+    # bounded decision instead of a hole: any writer name appearing here fails.
+    operator = sources["stt_hub/operator_api.py"]
+    assert "execution_store" in operator
+    for writer in (
+        "accept_command(",
+        "begin_attempt(",
+        "report_progress(",
+        "submit_result(",
+        "stage_result_upload(",
+        "complete_uploaded_result(",
+        "fail_attempt(",
+        "record_publish_ack(",
+        "record_worker_observation(",
+        "settle_command_for_job_terminal(",
+        "settle_exhausted(",
+        "require_committed_artifact_for_completion(",
+        "ResultFileStore(",
+    ):
+        assert writer not in operator, f"operator_api must not use {writer}"
 
     # The J5 target startup path activates the publisher through settings only.
     asgi = sources["stt_hub/asgi.py"]

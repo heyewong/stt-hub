@@ -70,6 +70,8 @@ from stt_hub.server import auth as auth_module
 from stt_hub.server import errors as errors_module
 from stt_hub.server import db as store
 from stt_hub.server import execution_store as exec_store
+from stt_hub.operator_api import install_operator_api
+from stt_hub.operator_broker import BrokerObserver
 from stt_hub.server import intake as intake_module
 from stt_hub.server import internal_api
 from stt_hub.server import jetstream as jetstream_module
@@ -626,6 +628,7 @@ class JobViewDeps:
         "publisher_error",
         "publisher_enabled",
         "publisher_required",
+        "broker_observer",
     )
 
     def __init__(self, settings: Settings, database: store.Database, metrics: Metrics):
@@ -691,6 +694,12 @@ class JobViewDeps:
         #: production entrypoint). ``False`` keeps the test/CLI/read-only shape
         #: informational; ``True`` makes "no consumer" a readiness failure.
         self.publisher_required = False
+        #: The J7 read-only broker observer behind the operator panel. ``None``
+        #: means "this application does not observe the broker" (no broker
+        #: configured, the publisher disabled, or a test): the panel then reports
+        #: broker metrics as ``unknown``/``not sampled`` rather than zeros. The
+        #: observer is started by the lifespan and stopped with it.
+        self.broker_observer: Any = None
 
     def build_nyralei_client(self) -> Any:
         """Construct the production Nyralei client from settings.
@@ -1041,6 +1050,49 @@ def _build_publisher(deps: JobViewDeps) -> Any:
     return publisher
 
 
+def _build_broker_observer(deps: JobViewDeps, *, enabled: bool) -> Any:
+    """Build the J7 read-only broker observer, or ``None`` when inapplicable.
+
+    Three cases produce ``None``, and each one means "the panel says unknown"
+    rather than "the panel says zero":
+
+    * no broker is configured at all (there is nothing to observe);
+    * the execution-plane publisher is not running for this application (a test,
+      a CLI, an explicit read-only instance) - the panel then has no execution
+      plane to report on either;
+    * the sampling cadence is configured to ``0`` (an operator who does not want
+      the extra connection).
+
+    The observer gets its **own** transport instance. It must not share the
+    publisher's: the publisher owns its connection on the application's event
+    loop, while the observer samples from its own thread, and two threads
+    driving one asyncio transport is exactly the kind of coupling that turns a
+    diagnostic feature into an outage.
+    """
+    if not enabled:
+        return None
+    if float(getattr(deps.settings, "operator_broker_sample_seconds", 0.0)) <= 0:
+        return None
+    if not (deps.settings.nats_url or "").strip():
+        return None
+
+    from stt_hub.server.jetstream import NatsTaskTransport
+
+    try:
+        config = deps.settings.jetstream_config()
+        transport = NatsTaskTransport(config)
+    except Exception as exc:
+        # A broker observation that cannot be built is not a start-up failure:
+        # the panel reports "unknown" and the Server keeps serving. Recorded as a
+        # fixed token (never an exception message).
+        log_event("operator.broker_observer_unavailable", error_class=type(exc).__name__)
+        return None
+    return BrokerObserver(
+        transport,
+        interval_seconds=float(deps.settings.operator_broker_sample_seconds),
+    )
+
+
 def _start_publisher(deps: JobViewDeps, *, enabled: bool) -> CommandPublisherLoop | None:
     """Start the new outbox consumer, or report why it is not running."""
     if not enabled:
@@ -1246,6 +1298,11 @@ def create_app(
     # makes ``TestClient(app)`` without a context manager a supported shape.
     deps.cancel_service = deps.build_cancel_service()
     deps.build_cleaner()
+    # J7: the read-only broker observation behind the operator panel. Built
+    # eagerly (it opens no socket until the lifespan starts it) so the panel's
+    # route never depends on the lifespan having run, and so a test can inject
+    # its own observer before driving one sample.
+    deps.broker_observer = _build_broker_observer(deps, enabled=bool(run_publisher))
 
     @asynccontextmanager
     async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -1260,9 +1317,17 @@ def create_app(
         started = _start_dispatcher(deps, enabled=run_dispatcher)
         publisher_loop = _start_publisher(deps, enabled=run_publisher)
         cleanup = _start_cleanup(deps, enabled=run_cleanup)
+        # The J7 broker sampler is a read-only observer on its own connection and
+        # its own thread. It is started last and stopped first: it must never be
+        # the reason another component cannot come up, and a shutdown must not
+        # wait for it.
+        if deps.broker_observer is not None:
+            deps.broker_observer.start()
         try:
             yield
         finally:
+            if deps.broker_observer is not None:
+                deps.broker_observer.stop()
             if cleanup is not None:
                 cleanup.stop()
             if publisher_loop is not None:
@@ -1295,6 +1360,11 @@ def create_app(
     # always has one object to call ``run_once`` on.
     if not run_dispatcher:
         deps.dispatcher = _build_dispatcher_safely(deps)
+
+    # The J7 read-only panel reads its broker facts from the observer's last
+    # sample (never from the broker directly), so the observer is published on
+    # the application state where the routes can find it.
+    app.state.broker_observer = deps.broker_observer
 
     install_error_handlers(app)
 
@@ -1611,6 +1681,16 @@ def create_app(
     # a client credential cannot reach it, and its canonical decisions are calls
     # into the J2 store rather than a second state machine.
     internal_api.install_internal_api(app)
+
+    # -- read-only operator panel (J7) -------------------------------------- #
+    #
+    # ``/operator`` is mounted here and nowhere else, with the *operator*
+    # credential (never the client or Worker one) and read-only ``GET`` routes
+    # only. Mounting it starts nothing: the broker observer is created above and
+    # started by the lifespan, and the page renders from stored facts plus that
+    # observer's last sample. Nothing on this surface writes a row, publishes a
+    # message or touches a Worker (PRD section 7).
+    install_operator_api(app, settings)
 
     # The header stamping middleware has to sit *outside* everything Starlette
     # builds, including `ServerErrorMiddleware`, because an exception handler
@@ -1953,6 +2033,27 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
     # needs to act on ("cleanup stopped") is published as a metric
     # (``stt_hub_cleanup_last_run_epoch``) and a log line where it belongs.
     checks.append(_cleanup_check(deps, enabled=bool(deps.cleanup_enabled)))
+
+    # The J7 read-only operator panel (PRD section 7). Informational in every
+    # state, for the same reason ``cleanup`` is: a deployment without an operator
+    # credential is a perfectly healthy Server that simply has no panel - every
+    # ``/operator`` request answers 401 - and taking such an instance out of
+    # rotation over a missing *diagnostic* surface would turn a monitoring gap
+    # into an outage. The check exists so an operator can see the fact
+    # (``configured`` vs ``not configured``) rather than infer it from a 401, and
+    # its detail names no value.
+    checks.append(
+        {
+            "check": "operator_panel",
+            "ok": bool(getattr(deps.settings, "operator_token", None)),
+            "informational": True,
+            "detail": (
+                "operator credential is configured"
+                if getattr(deps.settings, "operator_token", None)
+                else "no operator credential: the panel answers 401"
+            ),
+        }
+    )
 
     # Garage is reported but does *not* gate readiness. A facade with no Garage
     # configured is a perfectly healthy deployment that serves uploads and

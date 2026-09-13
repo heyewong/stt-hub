@@ -33,6 +33,8 @@ WORKER_TOKEN = "placeholder-worker-token"
 #: J5: the source-grant signing secret. Test material only - it never leaves this
 #: isolated localhost Server.
 SOURCE_GRANT_SECRET = "placeholder-source-grant-secret"
+#: J7: the operator credential of the read-only panel. Test material only.
+OPERATOR_TOKEN = "placeholder-operator-token"
 
 #: Started as ``python -c`` in the child: the **real J5 deployment entrypoint**
 #: (``stt_hub.asgi.create_asgi_app``), bound to loopback. Using the entrypoint - not
@@ -71,6 +73,24 @@ class ServerProcess:
             except subprocess.TimeoutExpired:  # pragma: no cover - defensive
                 self.process.kill()
                 self.process.wait(timeout=15)
+
+    def stop_sigterm(self, *, timeout: float = 20.0) -> int:
+        """Send SIGTERM and return the real exit code (the J7 recovery slice).
+
+        ``stop()`` is the teardown path and does not care *how* the child died;
+        the shutdown-recovery test does, because "the Server shuts down cleanly on
+        SIGTERM" is a property being asserted rather than a cleanup detail. A
+        child that had to be killed is therefore reported as non-zero instead of
+        being silently accepted.
+        """
+        if self.process.poll() is None:
+            self.process.terminate()
+        try:
+            return int(self.process.wait(timeout=timeout))
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            self.process.kill()
+            self.process.wait(timeout=timeout)
+            return -9
 
     def start(self) -> "ServerProcess":
         self.process = _spawn(self.env)
@@ -143,6 +163,11 @@ def server_env(
         "STT_HUB_WORKER_ID": WORKER_ID,
         "STT_HUB_WORKER_TOKEN": WORKER_TOKEN,
         "STT_HUB_SOURCE_GRANT_SECRET": SOURCE_GRANT_SECRET,
+        # J7: the read-only operator panel. The panel and its broker sampler are
+        # part of the production entrypoint, so the integration slice exercises
+        # them through the same process it already starts.
+        "STT_HUB_OPERATOR_TOKEN": OPERATOR_TOKEN,
+        "STT_HUB_OPERATOR_BROKER_SAMPLE_SECONDS": "1",
         "STT_HUB_TEST_PORT": str(port),
     }
     if source_grant_ttl_seconds is not None:
@@ -201,6 +226,7 @@ def start_server_process(
 __all__ = [
     "CLIENT_ID",
     "CLIENT_TOKEN",
+    "OPERATOR_TOKEN",
     "SOURCE_GRANT_SECRET",
     "WORKER_ID",
     "WORKER_TOKEN",

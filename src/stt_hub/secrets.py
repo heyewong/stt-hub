@@ -121,6 +121,10 @@ SECRET_VARIABLES: tuple[str, ...] = (
     # pipeline. It is a credential like any other; the Worker adapter reads it
     # through this contract and never logs it.
     "STT_HUB_WHISPERX_HF_TOKEN",
+    # J7: the operator credential of the read-only panel. A third principal,
+    # separate from the client token (public owner scope) and the Worker token
+    # (``/internal/v1``); it authorizes reads only.
+    "STT_HUB_OPERATOR_TOKEN",
 )
 
 #: Credential names ``LoadCredential=`` may use, and the variable each fills.
@@ -241,6 +245,13 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_WHISPERX_TASK_CACHE_DIR",
         "STT_HUB_WHISPERX_LOCAL_FILES_ONLY",
         "STT_HUB_WHISPERX_HF_TOKEN",
+        # J7 read-only operator panel: the credential variable and its
+        # ``_FILE`` indirection, plus the two panel knobs that ride the same
+        # env-file grammar.
+        "STT_HUB_OPERATOR_TOKEN",
+        "STT_HUB_OPERATOR_STALE_SECONDS",
+        "STT_HUB_OPERATOR_BROKER_SAMPLE_SECONDS",
+        "STT_HUB_OPERATOR_MAX_JOBS",
         # ``_FILE`` indirections for the secret variables.
         "STT_HUB_CLIENT_TOKEN_FILE",
         "STT_HUB_NYRALEI_TOKEN_FILE",
@@ -250,6 +261,7 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_WORKER_TOKEN_FILE",
         "STT_HUB_SOURCE_GRANT_SECRET_FILE",
         "STT_HUB_WHISPERX_HF_TOKEN_FILE",
+        "STT_HUB_OPERATOR_TOKEN_FILE",
     }
 )
 

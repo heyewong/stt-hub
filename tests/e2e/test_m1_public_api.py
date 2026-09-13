@@ -100,6 +100,19 @@ EXPECTED_INTERNAL_PATHS = {
     "/internal/v1/commands/{command_id}",
 }
 
+#: The frozen J7 read-only operator surface. Like the internal paths it is
+#: mounted with ``include_in_schema=False`` and must never appear in the public
+#: OpenAPI document. The J7 re-scope is deliberately the narrowest possible:
+#: ``/operator`` carries no forbidden vocabulary (checked below), and pinning the
+#: four paths here means an *extra* operator route - especially a mutating one -
+#: still fails this test.
+EXPECTED_OPERATOR_PATHS = {
+    "/operator",
+    "/operator/jobs/{job_id}",
+    "/operator.json",
+    "/operator.json/jobs/{job_id}",
+}
+
 #: Sentinel for "the client did not send this field at all", which is different
 #: from sending it as ``null`` (a rejected value for ``version_id``).
 _UNSET: object = object()
@@ -2979,9 +2992,17 @@ def test_no_worker_or_internal_route_exists(app) -> None:
     OpenAPI document, and no route anywhere may expose a second worker protocol
     (``workers``/``register``/``heartbeat``/``claim``/``lease``/``admin``).
 
-    The widening is bounded on both sides: the internal paths are pinned to the
-    frozen eight, so an *extra* internal route - or a public route that happens
-    to be named ``/progress`` - still fails here.
+    **J7 addendum.** J7 mounts the read-only operator panel at ``/operator``
+    (four GET routes, ``include_in_schema=False``). It is exempted from the
+    *token* scan for the same reason the internal paths are, and pinned to the
+    exact set in :data:`EXPECTED_OPERATOR_PATHS`, so it can neither grow a route
+    nor introduce a forbidden word (``admin``/``workers``/``register``/
+    ``heartbeat``/``claim``/``lease`` are checked below for every route that is
+    not on one of the two frozen lists).
+
+    The widening is bounded on both sides: the internal and operator paths are
+    pinned, so an *extra* route - or a public route that happens to be named
+    ``/progress`` - still fails here.
     """
     paths = list(app.openapi()["paths"])
     routes = [getattr(route, "path", "") for route in app.router.routes]
@@ -3006,14 +3027,31 @@ def test_no_worker_or_internal_route_exists(app) -> None:
         str(route) for route in routes if "internal" in str(route).lower().split("/")
     }
     assert internal_routes == EXPECTED_INTERNAL_PATHS, sorted(internal_routes)
+    # The operator surface is the second (and last) deliberate exception. It is
+    # pinned exactly, so a fifth operator route fails here even before the token
+    # scan runs.
+    operator_routes = {
+        str(route) for route in routes if str(route).startswith("/operator")
+    }
+    assert operator_routes == EXPECTED_OPERATOR_PATHS, sorted(operator_routes)
+    exempt = EXPECTED_INTERNAL_PATHS | EXPECTED_OPERATOR_PATHS
     for path in routes:
-        if str(path) in EXPECTED_INTERNAL_PATHS:
+        if str(path) in exempt:
             continue
         lowered = str(path).lower()
         for token in FORBIDDEN_PATH_TOKENS:
             assert token not in lowered.split("/"), f"route {path} exposes {token!r}"
     for token in ("register", "heartbeat", "claim", "lease", "admin", "workers"):
         assert not any(token in str(path).lower().split("/") for path in routes)
+    # 3. The operator surface is read-only: no route on it accepts a mutating
+    #    method, which is what "the panel cannot operate the system" means in the
+    #    route table (PRD section 7).
+    for route in app.router.routes:
+        path = str(getattr(route, "path", ""))
+        if path not in EXPECTED_OPERATOR_PATHS:
+            continue
+        methods = {str(method).upper() for method in getattr(route, "methods", set())}
+        assert methods <= {"GET", "HEAD"}, (path, methods)
 
 
 def test_openapi_document_has_no_worker_auth_scheme(app) -> None:
@@ -3087,6 +3125,8 @@ def test_readyz_is_200_when_everything_is_configured(app) -> None:
         # J5: the new outbox consumer's readiness check.
         "publisher",
         "cleanup",
+        # J7: the read-only operator panel is reported (informational).
+        "operator_panel",
     }
     # ``garage_config`` is informational and must not make readiness depend on an
     # optional capability; ``dispatcher`` is informational *only* when this
@@ -3707,6 +3747,8 @@ def _env_name(field_name: str) -> str:
         "garage_session_token": "STT_HUB_GARAGE_SESSION_TOKEN",
         "worker_token": "STT_HUB_WORKER_TOKEN",
         "source_grant_secret": config_module.ENV_SOURCE_GRANT_SECRET,
+        # J7: the operator credential of the read-only panel.
+        "operator_token": config_module.ENV_OPERATOR_TOKEN,
     }
     assert field_name in mapping, (
         f"secret field {field_name!r} has no environment variable in this test's "

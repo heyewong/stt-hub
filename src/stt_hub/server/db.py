@@ -1153,6 +1153,160 @@ class Database:
 
         return self._read(work)
 
+    # -- J7 read-only operator panel ---------------------------------------- #
+    #
+    # Three cross-client reads for the read-only panel. They are reads only:
+    # no writer, no second connection, no second state machine. ``_read`` takes
+    # the same lock every other read takes, so a panel page can never observe a
+    # job row whose outbox/command insert has not committed.
+    #
+    # Scope: the panel is an **operator** surface, so it deliberately spans all
+    # clients (that is the whole point of the panel). The *owner* scope of the
+    # public API is untouched: ``list_jobs``/``get_job_for_client`` remain the
+    # only reads a client credential can reach, and nothing here returns a
+    # source locator, a filename, an upstream request id, metadata or result
+    # content (PRD section 7, B11/B12 redaction).
+
+    def list_jobs_for_operator(
+        self,
+        status: str | None = None,
+        limit: int = 100,
+        cursor: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """All jobs, newest first, keyset-paged over ``(created_at, id)``.
+
+        Newest-first is the order a human reading a panel wants, so the keyset
+        comparison is reversed relative to :meth:`list_jobs` (``<`` instead of
+        ``>``). ``limit`` is bounded by the caller (the operator route clamps it
+        to ``Settings.operator_max_jobs``); the store only enforces a sane
+        positive integer.
+        """
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise InvalidInputError("limit must be a positive integer")
+        if status is not None and status not in FACADE_STATES:
+            raise InvalidInputError(f"unknown status filter: {status!r}")
+
+        query = "SELECT * FROM jobs"
+        args: list[Any] = []
+        if status is not None:
+            query += " WHERE status=?"
+            args.append(status)
+        if cursor is not None:
+            created_at, job_id = _decode_cursor(cursor)
+            clause = "(created_at < ? OR (created_at = ? AND id < ?))"
+            query += (" AND " if status is not None else " WHERE ") + clause
+            args.extend([created_at, created_at, job_id])
+        query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        args.append(limit + 1)
+
+        def work(connection: sqlite3.Connection) -> tuple[list[dict[str, Any]], str | None]:
+            rows = connection.execute(query, args).fetchall()
+            page = rows[:limit]
+            next_cursor = (
+                _encode_cursor(page[-1]["created_at"], page[-1]["id"])
+                if len(rows) > limit
+                else None
+            )
+            return [dict(row) for row in page], next_cursor
+
+        return self._read(work)
+
+    def list_legacy_jobs(
+        self, limit: int = 100, cursor: str | None = None
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Jobs of the **old facade plane**: no ``execution_commands`` row.
+
+        This is the read behind the panel's migration section and the J7
+        isolation policy (public-compat-table section 6.6, PRD section 9):
+
+        * a *legacy terminal* job (``completed``/``failed``/``cancelled``) keeps
+          its historical query and result-replay semantics untouched;
+        * a *legacy non-terminal* job (``queued``/``submitting``/``processing``)
+          is presented as historical read-only. It is **not** migrated into the
+          new execution queue, **not** automatically failed, and has no
+          ``kind='command'`` publish intent, so it can never be published to
+          JetStream (003/004 contain no data migration at all).
+
+        The predicate is ``NOT EXISTS (execution_commands)`` rather than a
+        status filter, so it stays correct as the legacy plane ages: a job that
+        genuinely belongs to the new plane always has exactly one command row
+        (``execution_commands_job`` is UNIQUE).
+        """
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise InvalidInputError("limit must be a positive integer")
+
+        query = (
+            "SELECT * FROM jobs WHERE NOT EXISTS ("
+            " SELECT 1 FROM execution_commands WHERE execution_commands.job_id = jobs.id)"
+        )
+        args: list[Any] = []
+        if cursor is not None:
+            created_at, job_id = _decode_cursor(cursor)
+            query += " AND (created_at < ? OR (created_at = ? AND id < ?))"
+            args.extend([created_at, created_at, job_id])
+        query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        args.append(limit + 1)
+
+        def work(connection: sqlite3.Connection) -> tuple[list[dict[str, Any]], str | None]:
+            rows = connection.execute(query, args).fetchall()
+            page = rows[:limit]
+            next_cursor = (
+                _encode_cursor(page[-1]["created_at"], page[-1]["id"])
+                if len(rows) > limit
+                else None
+            )
+            return [dict(row) for row in page], next_cursor
+
+        return self._read(work)
+
+    def count_jobs_by_plane(self) -> dict[str, int]:
+        """Job counts split by execution plane and terminality.
+
+        The panel needs one number that tells an operator the honest state of
+        the migration:
+
+        * ``new_plane_total`` / ``new_plane_active`` - jobs with an
+          ``execution_commands`` row (the target plane);
+        * ``legacy_terminal`` - old-plane jobs that are done (query/replay only);
+        * ``legacy_nonterminal`` - old-plane jobs that were never migrated.
+          These are the ones the J7 policy has to be explicit about: they are
+          *not* queued anywhere and never will be.
+
+        One short locked read; no file or network I/O.
+        """
+
+        def work(connection: sqlite3.Connection) -> dict[str, int]:
+            row = connection.execute(
+                "SELECT"
+                " COUNT(*) AS total,"
+                " SUM(CASE WHEN EXISTS (SELECT 1 FROM execution_commands"
+                "   WHERE execution_commands.job_id = jobs.id) THEN 1 ELSE 0 END)"
+                "   AS new_plane,"
+                " SUM(CASE WHEN status IN ('completed','failed','cancelled')"
+                "   THEN 1 ELSE 0 END) AS terminal,"
+                " SUM(CASE WHEN status IN ('completed','failed','cancelled') AND NOT EXISTS"
+                "   (SELECT 1 FROM execution_commands WHERE execution_commands.job_id = jobs.id)"
+                "   THEN 1 ELSE 0 END) AS legacy_terminal"
+                " FROM jobs"
+            ).fetchone()
+            total = int(row["total"] or 0)
+            new_plane = int(row["new_plane"] or 0)
+            terminal = int(row["terminal"] or 0)
+            legacy_terminal = int(row["legacy_terminal"] or 0)
+            new_terminal = terminal - legacy_terminal
+            legacy_total = total - new_plane
+            return {
+                "total": total,
+                "new_plane_total": new_plane,
+                "new_plane_active": new_plane - new_terminal,
+                "legacy_total": legacy_total,
+                "legacy_terminal": legacy_terminal,
+                "legacy_nonterminal": legacy_total - legacy_terminal,
+                "terminal_total": terminal,
+            }
+
+        return self._read(work)
+
     def list_cleanup_candidates(self, limit: int = 500) -> list[dict[str, Any]]:
         """Terminal jobs that may be past their retention window (WP7).
 
