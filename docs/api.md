@@ -1,123 +1,34 @@
-# Northbound API contract (V1)
+# Public API v1：兼容冻结
 
-This document describes the planned `stt-hub` facade contract. Nyralei's
-execution API is an internal dependency, not the client-facing contract. The
-generated OpenAPI document becomes authoritative once the facade is implemented.
+规范：[PRD](program/prd.md)、[contracts C01](program/contracts.md)。
+J0捕获当前实现/测试基线，J1写兼容表与schema；OpenAPI验证规范，不能覆盖规范。
+旧docs/api与旧M1样例冲突的地方不沿用；from-url使用source对象，不是source_url字段。
 
-## Authentication
+## 路由
 
-Public facade endpoints use:
-
-```http
-Authorization: Bearer <client-key>
+```text
+POST /v1/transcriptions                       multipart file + options
+POST /v1/transcriptions/from-url              JSON source.type=url, source.url
+POST /v1/transcriptions/from-object           JSON source.type=garage, bucket/key/version_id
+GET  /v1/transcriptions/{job_id}
+GET  /v1/transcriptions?status=queued&limit=50&cursor=...
+POST /v1/transcriptions/{job_id}/cancel
+GET  /v1/transcriptions/{job_id}/result
+GET  /v1/transcriptions/{job_id}/artifact/{json|txt|srt}
+POST /v1/audio/transcriptions                 OpenAI-compatible async subset
 ```
 
-The facade-to-Nyralei credential is server-side only. Clients do not receive a
-Worker token, Kafka credential, lease token, or Nyralei internal endpoint.
+Bearer client auth；owner scope；Idempotency-Key相同fingerprint返回同一Job，否则409。
+创建202不等GPU，input在202前durable；无key允许新Job但无重试去重保证。
+options：model/language/diarize/min_speakers/max_speakers/metadata；
+OpenAI async通过X-STT-Async或response_format=job，支持segment/word与json/verbose_json/text/srt
+子集，char返回400 unsupported_option。标准同步wire是后续能力，不默认启用。
 
-## Public API
+状态queued/submitting/processing/completed/failed/cancelled；终态不可逆。
+再次执行必须新key/newJob，不新增原Job retry API。
+保留稳定result locator与schema_version/provenance，缺timing不伪造。
+error envelope：error.code/message/retryable/request_id，message为安全摘要。
+旧upstream等字段兼容处理在J1明确，不泄露broker/Worker地址、token或源URL。
 
-### Create from upload
-
-```http
-POST /v1/transcriptions
-Content-Type: multipart/form-data
-Idempotency-Key: plugscribe:<stable-id>
-
-file=@recording.m4a
-model=whisperx-large-v3
-language=zh
-diarize=true
-metadata={"source":"plugscribe"}
-```
-
-The response is `202 Accepted` with a facade job resource. Submission never
-waits for GPU inference.
-
-### Create from URL/object
-
-```http
-POST /v1/transcriptions/from-url
-Content-Type: application/json
-Idempotency-Key: barn:<asset-id>:<content-hash>
-
-{
-  "source_url": "https://object-store.example/presigned-url",
-  "model": "whisperx-large-v3",
-  "language": "zh",
-  "diarize": true,
-  "metadata": {"source": "barn", "item_id": "..."}
-}
-```
-
-The facade validates and records the source reference, then submits it to
-Nyralei without exposing internal filesystem paths.
-
-### Read/list/cancel/result
-
-```http
-GET    /v1/transcriptions/{job_id}
-GET    /v1/transcriptions?status=processing&limit=50&cursor=...
-POST   /v1/transcriptions/{job_id}/cancel
-GET    /v1/transcriptions/{job_id}/result
-GET    /v1/transcriptions/{job_id}/artifact/{json|txt|srt}
-```
-
-The facade job resource includes at least:
-
-```json
-{
-  "id": "tr_...",
-  "status": "queued",
-  "progress": 0.0,
-  "model": "whisperx-large-v3",
-  "language": "zh",
-  "diarize": true,
-  "created_at": "2026-09-11T00:00:00Z",
-  "updated_at": "2026-09-11T00:00:00Z",
-  "error": null,
-  "metadata": {"source": "plugscribe"}
-}
-```
-
-Facade status values are `queued`, `submitting`, `processing`, `completed`,
-`failed`, and `cancelled`. Provider-specific stages may be exposed as optional
-diagnostic metadata but never replace these stable states.
-
-Errors use one facade envelope:
-
-```json
-{
-  "error": {
-    "code": "invalid_request",
-    "message": "human-readable summary",
-    "retryable": false,
-    "request_id": "req_..."
-  }
-}
-```
-
-## Execution-plane boundary
-
-Nyralei API + Kafka + the RTX 4070 Worker own execution stages, delivery,
-retry, and model lifecycle. `stt-hub` does not expose or recreate Worker
-register/heartbeat/claim/start/progress/complete/fail endpoints, leases, or a
-Worker protocol. Those are Nyralei implementation details.
-
-## Result normalization
-
-The facade returns provider-neutral text, language, segments, words/speakers
-when available, provenance, and artifacts. The pinned Nyralei native
-`verbose_json` currently nests WhisperX arrays under `segments.segments` and
-`segments.word_segments`; the facade must normalize that shape before returning
-V1 results. M1 accepts only the public `segment` and `word` values for
-`timestamp_granularities[]`; a char request returns `unsupported_option`.
-Character alignment requires an M2 Nyralei/WhisperX small fork to expose or
-configure `return_char_alignments`, followed by separate contract and golden
-validation.
-
-## Compatibility posture
-
-The facade may borrow familiar multipart submission, word timing, speaker labels,
-and retrieval concepts, but does not claim wire compatibility with ElevenLabs or
-OpenAI. A thin adapter can evolve independently of the Nyralei execution API.
+internal Worker/operator API是独立权限域，非客户端契约；J1固定protocol-v1。
+面板只读，operator权限受控；客户端不得访问SQLite、NATS、Worker本地路径或内部取源授权。

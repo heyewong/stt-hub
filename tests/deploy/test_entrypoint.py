@@ -64,7 +64,11 @@ COMPOSE_PATH = REPO_ROOT / "deploy" / "compose.m1.yaml"
 #: file **plus** this one; the base file alone is shape (a).
 GARAGE_OVERRIDE_PATH = REPO_ROOT / "deploy" / "compose.m1.garage.yaml"
 UNIT_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub.service"
-RUNBOOK_PATH = REPO_ROOT / "docs" / "m1" / "runbook.md"
+# Historical facade baseline: ADR-0002 moves the old runbook, not its assertions.
+RUNBOOK_PATH = (
+    REPO_ROOT / "docs" / "archive" / "nyralei-facade-2026-09-13"
+    / "docs" / "m1" / "runbook.md"
+)
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
 DEPLOY_ENV_EXAMPLE_PATH = REPO_ROOT / "deploy" / "env.example"
 

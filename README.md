@@ -1,55 +1,24 @@
 # stt-hub
 
-`stt-hub` is a self-hosted speech-to-text facade for a Homelab. Clients submit
-asynchronous jobs to one stable northbound API; Nyralei API + Kafka + the RTX
-4070 Worker form the execution plane behind that facade.
+面向低负载 Homelab 的自托管异步语音转录服务：NAS 常驻轻量 Server，
+4070 工作站运行一个 Worker；NATS JetStream 提供可靠任务投递，WhisperX 等成熟库执行推理。
 
-The current PoC deployment target is:
+客户端只依赖稳定 v1 API。Server 负责认证、SQLite durable Job/幂等、source、结果、
+运维与只读面板；Worker/backend 可独立演进。执行 at-least-once，不承诺零重复 GPU。
 
-- Facade: always-on Gen8 Linux host, northbound API and SQLite durable job state;
-  Nyralei owns the execution API/Kafka path.
-- Object storage: NAS Garage, used through the existing private overlay path.
-- Worker: Windows workstation with an RTX 4070 and a WhisperX backend.
-- Clients: PlugScribe, Barn integration agents, and future Homelab services.
+## 状态与入口
 
-The project name is provisional. Repository and protocol boundaries are not.
+2026-09-13 用户批准新架构；现有代码仍是旧 Nyralei facade，尚未完成迁移或 NAS 发布。
+旧 RC1 仍 HOLD；旧 PoC 的成功与 Garage fencing 失败均保留，不代表新链路验收。
 
-Licensed under [GPL-3.0-only](LICENSE); see [licensing notes](docs/licensing.md)
-for upstream fork, patch, and model-weight boundaries.
+- [权威开发入口](docs/program/README.md)
+- [架构决定 ADR-0002](docs/decisions/0002-nas-jetstream-server-worker.md)
+- [PRD](docs/program/prd.md)、[冻结契约](docs/program/contracts.md)
+- [唯一下一工作包与状态](docs/program/status.md)、[执行计划](docs/program/execution-plan.md)
+- [里程碑](docs/roadmap.md)、[运维边界](docs/operations.md)
+- [Technical lead 协议](docs/agents/README.md)
+- [历史快照](docs/archive/nyralei-facade-2026-09-13/INDEX.md)
 
-## Status
-
-PoC Gate A completed on 2026-09-11. The current direction is Nyralei as the
-execution plane behind a thin `stt-hub` facade, with a small reversible
-WhisperX/NLTK compatibility fork. A single RTX 4070 Worker is validated under
-at-least-once semantics. Garage conditional claim/fencing is not yet safe for
-multiple Workers. Character alignment is not a public granularity option in M1:
-the facade returns `unsupported_option` for char requests. M2 may expose it via
-the small Nyralei/WhisperX fork's `return_char_alignments` setting, followed by
-separate contract and golden-corpus validation.
-
-Recommended reading order:
-
-- [M1 implementation package](docs/m1/README.md)
-- [Architecture](docs/architecture.md)
-- [API contract](docs/api.md)
-- [Operations checklist](docs/operations.md)
-- [PoC acceptance report](poc/reports/acceptance-report.md)
-- [Architecture decision](poc/reports/architecture-decision.md)
-- [Delivery plan](docs/roadmap.md)
-- [WhisperX/NLTK compatibility patch](poc/patches/README.md)
-
-## Design principles
-
-1. Clients request transcription, never a particular machine or Python library.
-2. The northbound facade contract is independent of Nyralei's execution API.
-3. Facade job state, idempotency, and result locators survive process restarts.
-4. Nyralei owns execution, Kafka delivery, Worker lifecycle, and retry semantics.
-5. The first version stays operationally small: no Redis, Celery, RabbitMQ, or
-   Kubernetes.
-6. Large-media paths may bypass the Control Plane through a pre-signed URL; file
-   upload remains available for simple clients.
-
-The checked-in `src/stt_hub/worker` and old scheduler code predate Gate A. They
-are preserved only as prototype material until M1 WP0 isolates or replaces
-them; they are not the selected architecture.
+原则：单 Server、单 Worker/并发 1；业务状态只认 SQLite；broker 不传媒体/正文；
+不引入 Kubernetes、Redis/Celery、第二队列或阶段微服务；Garage 私有暴露方式不变。
+许可证 [GPL-3.0-only](LICENSE)，见 [第三方许可说明](docs/licensing.md)。

@@ -2,8 +2,9 @@
 
 What this file is: a *linter over the deliverables of WP8*. It reads
 ``deploy/compose.m1.yaml``, ``deploy/systemd/stt-hub.service``,
-``.env.example`` and ``docs/m1/runbook.md`` from the working tree and asserts the
-properties the PRD makes non-negotiable.
+``.env.example`` and the archived M1 runbook from the working tree and asserts
+the historical facade properties. These are migration-baseline regressions,
+not acceptance tests for the new JS Alpha deployment.
 
 What this file deliberately is **not**:
 
@@ -58,7 +59,11 @@ GARAGE_OVERRIDE_PATH = REPO_ROOT / "deploy" / "compose.m1.garage.yaml"
 UNIT_PATH = REPO_ROOT / "deploy" / "systemd" / "stt-hub.service"
 SYSTEMD_DIR = REPO_ROOT / "deploy" / "systemd"
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
-RUNBOOK_PATH = REPO_ROOT / "docs" / "m1" / "runbook.md"
+# ADR-0002 archives the old normative documents without discarding their tests.
+RUNBOOK_PATH = (
+    REPO_ROOT / "docs" / "archive" / "nyralei-facade-2026-09-13"
+    / "docs" / "m1" / "runbook.md"
+)
 CONFIG_PATH = REPO_ROOT / "src" / "stt_hub" / "config.py"
 
 

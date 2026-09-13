@@ -4,7 +4,9 @@
 only (`GPL-3.0-only`). The complete license text is in the repository root at
 [`LICENSE`](../LICENSE).
 
-The project may include or consume an Nyralei fork and compatibility patches.
+The current architecture integrates JetStream and speech-processing libraries;
+Nyralei is a historical PoC/migration reference, not a required runtime.
+The project may retain upstream-derived snippets and compatibility patches.
 Those files retain the upstream copyright notices and the upstream license
 terms. Any fork or patch must preserve the applicable notices and provide the
 corresponding source required by its license.
