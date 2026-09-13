@@ -159,6 +159,9 @@ Nyralei 执行耦合（client/models/dispatcher/reconciler/cancel 上游部分/o
 4. `submitting` 语义从"Nyralei HTTP 不确定"改为"本地投递准备/等待 broker ACK"时，
    与旧 `upstream_phase/reconcile_after` 列的共存/弃用规则。
 5. 现有 `outbox.kind='submit'` 到 JetStream command 的类型映射与 single-publisher guard。
+6. **progress unknown 表示**：`jobs.progress` 为 `REAL NOT NULL DEFAULT 0` 且公共视图渲染
+   `float(... or 0.0)`，"未报告进度"与"真实 0%"不可区分；PRD §3 要求不伪造百分比。
+   J1 兼容表须明确 unknown 表示，J5 落实（详见 public-api-snapshot §6）。
 
 ## 10. 唯一下一包
 

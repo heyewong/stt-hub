@@ -66,6 +66,7 @@ OpenAI async：`file`、`model`、`language`、`diarize`、`response_format`、
 - `timestamp_granularities[]` ∈ {`segment`, `word`}；**`char` → `400 unsupported_option`**
   （M2 `return_char_alignments` 属未来范围）。
 - `model` ≤128 字符，`language` ≤32 字符。
+- `min_speakers`/`max_speakers`：可选正整数，范围 1..1000；同时给出时须 `min ≤ max`。
 - 上传上限 `max_upload_bytes` = 262,144,000；URL 上限 `max_url_bytes` = 2,147,483,648。
 
 ## 5. 错误 envelope（C01）
@@ -101,6 +102,14 @@ OpenAI async：`file`、`model`、`language`、`diarize`、`response_format`、
 
 > J1 动作：`upstream.provider="nyralei"` 是 C01 明确要求列入兼容表的字段
 > （允许历史/null/弃用，但不伪造 Nyralei）；新链路不得继续把该常量当作真实 provider。
+
+**progress 的诚实性缺口（实测）**：`jobs.progress` 为 `REAL NOT NULL DEFAULT 0`，
+`Database.set_status(progress=None)` 不写该列，而公共 Job 视图渲染
+`float(row.get("progress") or 0.0)`。因此"上游未报告进度"与"真实 0%"在公共响应中
+**不可区分**，`reconciler._move_to_processing` 的注释虽声明"missing stays missing"，
+但 API 层把它变成了 `0.0`。PRD §3 要求"没有真实阶段进度时不伪造百分比"。
+→ J1 兼容表/协议须明确 progress 的 unknown 表示（例如省略字段/`null`），
+J5 落实；本快照只记录当前实测行为，不修改它。
 
 ## 7. Canonical result（C01 / C04）
 
