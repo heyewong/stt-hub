@@ -290,8 +290,28 @@ def backup(
         try:
             source.backup(destination)
             destination.commit()
+            # The snapshot must be a *self-contained* file, and a SQLite
+            # database in WAL mode is not: SQLite refuses to open a WAL-mode
+            # database read-only unless it can create (or already finds) the
+            # `-shm` wal-index, which a read-only filesystem does not allow.
+            # The page copy carries the source's read/write version bytes, so a
+            # snapshot of the live WAL database is itself stamped WAL - and
+            # `verify` from read-only media then fails with
+            # `unable to open database file`, which the J8 NAS run hit.
+            #
+            # Forcing the destination to rollback-journal mode makes the
+            # artifact readable anywhere, which is what a backup is for: a
+            # backup you can only verify from a writable directory is a backup
+            # whose verification is itself a write.
+            destination.execute("PRAGMA journal_mode=DELETE")
+            destination.commit()
         finally:
             destination.close()
+        # The journal-mode change removes the destination's WAL, but a crash
+        # between the copy and the change could have left sidecars named after
+        # the *temporary* file; they must never be renamed into the backup.
+        for sidecar in (temporary.parent.glob(temporary.name + "-*")):
+            sidecar.unlink(missing_ok=True)
         facts = _structural_facts(source)
     finally:
         source.close()

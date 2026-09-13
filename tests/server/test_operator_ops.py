@@ -105,6 +105,58 @@ def test_backup_verify_and_restore_round_trip(tmp_path: Path) -> None:
     assert restored.applied_versions() == [1, 2, 3, 4]
 
 
+def test_backup_snapshot_is_self_contained_and_verifies_from_read_only_media(
+    tmp_path: Path,
+) -> None:
+    """A snapshot must open without a writable directory.
+
+    The J8 NAS run took a backup, then verified it from a **read-only** bind
+    mount - the honest way to treat a backup - and verification failed with
+    `integrity_check failed: OperationalError: unable to open database file`.
+    The cause is that SQLite's ``backup`` copies the source's read/write version
+    bytes, so a snapshot of the live WAL database was itself stamped WAL, and
+    SQLite refuses to open a WAL database read-only unless it can create (or
+    already finds) the ``-shm`` wal-index.
+
+    Two properties are asserted, and both matter independently: the snapshot is
+    a rollback-journal file, and the backup directory contains no ``-wal`` /
+    ``-shm`` sidecars that would make the artifact depend on files the manifest
+    does not describe.
+    """
+    import os
+
+    db_path = tmp_path / "facade.sqlite3"
+    storage = tmp_path / "storage"
+    database = seeded_db(db_path)
+    write_storage(storage)
+    assert database.pragmas()["journal_mode"].lower() == "wal"
+
+    out_dir = tmp_path / "b1"
+    manifest = backup(db_path=db_path, storage_root=storage, out_dir=out_dir)
+
+    snapshot = out_dir / str(manifest["database"])
+    connection = sqlite3.connect(str(snapshot))
+    try:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+    finally:
+        connection.close()
+    sidecars = sorted(
+        path.name for path in out_dir.iterdir() if path.name.startswith(snapshot.name + "-")
+    )
+    assert sidecars == [], f"the snapshot left sidecar files behind: {sidecars}"
+
+    if os.geteuid() == 0:  # pragma: no cover - a root runner ignores directory modes
+        pytest.skip("running as root; a read-only directory would not be enforced")
+
+    # Reproduce the read-only media case without a container: make the backup
+    # directory non-writable and verify again. On a WAL snapshot this fails.
+    out_dir.chmod(0o500)
+    try:
+        assert verify(out_dir).ok is True, verify(out_dir).problems
+    finally:
+        out_dir.chmod(0o700)
+
+
 def test_backup_is_consistent_while_the_database_is_open(tmp_path: Path) -> None:
     """An online backup of an open, WAL-mode database is coherent.
 
