@@ -116,12 +116,17 @@ def main(argv: list[str] | None = None) -> int:
         anonymous = client.get(f"{args.server}/operator")
         record("operator_anonymous_401", anonymous.status_code == 401, anonymous.status_code)
 
+        # A *valid* credential from the wrong principal is not "unauthenticated":
+        # the J7 design answers 403 (authenticated, insufficient scope) and
+        # reserves 401 for "no usable credential". The check asserts the two
+        # cases are distinguishable, because a deployment that answered 401 to
+        # both would hide a mis-scoped credential behind a typo-looking failure.
         wrong_principal = client.get(
             f"{args.server}/operator", headers={"Authorization": f"Bearer {client_token}"}
         )
         record(
-            "operator_with_client_token_401",
-            wrong_principal.status_code == 401,
+            "operator_with_client_token_403",
+            wrong_principal.status_code == 403,
             wrong_principal.status_code,
         )
 
@@ -170,20 +175,50 @@ def main(argv: list[str] | None = None) -> int:
             client_surface.status_code == 200,
             client_surface.status_code,
         )
-        worker_surface = client.get(
-            f"{args.server}/internal/v1/commands/does-not-exist",
-            headers={"Authorization": f"Bearer {client_token}"},
+
+        # The Worker surface needs *three* things at once: the `X-Worker-Id`
+        # header matching the Server's configured identity, the worker bearer
+        # token, and the negotiated protocol version. Each is probed
+        # separately, so "the client token does not open /internal/v1" is not
+        # confused with "the request was simply malformed".
+        worker_path = f"{args.server}/internal/v1/commands/does-not-exist"
+        worker_headers = {
+            "Authorization": f"Bearer {worker_token}",
+            "X-Worker-Id": "w1",
+            "X-Protocol-Version": "1",
+        }
+        as_client = client.get(worker_path, headers={"Authorization": f"Bearer {client_token}"})
+        record(
+            "worker_surface_with_client_token_401",
+            as_client.status_code == 401,
+            as_client.status_code,
+        )
+        as_operator_of_worker = client.get(
+            worker_path, headers={"Authorization": f"Bearer {operator_token}"}
         )
         record(
-            "worker_surface_with_client_token_401_or_404",
-            worker_surface.status_code in (401, 404),
-            worker_surface.status_code,
+            "worker_surface_with_operator_token_401",
+            as_operator_of_worker.status_code == 401,
+            as_operator_of_worker.status_code,
         )
-        worker_surface_ok = client.get(
-            f"{args.server}/internal/v1/commands/does-not-exist",
-            headers={"Authorization": f"Bearer {worker_token}"},
+        no_id = client.get(
+            worker_path, headers={"Authorization": f"Bearer {worker_token}"}
         )
-        report["worker_surface_with_worker_token"] = worker_surface_ok.status_code
+        record(
+            "worker_surface_without_worker_id_401",
+            no_id.status_code == 401,
+            no_id.status_code,
+        )
+        full = client.get(worker_path, headers=worker_headers)
+        # Authenticated as the Worker, an unknown command becomes a *business*
+        # refusal (`invalid_payload` -> 400), not an authentication one. That
+        # difference is the proof the credential opened the surface: 401 would
+        # mean the same thing as the client-token probe above.
+        record(
+            "worker_surface_with_worker_token_400_not_401",
+            full.status_code == 400,
+            full.status_code,
+        )
 
         # -- metrics ------------------------------------------------------ #
         metrics = client.get(f"{args.server}/metrics")

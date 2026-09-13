@@ -150,6 +150,15 @@ services:
       STT_HUB_OPERATOR_TOKEN_FILE: "/run/secrets/stt_hub_operator_token"
       STT_HUB_SOURCE_GRANT_SECRET_FILE: "/run/secrets/stt_hub_source_grant_secret"
 
+      # -- Worker identity -------------------------------------------------- #
+      # The Server holds *one* Worker identity (`/internal/v1` refuses a request
+      # whose `X-Worker-Id` is not this value, together with the worker token).
+      # It is written out explicitly rather than left to the `w1` default so the
+      # identity the Server expects is visible in the rendered compose document;
+      # whatever Worker process is deployed - the harness profile here, the 4070
+      # Worker later - must present the same id.
+      STT_HUB_WORKER_ID: ${STT_HUB_WORKER_ID:-w1}
+
       # -- client identity ------------------------------------------------- #
       STT_HUB_CLIENT_ID: ${STT_HUB_CLIENT_ID:-default}
       STT_HUB_DEFAULT_MODEL: ${STT_HUB_DEFAULT_MODEL:-whisperx-large-v3}

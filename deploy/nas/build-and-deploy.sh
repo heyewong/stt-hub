@@ -163,7 +163,13 @@ cmd_gen_secrets() {
 set -e
 d=$NAS_ROOT/secrets
 mkdir -p "\$d"
-chmod 700 "\$d"
+# 0711, not 0700: the directory holds 0600 files, but anything that mounts it
+# as a *directory* (the smoke/verification containers mount it at /run/secrets)
+# has to be able to traverse to a file it owns. Execute-without-read lets the
+# container reach "stt_hub_client_token" and still denies it the ability to
+# list what else is there; the files themselves stay unreadable to everyone but
+# their owner.
+chmod 711 "\$d"
 gen() {
   if [ -s "\$d/\$1" ]; then
     echo "present \$1"
@@ -211,7 +217,7 @@ REMOTE
 # into a mapping without ever writing to `os.environ`.
 # --------------------------------------------------------------------------- #
 cmd_harness_env() {
-  local worker_id="${1:-nas-harness-1}"
+  local worker_id="${1:-w1}"
   [[ "$worker_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "worker id must match [A-Za-z0-9._-]+"
   local script
   script="$(mktemp)"

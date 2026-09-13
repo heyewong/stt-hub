@@ -8,7 +8,19 @@ one-liners in `docs/program/runbook-nas-deploy.md`) and are never copied back
 into this repository.
 
 Installed location on the NAS: `/volume1/docker/stt-hub/secrets/`
-Directory mode `0700`, every file mode `0600`, owned by the operator account.
+Directory mode `0711`, every file mode `0600`, owned by **uid 10001** - the
+account the Server image runs as.
+
+The directory is `0711` rather than `0700` for a specific reason. `docker
+compose` outside swarm mode does not copy a `secrets: file:` into a per-service
+tmpfs the way `docker service create` does; it bind-mounts the *host* file at
+`/run/secrets/<name>`. The container therefore reads the host file as its own
+uid, which is 10001. A root-owned 0600 file is readable by the operator and by
+root and by nobody else, so the Server starts, cannot read its client token and
+exits 1 - which is what the first J8 deployment did. The file stays `0600` and
+is given to uid 10001; the directory is `0711` so a container that mounts the
+directory (the smoke and verification scripts) can traverse to the file it owns
+without being able to list what else is there.
 
 | File | Shape | Consumed by | Variable it fills |
 | --- | --- | --- | --- |
