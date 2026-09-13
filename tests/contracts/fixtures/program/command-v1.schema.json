@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "stt.command/1",
+  "title": "stt.command v1",
+  "description": "JetStream task-command payload. Carries routing metadata only: never audio bytes, transcript text, private paths, presigned URLs or credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "protocol_version", "command_id", "job_id", "source_type"],
+  "properties": {
+    "schema": { "const": "stt.command" },
+    "protocol_version": { "const": "1" },
+    "command_id": { "type": "string", "pattern": "^cmd_[0-9a-f]{32}$" },
+    "job_id": { "type": "string", "pattern": "^tr_[0-9a-f]{32}$" },
+    "source_type": { "enum": ["upload", "url", "garage"] },
+    "required_capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["word_timestamps", "diarization"] }
+    },
+    "model": { "type": "string", "maxLength": 128 },
+    "language": { "type": "string", "maxLength": 32 }
+  }
+}

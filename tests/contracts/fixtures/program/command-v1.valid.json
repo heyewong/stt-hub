@@ -1,0 +1,10 @@
+{
+  "schema": "stt.command",
+  "protocol_version": "1",
+  "command_id": "cmd_0123456789abcdef0123456789abcdef",
+  "job_id": "tr_fedcba9876543210fedcba9876543210",
+  "source_type": "upload",
+  "required_capabilities": ["word_timestamps"],
+  "model": "whisperx-large-v3",
+  "language": "zh"
+}
