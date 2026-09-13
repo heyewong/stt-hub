@@ -437,6 +437,68 @@ REMOTE
   rm -f "$script"
 }
 
+# `restore` refuses to run while the Server container is up. `operator_ops
+# restore` is a filesystem operation with an explicit target and the J7 contract
+# says it never touches a running Server; enforcing that here rather than
+# documenting it is the difference between a rule and a hope. It also demands
+# `--overwrite`, because restoring over an existing database is destructive and
+# has to be an explicit choice.
+cmd_restore() {
+  local label="${1:?usage: restore LABEL}"
+  [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || die "label must match [A-Za-z0-9._-]+"
+  local running
+  running="$(nas_sudo "$DOCKER ps --filter name=stt-hub-server --filter status=running --format '{{.Names}}'" | tr -d '\r')"
+  if [[ -n "$running" ]]; then
+    die "the Server container is running ($running); stop it first: $0 stop-server"
+  fi
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+set -e
+$DOCKER run --rm -u 10001:10001 \\
+  -v $NAS_ROOT/state:/var/lib/stt-hub \\
+  -v $NAS_ROOT/backups:/backups:ro \\
+  stt-hub-server:j8 \\
+  python -m stt_hub.operator_ops restore \\
+    --backup /backups/$label \\
+    --db /var/lib/stt-hub/jobs.db \\
+    --storage /var/lib/stt-hub/storage \\
+    --overwrite
+REMOTE
+  say "restoring $NAS_ROOT/backups/$label over the live state"
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
+cmd_inventory() {
+  local label="${1:?usage: inventory LABEL}"
+  [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || die "label must match [A-Za-z0-9._-]+"
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+set -e
+$DOCKER run --rm -u 10001:10001 \\
+  -v $NAS_ROOT/backups:/backups:ro \\
+  stt-hub-server:j8 \\
+  python -m stt_hub.operator_ops inventory --backup /backups/$label
+REMOTE
+  say "inventory $NAS_ROOT/backups/$label"
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
+cmd_stop_server() {
+  say "stopping the Server only (NATS keeps running)"
+  compose "stop server"
+}
+
+cmd_start_server() {
+  say "starting the Server"
+  compose "start server"
+  sleep 15
+  compose "ps"
+}
+
 # --------------------------------------------------------------------------- #
 # garage-bucket
 #
@@ -684,6 +746,10 @@ case "${1:-}" in
   down) shift; cmd_down "$@" ;;
   backup) shift; cmd_backup "$@" ;;
   verify) shift; cmd_verify "$@" ;;
+  restore) shift; cmd_restore "$@" ;;
+  inventory) shift; cmd_inventory "$@" ;;
+  stop-server) shift; cmd_stop_server "$@" ;;
+  start-server) shift; cmd_start_server "$@" ;;
   garage-bucket) shift; cmd_garage_bucket "$@" ;;
   *)
     sed -n '3,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
