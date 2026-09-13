@@ -73,9 +73,7 @@ def fingerprint(monitor_url: str | None) -> dict[str, Any]:
         report["commands_by_state"] = _grouped(
             connection, "execution_commands", "state"
         )
-        report["attempts_by_state"] = _grouped(
-            connection, "execution_attempts", "state"
-        )
+        report["attempts_by_state"] = _grouped(connection, "attempts", "state")
     finally:
         connection.close()
 
@@ -123,6 +121,12 @@ def _jetstream_summary(document: dict[str, Any]) -> dict[str, Any]:
     stream_list = document.get("stream_detail")
     if not isinstance(stream_list, list):
         stream_list = top_streams if isinstance(top_streams, list) else []
+    if not stream_list:
+        # nats-server 2.10 nests the detailed documents under
+        # `account_details[].stream_detail[]`; the top level keeps only counts.
+        for account in document.get("account_details") or []:
+            if isinstance(account, dict) and isinstance(account.get("stream_detail"), list):
+                stream_list = list(stream_list) + account["stream_detail"]
 
     summary: dict[str, Any] = {
         "stream_count": len(stream_list) if stream_list else top_streams,
