@@ -53,7 +53,7 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
 4. **`torchcodec` 装了但加载失败**：真机 `torchcodec==0.7.0` 找不到可用的 FFmpeg 桥
    （`libtorchcodec_core{4..7}.dll` 均加载失败），WhisperX 走**非 torchcodec 的解码回退**才完成
    了 B10 的音频解码与 pyannote 输入。B10 证据里如实记录，不据此声明 torchcodec 可用。
-5. **完整传递闭包**：真机 `pip freeze` 捕获（**113 个发行包 / 136 行**，其中 23 行为注释与
+5. **完整传递闭包**：真机 `pip freeze` 捕获（**113 个发行包 / 139 行**，其中 26 行为注释与
    出处说明）落在 `deploy/worker/requirements-whisperx-lock.txt`（J6 遗留的 transitive-pin 项）。
    它是**环境捕获**，不是解析器 lock；其中还包含与该 Worker 无关的同解释器工具。
 
