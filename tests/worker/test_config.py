@@ -77,6 +77,28 @@ def test_a_missing_required_variable_is_refused(missing: str) -> None:
     assert SECRET not in str(caught.value)
 
 
+def test_the_worker_token_can_come_from_the_documented_file_indirection(tmp_path) -> None:
+    """B10: the class docstring promised `_FILE`/credential resolution, the code
+    read only the direct variable. The real 4070 deployment presents the token as
+    a file, so this is the path that has to work."""
+    token_file = tmp_path / "worker_token"
+    token_file.write_text(SECRET + "\n", encoding="utf-8")
+    env = base_env()
+    env.pop(ENV_WORKER_TOKEN)
+    env[ENV_WORKER_TOKEN + "_FILE"] = str(token_file)
+    config = WorkerConfig.from_env(env)
+    assert config.worker_token == SECRET
+    assert SECRET not in repr(config)
+
+
+def test_a_blank_worker_token_file_selection_is_refused() -> None:
+    env = base_env()
+    env.pop(ENV_WORKER_TOKEN)
+    env[ENV_WORKER_TOKEN + "_FILE"] = "   "
+    with pytest.raises(Exception):
+        WorkerConfig.from_env(env)
+
+
 def test_a_server_url_with_embedded_credentials_is_refused() -> None:
     with pytest.raises(WorkerConfigError):
         WorkerConfig.from_env(base_env(**{ENV_SERVER_URL: "http://user:pass@127.0.0.1:8080"}))

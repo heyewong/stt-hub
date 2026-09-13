@@ -1,38 +1,58 @@
-# WhisperX Worker 版本/模型 pin 与 backend 语义（J6）
+# WhisperX Worker 版本/模型 pin 与 backend 语义（J6 → B10 真机校准）
 
-状态：J6 本地范围实现记录。真实 4070 运行**未授权**，本文的 pin 是**声明并由启动校验强制执行**的
-目标版本，不是已安装/已跑通的证明；`B10 真实 gate = pending`（见末节）。
-配套：[执行计划 J6](execution-plan.md)、[protocol-v1](protocol-v1.md)、[验收矩阵 B10](acceptance-matrix.md)、
-[requirements](../../deploy/worker/requirements-whisperx.txt)。
+状态：**B10 真机校准完成（2026-09-14，单 4070）**。§2 的 pin 从 J6 的“声明目标”改为
+**实测值**：它是 `pip freeze` 在用户已验证的 4070 环境
+（`<dev-user-windows>\whisperx-env\Scripts\python.exe`，Python 3.13.2）里测到的版本，也就是本仓库
+Worker 真实跑过的栈。执行链路、结构/能力诚实性、失败分类、重启复用与指标见
+[`docs/evidence/program/b10-2026-09-14.md`](../evidence/program/b10-2026-09-14.md)。
+配套：[执行计划 J6/J8](execution-plan.md)、[protocol-v1](protocol-v1.md)、
+[验收矩阵 B10](acceptance-matrix.md)、[requirements](../../deploy/worker/requirements-whisperx.txt)、
+[host lock](../../deploy/worker/requirements-whisperx-lock.txt)。
 
 ## 1. 为什么需要本文
 
 PRD §6 要求 WhisperX/pyannote/ffmpeg 的版本、模型与 cache 配置、兼容补丁被 pin，且不得复制旧
 PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whisperx_backend.py`；本文是它的
 **版本与语义说明书**：pin 从哪来、启动时怎么校验、capability 从哪来、失败怎么分类、哪些是旧 PoC
-可复用的结论、哪些必须留到 J8。
+可复用的结论。
 
-## 2. 固定依赖
+## 2. 固定依赖（B10 实测，替换 J6 声明）
 
 `deploy/worker/requirements-whisperx.txt`（GPU Worker 专用环境；NAS Server 环境**不装**）：
 
-| 发行包 | pin | 依据 |
-| --- | --- | --- |
-| `whisperx` | `3.8.6` | 当前稳定版；Python `>=3.10,<3.14`，与本机 3.12 兼容 |
-| `pyannote-audio` | `4.0.0` | whisperx 3.8.6 要求 `>=4.0.0`；提供 `speaker-diarization-community-1` |
-| `torch` | `2.8.0` | whisperx `~=2.8.0`，pyannote `>=2.8.0` |
-| `torchaudio` | `2.8.0` | whisperx `~=2.8.0` |
-| `torchvision` | `0.23.0` | 与 torch 2.8.0 同一发行系列 |
-| `faster-whisper` | `1.2.0` | whisperx `>=1.2.0`（3.8.2 曾因 `<1.2.0` 不兼容被 yank） |
-| `ctranslate2` | `4.5.0` | whisperx `>=4.5.0` |
-| `nltk` | `3.9.1` | whisperx `>=3.9.1`；**刻意停在 3.10 以下**，见 §6 |
+| 发行包 | J6 声明值 | **B10 实测 pin** | 依据 |
+| --- | --- | --- | --- |
+| `whisperx` | 3.8.6 | `3.8.5` | 4070 环境实测；PyPI 上 3.8.5 存在 |
+| `pyannote-audio` | 4.0.0 | `4.0.4` | 4070 环境实测 |
+| `torch` | 2.8.0 | `2.6.0+cu124` | 4070 环境实测（官方 CUDA 12.4 wheel index） |
+| `torchaudio` | 2.8.0 | `2.6.0+cu124` | 同上 |
+| `torchvision` | 0.23.0 | `0.21.0+cu124` | 同上 |
+| `faster-whisper` | 1.2.0 | `1.2.1` | 4070 环境实测 |
+| `ctranslate2` | 4.5.0 | `4.7.1` | 4070 环境实测 |
+| `nltk` | 3.9.1 | `3.9.4` | 4070 环境实测；仍 `<3.10`，见 §6 |
 
 同一组数字以 `WHISPERX_PIN` 常量存在于 `whisperx_backend.py`，并有测试断言两边一致
 （`tests/worker/test_whisperx_pin.py`）。
 
-**未 pin 的传递依赖**：torchcodec / lightning / opentelemetry / transformers / huggingface-hub 等由
-解析器带入，不在“声明并校验”的 pin 内。J8 在目标机 `pip freeze` 产出的完整 lock 才是部署制品，
-不得把本表当作完整 lock。
+### 2.1 与 J6 声明值的差异（逐条）
+
+1. **所有 8 个包都不同**：J6 的 pin 从未在任何环境安装过，是解析器目标；真机上是另一组。
+   一个照 J6 声明安装的环境**会被 Worker 拒绝**（`verify_pinned_versions()` →
+   `model_load_failed`），这正是该 gate 的设计意图。
+2. **`+cu124` 本地版本段是 pin 的一部分**：`importlib.metadata.version("torch")` 在真机返回
+   `2.6.0+cu124`，因此 pin 必须写全串。requirements 文件因此显式命名**官方** PyTorch CUDA-12.4
+   index（`--extra-index-url https://download.pytorch.org/whl/cu124`）——这是 PyTorch 项目自己的
+   分发渠道，不是镜像、也不含凭据；对应的测试从“禁止任何 index”改成“只允许这一个官方 index”，
+   规则意图（不依赖本仓库不控制的镜像/凭据）不变。
+3. **记录的依赖冲突（不改写为 PASS）**：`whisperx==3.8.5` 的 METADATA 声明 `torch~=2.8.0`，
+   真机却是 `torch==2.6.0+cu124`。pin 记录**真实跑过的栈**，而不是解析器会装的栈；`pip check`
+   在这一项上会报冲突。这是实测事实，不是被 pin 隐藏的问题。
+4. **`torchcodec` 装了但加载失败**：真机 `torchcodec==0.7.0` 找不到可用的 FFmpeg 桥
+   （`libtorchcodec_core{4..7}.dll` 均加载失败），WhisperX 走**非 torchcodec 的解码回退**才完成
+   了 B10 的音频解码与 pyannote 输入。B10 证据里如实记录，不据此声明 torchcodec 可用。
+5. **完整传递闭包**：真机 `pip freeze`（113 行）落在
+   `deploy/worker/requirements-whisperx-lock.txt`（J6 遗留的 transitive-pin 项）。它是**环境捕获**，
+   不是解析器 lock；其中还包含与该 Worker 无关的同解释器工具。
 
 **为什么不是 `pyproject.toml` 依赖**：torch/whisperx 会把 2–3 GB（CUDA wheel 更多）拉进
 **每个**开发/测试环境，而 ADR-0002 明确 GPU 栈只在 4070。放进 requirements 文件 + 运行时校验，
@@ -42,12 +62,32 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
 
 | 项 | 值 | 说明 |
 | --- | --- | --- |
-| ASR | `STT_HUB_WHISPERX_ASR_MODEL`，默认 `large-v3` | WhisperX 的模型名，不是 facade 的 `whisperx-large-v3` |
+| ASR | `STT_HUB_WHISPERX_ASR_MODEL`，默认 `large-v3` → HF `Systran/faster-whisper-large-v3` | WhisperX 的模型名，不是 facade 的 `whisperx-large-v3` |
 | facade 默认模型别名 | `whisperx-large-v3` → `large-v3` | 客户端不传 `model` 时命令体里是 facade 默认值，必须被解析而不是被拒 |
-| 对齐 | `STT_HUB_WHISPERX_ALIGNMENT_MODELS`（`{"zh": "<model>"}` 或 `zh=<model>`）+ `STT_HUB_WHISPERX_LANGUAGE` | 语言特定 wav2vec2；**只有**能解析出语言时才能在启动时预载并据此声明能力 |
-| 说话人 | `STT_HUB_WHISPERX_DIARIZATION_MODEL`，默认 `pyannote/speaker-diarization-community-1` | 需要 `STT_HUB_WHISPERX_HF_TOKEN(_FILE)`，且该 HF 账号已接受模型条款 |
-| 模型 cache | `STT_HUB_WHISPERX_CACHE_DIR`（默认平台默认位置） | **不得**位于仓库内、不得入库；`LOCAL_FILES_ONLY=true` 时缺模型是显式永久失败，不是静默下载 |
+| 对齐 | `STT_HUB_WHISPERX_ALIGNMENT_MODELS`（`{"zh": "<model>"}` 或 `zh=<model>`）+ `STT_HUB_WHISPERX_LANGUAGE` | 语言特定 wav2vec2；`zh` 的 WhisperX 默认是 `jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn`；**只有**能解析出语言时才能在启动时预载并据此声明能力 |
+| 说话人 | `STT_HUB_WHISPERX_DIARIZATION_MODEL`，默认 `pyannote/speaker-diarization-community-1` | 需要 `STT_HUB_WHISPERX_HF_TOKEN(_FILE)`，且该 HF 账号已接受模型条款（该 repo 为 `gated: auto`；B10 实测账号可读） |
+| VAD | `STT_HUB_WHISPERX_VAD_METHOD`，默认 `pyannote` | **B10 起真的传给 `whisperx.load_model`**；参考服务用 `silero` |
+| 批/解码 | `STT_HUB_WHISPERX_BATCH_SIZE`、`STT_HUB_WHISPERX_BEAM_SIZE`、`STT_HUB_WHISPERX_COMPUTE_TYPE` | beam size 现在经 `asr_options` 真正生效（WhisperX 与自身默认值合并） |
+| 说话人数 | `STT_HUB_WHISPERX_MIN_SPEAKERS` / `MAX_SPEAKERS`（B10 新增，可选正整数） | **Worker 级配置**，见 §3.1 |
+| 模型 cache | `STT_HUB_WHISPERX_CACHE_DIR`（默认平台 HF cache） | **不得**位于仓库内、不得入库；`LOCAL_FILES_ONLY=true` 时缺模型是显式永久失败，不是静默下载 |
 | 任务 scratch | `STT_HUB_WHISPERX_TASK_CACHE_DIR` | 每次 attempt 的媒体字节写成 0600 临时文件，运行后删除；Worker **不接受**调用方给的本地路径 |
+
+`.env.example` / `deploy/env.example` 的 J6 块逐条文档化这些变量（默认注释，不激活）。
+
+### 3.1 B10 修的 adapter 与真实 API 的差异
+
+真机 API（whisperx 3.8.5）核对后，J6 adapter 有三处“配置存在但没生效”或“不可配置”的缺口，
+在包内修正（保持 provider-neutral，未改任何线上协议）：
+
+1. `vad_method` 之前只在启动摘要里被报告，从未传给 `whisperx.load_model` → 现在传。
+2. `beam_size` 之前同样只被报告 → 现在经 `asr_options={"beam_size": …}` 传给真实 loader
+   （WhisperX 把它与自身默认值合并，见其 `default_asr_options.update(asr_options)`）。
+3. `min_speakers`/`max_speakers` 之前没有环境变量（永远是 `None`）→ 新增
+   `STT_HUB_WHISPERX_MIN_SPEAKERS`/`MAX_SPEAKERS`，并拒绝 `min > max`。
+   **但** protocol-v1 §2 的 command body 只有 `required_capabilities`、没有数字说话人边界，所以
+   **public 请求里的 `min_speakers`/`max_speakers` 只能触发“需要 diarization”这一能力需求，数字本身
+   到不了 backend**：Worker 用自己配置的边界跑 diarization。这是**已记录的协议缺口**，不是静默降级；
+   要给 wire 加字段属于未版本化扩展，需要 decision（见 §8 未决项）。
 
 `.env.example` / `deploy/env.example` 的 J6 块逐条文档化这些变量（默认注释，不激活）。
 
@@ -57,11 +97,13 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
 
 1. `verify_pinned_versions()` 用 `importlib.metadata` 比对 §2 的**每个**发行包；不等即抛
    `BackendError(model_load_failed, retryable=False)`，消息只含包名与版本，不含路径/凭据。
+   **B10 实测：真机 8/8 通过。**
 2. 默认 loader 导入 whisperx、加载 ASR（常驻）+（可解析语言时）对齐模型 +（有 token 时）pyannote。
 3. 任一环节失败按 §5 分类；`gpu_oom` 是 transient，**不缓存为成功**，VRAM 释放后重试会真的重试。
 
 模型**只加载一次并复用**：`load()` 幂等，`transcribe()` 不再加载；进程重启 = 新 backend 实例 =
-从 cache 重新加载。`close()` 之后再次 `load()` 也是重新加载。该语义有本地单测（注入 stub loader）。
+从 cache 重新加载。`close()` 之后再次 `load()` 也是重新加载。该语义有本地单测（注入 stub loader），
+真实复用由 B10 重投/重启计数证据覆盖。
 
 ## 5. 失败分类表
 
@@ -84,26 +126,29 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
 “这台机器就是装不下”会表现为反复 `gpu_oom` 而不是静默成功。运维手段是调低
 `STT_HUB_WHISPERX_BATCH_SIZE` / 换 `compute_type`，无需改协议。
 
+B10 用**受控注入**在真机上实测了 `gpu_oom`（transient，重投）与 `model_load_failed`（permanent）
+两类，见证据文件；注入方式不改变 §5 的映射，也不进入任何生产路径。
+
 ## 6. 已知问题与旧 PoC 复用边界
 
 **复用（仅配置/参数/已知问题，不作为本次 PASS）**：
 
 - 旧 PoC 的 NLTK 3.10 `punkt_tab` 兼容补丁（`poc/patches/README.md`、`poc/patches/whisperx-nltk-3.10-punkt-tab.patch`）记录了
-  WhisperX 对齐代码与 NLTK 3.10 的资源布局冲突。**本 pin 通过停在 `nltk==3.9.1` 规避该冲突**，
-  而不是把补丁当已解决问题——该规避本身**未在真机验证**（B10）。
+  WhisperX 对齐代码与 NLTK 3.10 的资源布局冲突。**B10 实测环境用 `nltk==3.9.4`（`<3.10`）规避
+  该冲突**，且真实对齐跑通——规避在真机上成立；补丁本身仍未启用。
 - 旧 PoC 用显式中文对齐模型（`ALIGNMENT__MODELS={"zh": ...}`）而非自动选择，本实现的
   `STT_HUB_WHISPERX_ALIGNMENT_MODELS`/`LANGUAGE` 语义与之一致。
 - 旧 PoC 的 150s 音频/结果、Gen8 部署、旧 Windows/WSL 代理与凭据硬编码**不复用、不作为证据**；
-  新实现不读取、不复制任何凭据/代理/私有路径。
+  新实现不读取、不复制任何凭据/代理/私有路径（B10 运行临时借用宿主已有凭据，绝不落盘/入库）。
 
-**已知限制（诚实记录，未验证前不声明质量）**：
+**已知限制（诚实记录）**：
 
 - whisperx 的 wav2vec2 对齐模型是语言特定的；无对应语言模型时该语言拿不到 word timing（结果是
   `alignment_precision="segment"`/`"none"`，不是伪造）。
 - 中文 Punkt 句界模型缺失，WhisperX 内部对 `zh` 仍走英文回退；本 pin 不改变这一点，也不据此声明
   中文断句质量。
-- pyannote/whisperx 的 ffmpeg/torchcodec 解码依赖宿主 ffmpeg；缺失会在推理期表现为
-  `invalid_input`/`inference_error`，按 §5 分类。
+- pyannote/whisperx 的 ffmpeg/torchcodec 解码依赖宿主 ffmpeg；真机上 torchcodec 加载失败而回退
+  路径可用（§2.1 第 4 条）。
 
 ## 7. capability 来源与 `word_timestamps` 决策
 
@@ -150,13 +195,28 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
   降级；反过来，真的跑了对齐且有真实 timing 时才写 `alignment_precision="word"`；
 - 本文必须仍写明该决策（改语义前必须先改这里的记录）。
 
-## 8. 真实 gate：B10 pending
+B10 在真机上验证了这条语义的两侧：加载了 zh 对齐模型的 Worker 在 `begin` 里广告
+`word_timestamps=true`，且真实对齐产物带数值 timing（`alignment_precision="word"`）；而公共 API
+（`_command_capabilities` 不产生 word）无法把 word 变成硬需求，于是“请求 word”的拒绝路径用**直接
+adapter 调用**验证，不是伪造一条线上链路。
 
-- **`B10 真实 gate = pending（未授权）`**：本轮**没有**单 4070 授权，未加载真实权重、未跑真实音频、
-  未读 HF token、未下载模型。J6 只按**预定本地范围**验收（adapter 契约/能力诚实性/unsupported 拒绝/
-  失败分类/stage+GPU 观测字段/重启复用语义），本地证据见 `docs/evidence/program/j6-2026-09-13.md`。
-- synthetic/注入 stub 的结果**不是**模型质量、CER/DER 或真实 GPU 结论；也不把旧 PoC 的 150s 结果
-  当本轮 PASS。
-- J8 必须补（缺失授权范围）：真实单 4070 上安装本 pin、`verify_pinned_versions()` 实跑通过、
-  `word`/`diarize` 真实结构、失败分类（含 OOM）、重启后模型复用、result 传回端到端，并产出脱敏的
-  结构/质量声明；届时才可关闭 B10。
+## 8. B10 真机结论与未决项
+
+**已完成（证据：`docs/evidence/program/b10-2026-09-14.md`）**：
+
+- pin 的 8 个包在真机 `pip freeze` 实测并全量核对；`verify_pinned_versions()` 实跑通过。
+- 真实 whisper large-v3 + wav2vec2(zh) + pyannote(`speaker-diarization-community-1`) 在单 4070
+  上加载并执行真实音频；Worker 经 NAS JetStream 端到端完成 Job。
+- `word`/`diarize` 真实结构、`alignment_precision` 诚实性、unsupported 拒绝、失败分类（真机受控
+  注入）、重启后模型复用、以及“complete durable 后重投不再调用 backend”的计数证据。
+
+**未决 / 需 decision（不在 B10 伪造完成）**：
+
+- **数字说话人边界不上 wire**（§3.1 第 3 条）：要么接受“Worker 级边界”，要么提 decision 给
+  internal command body 加版本化字段。
+- **`pip check` 的 whisperx↔torch 冲突**（§2.1 第 3 条）：要么把环境升级到 whisperx 3.8.6 +
+  torch 2.8，要么把冲突写成长期接受的部署事实。都需要真机重装与重新验证，B10 未做。
+- **torchcodec 解码桥**（§2.1 第 4 条）：回退路径可用，但 torchcodec 本身在本机不可用。
+- **断电/UPS/RPO**：与 GPU 无关，B10 **未验证**，不做任何声明。
+- **模型质量**：B10 只给出 n=2 的基线指标（CER/WER/说话人结构/时轴），**不等于**语料级
+  production-ready 质量声明。

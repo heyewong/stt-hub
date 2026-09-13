@@ -193,7 +193,19 @@ class WorkerConfig:
         """
         merged = secrets_module.load_environ(os.environ if environ is None else environ)
         worker_id = _text(merged, ENV_WORKER_ID, required=True)
-        worker_token = _text(merged, ENV_WORKER_TOKEN, required=True)
+        # Resolved through the ranked secret contract, not read directly: the
+        # class docstring - and the deployment runbook - promise the
+        # `STT_HUB_WORKER_TOKEN_FILE` / `$CREDENTIALS_DIRECTORY` indirection, and
+        # a direct `_text` lookup silently ignored it (found on the real 4070
+        # host in B10, where the token is a file). A blank explicit value is
+        # still refused by `load_secret`, so this does not downgrade the check.
+        worker_token = secrets_module.load_secret(ENV_WORKER_TOKEN, merged, required=True)
+        if worker_token is None or not str(worker_token).strip():
+            # `load_secret` reports "absent" as None (its `required` flag governs
+            # multi-key documents). Turn that into the same refusal the direct
+            # lookup produced - and never `str(None)` it into the literal "None".
+            raise WorkerConfigError(f"{ENV_WORKER_TOKEN} must be set and non-empty")
+        worker_token = str(worker_token)
         server_url = _validate_http_url(ENV_SERVER_URL, _text(merged, ENV_SERVER_URL, required=True))
         nats_url = _text(merged, ENV_NATS_URL, required=True)
         models_raw = _text(merged, ENV_MODELS)

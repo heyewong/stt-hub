@@ -30,22 +30,26 @@ Honesty rules the adapter is built around (PRD section 6, contracts C04/C06):
   (:data:`FAILURE_CLASS_TABLE`); an unknown failure defaults to **transient** so
   a guess can never turn a retryable pipeline into a durable Job failure.
 
-Dependency policy (J6): the GPU stack is pinned by exact version in
-``deploy/worker/requirements-whisperx.txt`` and in :data:`WHISPERX_PIN`;
+Dependency policy: the GPU stack is pinned by exact version in
+``deploy/worker/requirements-whisperx.txt`` and in :data:`WHISPERX_PIN`, and
 :meth:`WhisperXBackend.load` refuses to run a stack other than the pinned one.
-Rationale, the model/cache configuration and the reused PoC findings (including
-the NLTK ``punkt_tab`` compatibility issue) are recorded in
+The pin is the **measured** stack of the verified 4070 environment (B10,
+2026-09-14), not the J6 declaration; rationale, the model/cache configuration,
+the J6->B10 deltas and the reused PoC findings (including the NLTK
+``punkt_tab`` compatibility issue) are recorded in
 ``docs/program/whisperx-pin.md``. Nothing here copies a credential, a proxy or a
 private path from the old PoC scripts: the Hugging Face token is a secret
 variable, the cache directory is configuration, and log/observation output is
 redacted.
 
-**Real-GPU boundary**: no assertion in this module's test suite loads real
-weights. The isolated unit tests inject a stub pipeline through the ``loader``
-seam; the adapter's structure, capability honesty, refusal paths, failure
-classification, observation fields and model-reuse semantics are what the local
-gate proves. Real whisper large-v3 / wav2vec2 / pyannote execution on the single
-4070 is B10 and stays **pending** until it is authorized (J8).
+**Real-GPU boundary**: the isolated unit tests inject a stub pipeline through the
+``loader`` seam; they never load real weights. The adapter's structure,
+capability honesty, refusal paths, failure classification, observation fields and
+model-reuse semantics are what the local gate proves. The real whisper large-v3 /
+wav2vec2 / pyannote execution on the single 4070 was measured in B10 - see
+``docs/evidence/program/b10-2026-09-14.md`` - and is *structural* evidence: it is
+not a corpus-quality claim (CER/WER on n=2 samples is a baseline, not a
+production-quality statement).
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from importlib import metadata as importlib_metadata
@@ -87,6 +92,7 @@ __all__ = [
     "classify_exception",
     "installed_versions",
     "verify_pinned_versions",
+    "prepare_torch_dll_path",
     "PipelineOutput",
     "WhisperXPipeline",
     "WhisperXConfig",
@@ -100,29 +106,41 @@ logger = logging.getLogger("stt_hub.worker.whisperx")
 #: ``backend`` value written into the canonical result provenance.
 WHISPERX_BACKEND_NAME = "whisperx"
 
-#: The pinned GPU stack (J6). Exact versions, checked at load time by
+#: The pinned GPU stack. Exact versions, checked at load time by
 #: :func:`verify_pinned_versions`; the distribution names are the PyPI names
 #: (``pyannote-audio``, not the import path ``pyannote.audio``). The pin is kept
 #: in code *and* in ``deploy/worker/requirements-whisperx.txt`` so the two can be
 #: cross-checked by a test and neither can drift silently.
 #:
-#: Lineage: ``whisperx==3.8.6`` requires ``pyannote-audio>=4.0.0``,
-#: ``faster-whisper>=1.2.0``, ``ctranslate2>=4.5.0``, ``nltk>=3.9.1`` and
-#: ``torch~=2.8.0``/``torchaudio~=2.8.0``; ``pyannote-audio==4.0.0`` requires
-#: ``torch>=2.8.0``/``torchaudio>=2.8.0``. The deltas between these numbers and
-#: the manifests are recorded in ``docs/program/whisperx-pin.md``. Transitive
-#: packages the solver adds (torchcodec, lightning, opentelemetry, ...) are not
-#: listed here: they are not part of the declared, checked pin, and J8 captures
-#: the resolved lock on the target host.
+#: **Provenance (B10, 2026-09-14)**: these are the versions measured by
+#: ``pip freeze`` in the verified GPU environment on the single 4070 host
+#: (``<dev-user-windows>\whisperx-env``), which is the stack this Worker really ran
+#: on. They replace the J6 *declared* pin (``whisperx==3.8.6`` /
+#: ``pyannote-audio==4.0.0`` / ``torch==2.8.0`` / ``faster-whisper==1.2.0`` /
+#: ``ctranslate2==4.5.0`` / ``nltk==3.9.1``), which was never installed anywhere
+#: and which the host does not satisfy. The old numbers and every delta are
+#: recorded in ``docs/program/whisperx-pin.md``; the real-run evidence is
+#: ``docs/evidence/program/b10-2026-09-14.md``.
+#:
+#: The ``+cu124`` local version tags are part of the measured identity: the host's
+#: CUDA build comes from the official PyTorch CUDA 12.4 wheel index, so the
+#: requirements file documents that index. Note the recorded dependency conflict
+#: this pin encodes honestly: ``whisperx 3.8.5`` metadata asks for
+#: ``torch~=2.8.0`` while the verified host runs ``torch==2.6.0+cu124``; the
+#: Worker is pinned to what actually ran, not to what the resolver would install.
+#: Transitive packages the solver adds (torchcodec, lightning, opentelemetry,
+#: ...) are not listed here: they are not part of the declared, checked pin. The
+#: full host ``pip freeze`` is captured in
+#: ``deploy/worker/requirements-whisperx-lock.txt``.
 WHISPERX_PIN: Mapping[str, str] = {
-    "whisperx": "3.8.6",
-    "pyannote-audio": "4.0.0",
-    "torch": "2.8.0",
-    "torchaudio": "2.8.0",
-    "torchvision": "0.23.0",
-    "faster-whisper": "1.2.0",
-    "ctranslate2": "4.5.0",
-    "nltk": "3.9.1",
+    "whisperx": "3.8.5",
+    "pyannote-audio": "4.0.4",
+    "torch": "2.6.0+cu124",
+    "torchaudio": "2.6.0+cu124",
+    "torchvision": "0.21.0+cu124",
+    "faster-whisper": "1.2.1",
+    "ctranslate2": "4.7.1",
+    "nltk": "3.9.4",
 }
 
 #: The WhisperX ASR checkpoint actually loaded. ``large-v3`` is a WhisperX model
@@ -212,6 +230,16 @@ ENV_ALIGNMENT_MODELS = "STT_HUB_WHISPERX_ALIGNMENT_MODELS"
 ENV_ALIGNMENT_ENABLED = "STT_HUB_WHISPERX_ALIGNMENT_ENABLED"
 ENV_DIARIZATION_ENABLED = "STT_HUB_WHISPERX_DIARIZATION_ENABLED"
 ENV_DIARIZATION_MODEL = "STT_HUB_WHISPERX_DIARIZATION_MODEL"
+#: Speaker-count bounds handed to the diarization pipeline. They are **Worker**
+#: configuration, not per-request options: protocol-v1 section 2's command body
+#: carries ``required_capabilities`` (which is how ``diarize``/``min_speakers``/
+#: ``max_speakers`` on the public API turn into a capability requirement) but no
+#: numeric speaker bounds, so a request's own numbers cannot reach the backend.
+#: The Worker therefore runs every diarization with the bounds configured here;
+#: the limitation is recorded in ``docs/program/whisperx-pin.md`` rather than
+#: hidden by inventing a wire field.
+ENV_MIN_SPEAKERS = "STT_HUB_WHISPERX_MIN_SPEAKERS"
+ENV_MAX_SPEAKERS = "STT_HUB_WHISPERX_MAX_SPEAKERS"
 ENV_LANGUAGE = "STT_HUB_WHISPERX_LANGUAGE"
 ENV_DEVICE = "STT_HUB_WHISPERX_DEVICE"
 ENV_COMPUTE_TYPE = "STT_HUB_WHISPERX_COMPUTE_TYPE"
@@ -232,6 +260,8 @@ WHISPERX_ENV_NAMES: tuple[str, ...] = (
     ENV_ALIGNMENT_ENABLED,
     ENV_DIARIZATION_ENABLED,
     ENV_DIARIZATION_MODEL,
+    ENV_MIN_SPEAKERS,
+    ENV_MAX_SPEAKERS,
     ENV_LANGUAGE,
     ENV_DEVICE,
     ENV_COMPUTE_TYPE,
@@ -402,6 +432,20 @@ def _name_list(env: Mapping[str, str], name: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def _optional_positive_int(env: Mapping[str, str], name: str) -> int | None:
+    """An optional positive integer: absent is ``None`` (pipeline default)."""
+    raw = _text(env, name)
+    if raw is None:
+        return None
+    try:
+        value = int(raw, 10)
+    except ValueError as exc:
+        raise WhisperXConfigError(f"{name} must be an integer") from exc
+    if value < 1:
+        raise WhisperXConfigError(f"{name} must be >= 1")
+    return value
+
+
 def _language_model_map(env: Mapping[str, str], name: str) -> tuple[tuple[str, str], ...]:
     """Parse a per-language alignment-model map.
 
@@ -497,6 +541,14 @@ class WhisperXConfig:
             raise WhisperXConfigError("min_speakers must be >= 1")
         if self.max_speakers is not None and self.max_speakers < 1:
             raise WhisperXConfigError("max_speakers must be >= 1")
+        if (
+            self.min_speakers is not None
+            and self.max_speakers is not None
+            and self.min_speakers > self.max_speakers
+        ):
+            # Same rule the Server applies to the public request: a contradictory
+            # bound cannot be silently swapped for the other one.
+            raise WhisperXConfigError("min_speakers must not be greater than max_speakers")
 
     # -- derived facts ------------------------------------------------------ #
 
@@ -554,6 +606,8 @@ class WhisperXConfig:
             alignment_models=_language_model_map(merged, ENV_ALIGNMENT_MODELS),
             diarization_enabled=_boolean(merged, ENV_DIARIZATION_ENABLED, True),
             diarization_model=_text(merged, ENV_DIARIZATION_MODEL) or DEFAULT_DIARIZATION_MODEL,
+            min_speakers=_optional_positive_int(merged, ENV_MIN_SPEAKERS),
+            max_speakers=_optional_positive_int(merged, ENV_MAX_SPEAKERS),
             hf_token=hf_token,
             model_cache_dir=_text(merged, ENV_CACHE_DIR),
             task_cache_dir=_text(merged, ENV_TASK_CACHE_DIR),
@@ -575,6 +629,8 @@ class WhisperXConfig:
             "alignment_languages": [code for code, _ in self.alignment_models],
             "diarization_enabled": self.diarization_enabled,
             "diarization_model": self.diarization_model,
+            "min_speakers": self.min_speakers,
+            "max_speakers": self.max_speakers,
             "model_cache_dir": "configured" if self.model_cache_dir else "default",
             "task_cache_dir": "configured" if self.task_cache_dir else "default",
             "local_files_only": self.local_files_only,
@@ -660,6 +716,37 @@ def _gpu_observation_or_unknown() -> dict[str, int | None]:
         return {"vram_free_bytes": int(free), "vram_total_bytes": int(total)}
     except Exception:
         return unknown
+
+
+def prepare_torch_dll_path() -> str | None:
+    """Windows: make torch's bundled CUDA/cuDNN DLLs findable before use.
+
+    Measured on the real 4070 host (B10): without this, a torch CUDA op fails
+    with ``Could not load symbol cudnnGetLibConfig. Error code 127`` because the
+    process's DLL search path does not contain ``<site-packages>/torch/lib``.
+    The verified reference deployment on that host does exactly this
+    (``os.add_dll_directory(<torch>/lib)`` before any model work), so the Worker
+    performs the same step instead of inheriting an undocumented environment
+    requirement.
+
+    It is a no-op off Windows and never raises: an environment where the call is
+    unavailable must fail later in the loader with a classified error, not here.
+    Returns the directory when one was added (for a redacted log field).
+    """
+    if sys.platform != "win32":  # pragma: no cover - Windows-only path
+        return None
+    try:  # pragma: no cover - Windows-only path
+        import torch
+    except Exception:
+        return None
+    library = os.path.join(os.path.dirname(torch.__file__), "lib")
+    if not os.path.isdir(library):
+        return None
+    try:  # pragma: no cover - Windows-only path
+        os.add_dll_directory(library)
+    except Exception:
+        return None
+    return library
 
 
 def _cache_keyword(func: Callable[..., Any], candidates: tuple[str, ...]) -> str | None:
@@ -853,10 +940,14 @@ def _load_pinned_pipeline(config: WhisperXConfig) -> _PinnedWhisperXPipeline:
     """The production loader: import WhisperX, load the resident model set.
 
     This is the only place that imports WhisperX, and it is never reached by the
-    local (no-GPU) tests - they inject their own loader. The real call is part of
-    the B10 gate that stays pending until a single 4070 run is authorized.
+    local (no-GPU) tests - they inject their own loader. It is the code path the
+    real 4070 run exercised (B10); see
+    ``docs/evidence/program/b10-2026-09-14.md``.
     """
     verify_pinned_versions()
+    dll_dir = prepare_torch_dll_path()
+    if dll_dir is not None:
+        logger.info("whisperx.torch_dll_path_added", extra={"dirname": os.path.basename(dll_dir)})
     try:
         import whisperx  # noqa: F401 - imported for the attribute seam below
     except ImportError as exc:
@@ -872,6 +963,14 @@ def _load_pinned_pipeline(config: WhisperXConfig) -> _PinnedWhisperXPipeline:
         cache_kwargs[cache_key] = config.model_cache_dir
     if config.local_files_only:
         cache_kwargs["local_files_only"] = True
+    # `vad_method` and `beam_size` are configuration, so they must reach the real
+    # call: WhisperX merges `asr_options` into its own defaults, so setting only
+    # `beam_size` changes exactly that one option. A configuration value the
+    # loader ignores would be reported by `redacted()` as if it were in effect.
+    if _cache_keyword(whisperx.load_model, ("vad_method",)) is not None:
+        cache_kwargs["vad_method"] = config.vad_method
+    if _cache_keyword(whisperx.load_model, ("asr_options",)) is not None:
+        cache_kwargs["asr_options"] = {"beam_size": config.beam_size}
     asr = whisperx.load_model(
         config.asr_model,
         config.device,
@@ -1254,8 +1353,18 @@ def _write_media_to_task_cache(media: bytes, config: WhisperXConfig) -> str:
     7): the media arrives as bytes and is written to a fresh file inside the
     configured task cache (or the platform temp directory). The file is mode
     0600 by construction and removed after the run.
+
+    The configured directory is created when absent. Measured on the real 4070
+    host (B10): ``STT_HUB_WHISPERX_TASK_CACHE_DIR`` named a directory that did not
+    exist yet, ``NamedTemporaryFile`` raised ``FileNotFoundError``, and the
+    classifier turned that into a **permanent** ``model_load_failed`` for an
+    otherwise good Job. The J6 unit tests never caught it because they inject a
+    media writer; the real deployment path is the one that has to create its own
+    scratch space.
     """
     directory = config.task_cache_dir
+    if directory:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
     handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed explicitly below
         mode="wb", prefix="stt-hub-attempt-", suffix=".media", dir=directory, delete=False
     )

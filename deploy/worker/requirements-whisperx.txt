@@ -1,4 +1,4 @@
-# Pinned GPU Worker stack for the stt-hub WhisperX backend (J6).
+# Pinned GPU Worker stack for the stt-hub WhisperX backend.
 #
 # Install this file into the GPU host's own virtual environment, never into the
 # NAS Server environment: the Server deliberately has no torch/whisperx
@@ -7,23 +7,42 @@
 #   python -m venv /opt/stt-hub-worker/venv
 #   /opt/stt-hub-worker/venv/bin/pip install -r deploy/worker/requirements-whisperx.txt
 #
-# CUDA toolkit 12.8 is a host prerequisite (WhisperX install guide). ffmpeg is
-# needed by torchcodec for audio decoding. Neither is a Python pin.
-#
 # Exact versions are checked at Worker startup by
 # `stt_hub.worker.whisperx_backend.verify_pinned_versions`; a mismatch is a
 # permanent `model_load_failed`, not a warning. The same numbers live in
 # WHISPERX_PIN in that module, and a test asserts the two agree.
 #
-# Transitive packages the resolver adds (torchcodec, lightning, opentelemetry,
-# transformers, huggingface-hub, numpy, ...) are intentionally NOT pinned here:
-# they are not part of the declared, checked pin. J8 captures the fully resolved
-# lock (`pip freeze`) on the target host as part of the deployment artifact.
-whisperx==3.8.6
-pyannote-audio==4.0.0
-torch==2.8.0
-torchaudio==2.8.0
-torchvision==0.23.0
-faster-whisper==1.2.0
-ctranslate2==4.5.0
-nltk==3.9.1
+# PROVENANCE (B10, 2026-09-14): these pins are the **measured** `pip freeze`
+# versions of the verified single-4070 environment (`<dev-user-windows>\whisperx-env`,
+# `whisperx-env\Scripts\python.exe`, Python 3.13.2), which is the stack the B10
+# real run executed. They replace the J6 *declared* pin
+# (whisperx==3.8.6 / pyannote-audio==4.0.0 / torch==2.8.0 / faster-whisper==1.2.0
+# / ctranslate2==4.5.0 / nltk==3.9.1), which was a target, not an installation.
+# Every delta, and the dependency conflict this capture encodes, is recorded in
+# `docs/program/whisperx-pin.md` and `docs/evidence/program/b10-2026-09-14.md`.
+#
+# The `+cu124` local version tags are part of the measured identity, so the
+# official PyTorch CUDA 12.4 wheel index is named below. That index is the
+# PyTorch project's own distribution channel, not a mirror or a credential:
+# `torch==2.6.0+cu124` has no PyPI candidate, and dropping the local tag would
+# make the checked pin disagree with the versions the Worker actually verifies.
+#
+# Honest caveat: `whisperx==3.8.5` metadata declares `torch~=2.8.0`, while this
+# verified environment runs `torch==2.6.0+cu124`. The pin records what ran on the
+# real host; a clean resolver install of this file may need `--no-deps` for
+# whisperx, and `pip check` reports that one conflict. This is a recorded
+# finding, not something the pin hides.
+#
+# CUDA toolkit 12.8 is no longer the only host prerequisite (the measured build
+# is CUDA 12.4); ffmpeg is needed by torchcodec for audio decoding, and on the
+# measured host torchcodec itself fails to load while WhisperX's non-torchcodec
+# decode fallback still works. That is recorded, not assumed away.
+--extra-index-url https://download.pytorch.org/whl/cu124
+whisperx==3.8.5
+pyannote-audio==4.0.4
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
+torchvision==0.21.0+cu124
+faster-whisper==1.2.1
+ctranslate2==4.7.1
+nltk==3.9.4

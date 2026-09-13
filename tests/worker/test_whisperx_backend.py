@@ -706,6 +706,9 @@ def test_configuration_from_env_reads_the_documented_variables(tmp_path) -> None
             "STT_HUB_WHISPERX_CACHE_DIR": str(tmp_path / "models"),
             "STT_HUB_WHISPERX_LOCAL_FILES_ONLY": "false",
             "STT_HUB_WHISPERX_HF_TOKEN_FILE": str(secret),
+            "STT_HUB_WHISPERX_VAD_METHOD": "silero",
+            "STT_HUB_WHISPERX_MIN_SPEAKERS": "2",
+            "STT_HUB_WHISPERX_MAX_SPEAKERS": "6",
         }
     )
     assert cfg.asr_model == "large-v2"
@@ -715,6 +718,18 @@ def test_configuration_from_env_reads_the_documented_variables(tmp_path) -> None
     assert cfg.local_files_only is False
     assert cfg.hf_token == "hf-placeholder-token"
     assert cfg.model_cache_dir == str(tmp_path / "models")
+    # B10: the VAD method and the diarization bounds are Worker configuration and
+    # must be readable from the strict grammar - they are applied to the real
+    # loader/diarizer, not merely reported.
+    assert cfg.vad_method == "silero"
+    assert (cfg.min_speakers, cfg.max_speakers) == (2, 6)
+    assert cfg.redacted()["min_speakers"] == 2
+    assert cfg.redacted()["max_speakers"] == 6
+
+
+def test_diarization_bounds_must_not_contradict_each_other() -> None:
+    with pytest.raises(WhisperXConfigError):
+        WhisperXConfig(min_speakers=5, max_speakers=2)
 
 
 def test_configuration_from_env_accepts_lang_equals_model_pairs() -> None:

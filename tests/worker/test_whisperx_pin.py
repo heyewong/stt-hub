@@ -25,7 +25,9 @@ def requirements_pins() -> dict[str, str]:
     pins: dict[str, str] = {}
     for raw in REQUIREMENTS_PATH.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
-        if not line or line.startswith("#"):
+        if not line or line.startswith("#") or line.startswith("-"):
+            # A leading `-` is an install directive (`--extra-index-url`), not a
+            # requirement; the index itself is checked by its own test below.
             continue
         name, separator, version = line.partition("==")
         assert separator, f"unpinned requirement: {line!r}"
@@ -47,10 +49,22 @@ def test_the_pin_document_records_every_pinned_distribution() -> None:
         assert version in text, f"the pin document does not record {name}=={version}"
 
 
-def test_the_pin_document_states_the_real_gpu_gate_is_pending() -> None:
+def test_the_pin_document_records_the_real_gpu_run() -> None:
+    """B10 executed on the real 4070: the pin is measured, not declared.
+
+    Before B10 this asserted the gate was `pending`/`未授权`. That is no longer
+    the truth, so the assertion moves with the record instead of being dropped:
+    the document must still name the real execution, its evidence file and the
+    measured (not declared) provenance.
+    """
     text = PIN_DOC_PATH.read_text(encoding="utf-8")
-    assert "B10 真实 gate = pending" in text
-    assert "未授权" in text
+    assert "B10" in text
+    assert "b10-2026-09-14.md" in text
+    assert "4070" in text
+    assert "pip freeze" in text
+    assert "B10 真实 gate = pending" not in text, (
+        "the document must no longer claim the real-GPU gate is pending"
+    )
 
 
 def test_the_pin_document_records_the_word_timestamps_decision() -> None:
@@ -101,8 +115,23 @@ def test_the_requirements_and_pin_document_carry_no_credentials_or_private_paths
 
 
 def test_the_requirements_install_line_targets_a_dedicated_worker_environment() -> None:
-    text = REQUIREMENTS_PATH.read_text(encoding="utf-8")
-    assert "--index-url" not in text and "--extra-index-url" not in text, (
-        "an index override would make the pin depend on a mirror this repository "
-        "does not control; the worker installs from the pinned versions"
+    """The only index the pin may name is PyTorch's own CUDA-12.4 channel.
+
+    J6 asserted "no index URL at all", which held while the pin was a PyPI-only
+    *declaration*. B10 measured the host: its torch/torchaudio/torchvision carry
+    the `+cu124` local version, which only exists on PyTorch's official wheel
+    index, so naming that index is what makes the pin installable and honest.
+    The rule that still holds - and is what this test now enforces - is that the
+    file may not depend on a third-party mirror, a credential or an arbitrary
+    index: exactly the official HTTPS PyTorch channel, nothing else.
+    """
+    lines = [
+        raw.strip()
+        for raw in REQUIREMENTS_PATH.read_text(encoding="utf-8").splitlines()
+        if raw.strip().startswith("-")
+    ]
+    allowed = "--extra-index-url https://download.pytorch.org/whl/cu124"
+    assert lines == [allowed], (
+        "the only install directive may be the official PyTorch CUDA-12.4 index; "
+        f"found {lines!r}"
     )

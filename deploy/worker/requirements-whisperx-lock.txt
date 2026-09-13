@@ -1,0 +1,136 @@
+# Captured lock: the fully resolved GPU Worker environment on the verified host.
+#
+# PROVENANCE (B10, 2026-09-14)
+#   host      : the single-4070 GPU host (Windows 10 + RTX 4070, driver 616.56)
+#   interpreter: <dev-user-windows>\whisperx-env\Scripts\python.exe  (Python 3.13.2)
+#   command   : <interpreter> -m pip freeze     (verbatim, sorted case-insensitively)
+#
+# This is an *environment capture*, not a resolver-generated lock: it is the
+# complete closure that produced the B10 real-run evidence and the reason the
+# checked pin in deploy/worker/requirements-whisperx.txt is the measured one.
+# It carries no credential, no index URL and no private path.
+#
+# Two recorded facts this file makes visible:
+#   * `whisperx==3.8.5` metadata declares `torch~=2.8.0`, while the capture has
+#     `torch==2.6.0+cu124` - the verified host does not satisfy whisperx's own
+#     requirement, and the Worker pin records reality rather than the resolver.
+#   * `torchcodec==0.7.0` is installed but fails to load its FFmpeg bridge on
+#     this host; WhisperX's non-torchcodec decode path is what actually decoded
+#     the B10 audio.
+#
+# Everything here beyond the eight checked distributions is transitive or belongs
+# to unrelated tooling in the same interpreter; only the checked eight are
+# enforced by `stt_hub.worker.whisperx_backend.verify_pinned_versions`.
+aiohappyeyeballs==2.6.1
+aiohttp==3.13.5
+aiosignal==1.4.0
+alembic==1.18.4
+annotated-doc==0.0.4
+annotated-types==0.7.0
+antlr4-python3-runtime==4.9.3
+anyio==4.13.0
+asteroid-filterbanks==0.4.0
+attrs==26.1.0
+av==17.0.1
+certifi==2026.2.25
+charset-normalizer==3.4.7
+click==8.3.2
+colorama==0.4.6
+colorlog==6.10.1
+contourpy==1.3.3
+ctranslate2==4.7.1
+cycler==0.12.1
+einops==0.8.2
+fastapi==0.136.0
+faster-whisper==1.2.1
+filelock==3.25.2
+flatbuffers==25.12.19
+fonttools==4.62.1
+frozenlist==1.8.0
+fsspec==2026.2.0
+googleapis-common-protos==1.74.0
+greenlet==3.4.0
+grpcio==1.80.0
+h11==0.16.0
+huggingface_hub==0.36.2
+idna==3.11
+importlib_metadata==8.7.1
+Jinja2==3.1.6
+joblib==1.5.3
+julius==0.2.7
+kiwisolver==1.5.0
+lightning-utilities==0.15.3
+lightning==2.6.1
+Mako==1.3.11
+markdown-it-py==4.0.0
+MarkupSafe==3.0.3
+matplotlib==3.10.8
+mdurl==0.1.2
+mpmath==1.3.0
+multidict==6.7.1
+networkx==3.6.1
+nltk==3.9.4
+numpy==2.4.3
+omegaconf==2.3.0
+onnxruntime==1.24.4
+opentelemetry-api==1.41.0
+opentelemetry-exporter-otlp-proto-common==1.41.0
+opentelemetry-exporter-otlp-proto-grpc==1.41.0
+opentelemetry-exporter-otlp-proto-http==1.41.0
+opentelemetry-exporter-otlp==1.41.0
+opentelemetry-proto==1.41.0
+opentelemetry-sdk==1.41.0
+opentelemetry-semantic-conventions==0.62b0
+optuna==4.8.0
+packaging==26.1
+pandas==3.0.2
+pillow==12.1.1
+primePy==1.3
+propcache==0.4.1
+protobuf==6.33.6
+pyannote-audio==4.0.4
+pyannote-core==6.0.1
+pyannote-database==6.1.1
+pyannote-metrics==4.0.0
+pyannote-pipeline==4.0.0
+pyannoteai-sdk==0.4.0
+pydantic==2.13.2
+pydantic_core==2.46.2
+Pygments==2.20.0
+pyparsing==3.3.2
+python-dateutil==2.9.0.post0
+python-multipart==0.0.26
+pytorch-lightning==2.6.1
+pytorch-metric-learning==2.9.0
+PyYAML==6.0.3
+regex==2026.4.4
+requests==2.33.1
+rich==15.0.0
+safetensors==0.7.0
+scikit-learn==1.8.0
+scipy==1.17.1
+setuptools==70.2.0
+six==1.17.0
+sortedcontainers==2.4.0
+SQLAlchemy==2.0.49
+starlette==1.0.0
+sympy==1.13.1
+threadpoolctl==3.6.0
+tokenizers==0.22.2
+torch-audiomentations==0.12.0
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
+torchcodec==0.7.0
+torchmetrics==1.9.0
+torchvision==0.21.0+cu124
+torch_pitch_shift==1.2.5
+tqdm==4.67.3
+transformers==4.57.6
+typing-inspection==0.4.2
+typing_extensions==4.15.0
+tzdata==2026.1
+urllib3==2.6.3
+uvicorn==0.44.0
+whisperx==3.8.5
+yarl==1.23.0
+zipp==3.23.1
