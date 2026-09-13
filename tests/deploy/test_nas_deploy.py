@@ -172,6 +172,42 @@ def test_server_has_exactly_one_replica_shape():
         assert forbidden not in text, f"compose carries {forbidden!r}"
 
 
+def test_the_upload_spool_goes_to_the_durable_volume_not_a_tmpfs():
+    """`TMPDIR` must not be the 64 MiB tmpfs, or a large upload becomes a 400.
+
+    Starlette spools the *whole* multipart file part to `tempfile`'s directory
+    before the intake adapter sees it. The container's root filesystem is
+    read-only and `/tmp` is a small tmpfs, so the default would buffer a large
+    upload in RAM and fail with ENOSPC once it exceeds the tmpfs - which the
+    multipart parser reports as a parse error, surfacing as `400
+    invalid_request` rather than anything that names the real problem.
+
+    That is not hypothetical either: the first J8 attempt uploaded 32 MiB fine
+    and failed at 64 MiB against a 64 MiB tmpfs. The fix is to point TMPDIR at
+    the facade's own scratch directory under the durable volume.
+    """
+    server = compose()["services"]["server"]
+    tmpdir = server["environment"].get("TMPDIR")
+    assert tmpdir, "the Server must pin TMPDIR; the default is the container tmpfs"
+    assert str(tmpdir).startswith("/var/lib/stt-hub/"), (
+        f"TMPDIR must be inside the one writable bind mount, got {tmpdir!r}"
+    )
+    # Whatever directory TMPDIR names must be one the image creates and the
+    # compose bind mount covers, so `tempfile` never falls back to /tmp.
+    assert "\"/var/lib/stt-hub\"" in COMPOSE_PATH.read_text(encoding="utf-8") or (
+        "/var/lib/stt-hub" in COMPOSE_PATH.read_text(encoding="utf-8")
+    )
+    dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+    assert f"mkdir -p {tmpdir}" in dockerfile or "storage/tmp" in dockerfile, (
+        "the image must create the spool directory it points TMPDIR at"
+    )
+    # And the tmpfs must stay small: it is a safety net for small temporaries,
+    # not the place a 250 MiB upload is buffered.
+    assert re.search(r"- /tmp:size=\d+m", COMPOSE_PATH.read_text(encoding="utf-8")), (
+        "the container still needs a bounded /tmp for small temporaries"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 2. binding policy
 # --------------------------------------------------------------------------- #

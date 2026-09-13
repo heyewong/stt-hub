@@ -309,8 +309,15 @@ set -e
 for d in state nats backups; do
   mkdir -p $NAS_ROOT/\$d
 done
+# The Server's spool directory must exist before the process starts: it is the
+# TMPDIR the compose file points Python's `tempfile` at, and `tempfile` silently
+# falls back to /tmp (a 64 MiB tmpfs) when the configured directory is missing -
+# which is how a 64 MiB upload became a 400 on the first J8 attempt.
+mkdir -p $NAS_ROOT/state/storage/tmp
 chown 10001:10001 $NAS_ROOT/state
 chmod 700 $NAS_ROOT/state
+chown -R 10001:10001 $NAS_ROOT/state/storage
+chmod 700 $NAS_ROOT/state/storage/tmp
 chown 1000:1000 $NAS_ROOT/nats
 chmod 700 $NAS_ROOT/nats
 chown 10001:10001 $NAS_ROOT/backups

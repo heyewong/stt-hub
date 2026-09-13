@@ -143,6 +143,22 @@ services:
       # storage. Bind-mounted from the host, owned by uid 10001.
       STT_HUB_DB: "/var/lib/stt-hub/jobs.db"
       STT_HUB_STORAGE: "/var/lib/stt-hub/storage"
+      # Where Python's `tempfile` puts things - which, for this service, means
+      # where Starlette spools the *whole* multipart file part before the
+      # intake adapter ever sees it.
+      #
+      # This is not cosmetic. The container's root filesystem is read-only and
+      # `/tmp` is a tmpfs (below), so the default TMPDIR would spool a large
+      # upload into RAM; the first J8 attempt with a 64 MiB upload failed with
+      # `400 invalid_request` because a 64 MiB spool does not fit in a 64 MiB
+      # tmpfs, and the multipart parser reported the ENOSPC as a parse error
+      # (recorded in the evidence file). Pointing TMPDIR at the facade's own
+      # scratch area on the durable volume makes spooling disk-backed and
+      # bounded by `STT_HUB_MAX_UPLOAD_BYTES` rather than by the tmpfs size.
+      # `store_upload` already uses `<storage>/tmp` for its own `.part` files
+      # and creates it; `prepare` creates it ahead of start-up so `tempfile`
+      # does not silently fall back to `/tmp`.
+      TMPDIR: "/var/lib/stt-hub/storage/tmp"
 
       # -- credentials: paths only, never values --------------------------- #
       STT_HUB_CLIENT_TOKEN_FILE: "/run/secrets/stt_hub_client_token"
@@ -294,6 +310,10 @@ services:
       - stt_hub_worker_env
     environment:
       STT_HUB_ENV_FILE: "/run/secrets/stt_hub_worker_env"
+      # Same reasoning as the Server: the harness fetches a source body into
+      # `bytes`, and anything a library spools should land on disk, not in a
+      # tmpfs sized for small files.
+      TMPDIR: "/tmp"
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777

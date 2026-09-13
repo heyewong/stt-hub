@@ -55,7 +55,7 @@ RUN python -m pip install --no-cache-dir --no-deps .
 RUN groupadd --system --gid 10001 stt-hub \
  && useradd --system --uid 10001 --gid 10001 --no-create-home \
       --home-dir /var/lib/stt-hub --shell /usr/sbin/nologin stt-hub \
- && mkdir -p /var/lib/stt-hub/storage \
+ && mkdir -p /var/lib/stt-hub/storage/tmp \
  && chown -R 10001:10001 /var/lib/stt-hub
 
 USER 10001:10001
