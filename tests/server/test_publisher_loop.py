@@ -92,6 +92,13 @@ class _ReachableUpstream:
         return True
 
 
+class _UnreachableUpstream:
+    """An upstream that answers the readiness probe with "no"."""
+
+    def check_reachable(self) -> bool:
+        return False
+
+
 def _deps(tmp_path: Path, **overrides: Any) -> Any:
     settings = Settings(
         client_token=TOKEN,
@@ -264,6 +271,62 @@ def test_readiness_gates_when_the_outbox_reaches_its_bound(tmp_path: Path) -> No
         assert "backlog bound" in checks["publisher"]["detail"]
     finally:
         app.state.database.close()
+
+
+def _readiness(tmp_path: Path, *, publisher: bool, upstream: Any) -> dict[str, Any]:
+    app = create_app(
+        Settings(
+            client_token=TOKEN,
+            client_id=CLIENT_ID,
+            db_path=str(tmp_path / "facade.sqlite3"),
+            storage_root=str(tmp_path / "storage"),
+            nyralei_base_url="http://nyralei.invalid",
+            nats_url="nats://127.0.0.1:4222" if publisher else None,
+            nats_publisher_enabled=publisher,
+        ),
+        nyralei_client=upstream,
+        run_publisher=publisher,
+        require_publisher=publisher,
+    )
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            return client.get("/readyz").json()
+    finally:
+        app.state.database.close()
+
+
+def test_the_legacy_topology_still_gates_readiness_on_nyralei(tmp_path: Path) -> None:
+    """J5-R1-05: while Nyralei is the target path, its checks still gate.
+
+    This is the rollback/legacy shape (no publisher, no internal execution
+    plane): a facade that cannot reach its execution plane cannot finish work it
+    accepts, so ``/readyz`` must say so.
+    """
+    body = _readiness(tmp_path, publisher=False, upstream=_UnreachableUpstream())
+    checks = {check["check"]: check for check in body["checks"]}
+    assert checks["nyralei"]["ok"] is False
+    assert checks["nyralei"].get("informational") is not True
+    assert checks["nyralei_config"].get("informational") is not True
+    assert body["ready"] is False
+
+
+def test_the_j5_topology_does_not_gate_readiness_on_nyralei(tmp_path: Path) -> None:
+    """J5-R1-05: with the execution plane active, Nyralei is informational.
+
+    The J5 target topology does not use Nyralei at all (the public create paths
+    write commands and the publisher/Worker plane completes them), so an
+    unreachable legacy upstream must not make the target topology permanently
+    "not ready". Both checks stay in the document as informational.
+    """
+    body = _readiness(tmp_path, publisher=True, upstream=_UnreachableUpstream())
+    checks = {check["check"]: check for check in body["checks"]}
+    assert checks["nyralei"]["ok"] is False
+    assert checks["nyralei"]["informational"] is True
+    assert checks["nyralei_config"]["informational"] is True
+    assert body["ready"] is True, checks
+    # The publisher check is the one that matters here (ready-but-degraded with
+    # no broker in this unit test).
+    assert checks["publisher"]["ok"] is True
 
 
 def test_readiness_is_ready_but_degraded_while_the_broker_is_unreachable(

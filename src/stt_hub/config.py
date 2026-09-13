@@ -399,6 +399,11 @@ SECRET_FIELDS = (
     "garage_secret_key",
     "garage_session_token",
     "worker_token",
+    # J5: the source-grant signing key. It is a secret in exactly the same sense
+    # as the Worker token (a forged grant authorizes a source read), and
+    # ``secrets.SECRET_VARIABLES`` already lists its environment variable - so
+    # leaving it out here was a redaction hole, not a design choice.
+    "source_grant_secret",
 )
 
 #: Number of hex characters kept when fingerprinting a secret. Twelve hex

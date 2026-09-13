@@ -1919,9 +1919,10 @@ def assert_single_active_consumer(
 def active_outbox_consumer(settings: Any, *, legacy_dispatcher_active: bool) -> str:
     """:func:`assert_single_active_consumer` with the setting read from config.
 
-    The default (``STT_HUB_JS_PUBLISHER_ENABLED`` absent/false) therefore
-    answers ``"legacy_dispatcher"`` in exactly the deployment shape J3 ships:
-    legacy active, new publisher off, no conflict and no behaviour change.
+    The J5 default (``STT_HUB_JS_PUBLISHER_ENABLED`` unset, i.e. **on**) answers
+    ``"jetstream_publisher"``; an explicit ``false`` deployment with the legacy
+    dispatcher active answers ``"legacy_dispatcher"`` (the read-only/rollback
+    shape), and an unset switch with neither consumer answers ``"none"``.
     """
     return assert_single_active_consumer(
         jetstream_publisher_enabled=bool(

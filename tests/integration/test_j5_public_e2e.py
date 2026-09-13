@@ -565,20 +565,24 @@ def test_a_broker_that_starts_after_the_server_is_picked_up_automatically(
         assert final["status"] == "completed"
         assert get_result(server, job_id).status_code == 200
 
-        # And readiness is fully healthy again (no degraded flag).
+        # And readiness is fully healthy again (no degraded flag), and the whole
+        # document is ready: the J5 topology does not gate on the legacy Nyralei
+        # channel, which is deliberately unreachable in this fixture (J5-R1-05).
         deadline = time.monotonic() + 20.0
+        body = {}
+        checks: dict[str, Any] = {}
         while time.monotonic() < deadline:
-            checks = {
-                check["check"]: check
-                for check in httpx.get(
-                    f"{server.base_url}/readyz", timeout=15.0, trust_env=False
-                ).json()["checks"]
-            }
+            body = httpx.get(
+                f"{server.base_url}/readyz", timeout=15.0, trust_env=False
+            ).json()
+            checks = {check["check"]: check for check in body["checks"]}
             if checks["publisher"].get("degraded") is not True:
                 break
             time.sleep(0.2)
         assert checks["publisher"]["ok"] is True
         assert checks["publisher"].get("degraded") is not True
+        assert checks["nyralei"]["informational"] is True
+        assert body["ready"] is True, checks
     finally:
         if nats_broker.port:
             nats_broker.start()

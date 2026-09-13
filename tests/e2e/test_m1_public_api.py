@@ -3645,6 +3645,76 @@ def test_absent_optional_secret_redacts_to_none() -> None:
     assert settings.redacted()["nyralei_token"] is None
 
 
+def test_every_registered_secret_field_is_redacted_enumerated() -> None:
+    """J5-R1-01: **every** field in ``SECRET_FIELDS`` is redacted, enumerated.
+
+    The previous redaction tests named individual fields, so a newly added
+    secret (``source_grant_secret`` in J5) could ship with its plaintext in
+    ``repr(Settings)`` and ``redacted()`` while those tests stayed green. This
+    test derives the set from ``SECRET_FIELDS`` itself: it constructs a Settings
+    with a unique marker value for every registered secret field, then asserts
+    that no marker appears in either rendering and that every field reports a
+    fingerprint. Adding a secret field without adding it to ``SECRET_FIELDS`` is
+    still a code review question, but adding it *to* ``SECRET_FIELDS`` is now
+    automatically covered.
+    """
+    from dataclasses import fields as dataclass_fields
+
+    from stt_hub.config import SECRET_FIELDS
+
+    marker = "J5-SECRET-MARKER-"
+    # The Garage credential fields are only read when the Garage capability is
+    # selected (endpoint + bucket); without that switch they are deliberately
+    # ignored and would be ``None`` regardless of redaction.
+    overrides: dict[str, Any] = {
+        "source_grant_secret": marker + "source-grant",
+        "garage_access_key": marker + "garage-access",
+        "garage_secret_key": marker + "garage-secret",
+        "garage_session_token": marker + "garage-session",
+    }
+    known = {field.name for field in dataclass_fields(Settings)}
+    assert set(SECRET_FIELDS) <= known, sorted(set(SECRET_FIELDS) - known)
+
+    # Fill any registered secret field we did not override above with a marker.
+    for name in SECRET_FIELDS:
+        overrides.setdefault(name, marker + name)
+    env_overrides = {_env_name(name): value for name, value in overrides.items()}
+    env_overrides["STT_HUB_GARAGE_ENDPOINT"] = "http://garage.invalid"
+    env_overrides["STT_HUB_GARAGE_BUCKET"] = "placeholder-bucket"
+    settings = Settings.from_env(_env(**env_overrides))
+    assert settings.garage_configured is True
+
+    rendering = repr(settings)
+    summary = settings.redacted()
+    for name, value in overrides.items():
+        assert value not in rendering, name
+        assert value not in str(summary), name
+        assert summary.get(name) is not None, name
+        assert str(summary.get(name)).startswith("sha256:"), name
+    for marker_field in overrides.values():
+        assert marker_field not in rendering
+
+
+def _env_name(field_name: str) -> str:
+    """The environment variable name for a ``Settings`` field name."""
+    from stt_hub import config as config_module
+
+    mapping = {
+        "client_token": "STT_HUB_CLIENT_TOKEN",
+        "nyralei_token": "STT_HUB_NYRALEI_TOKEN",
+        "garage_access_key": "STT_HUB_GARAGE_ACCESS_KEY",
+        "garage_secret_key": "STT_HUB_GARAGE_SECRET_KEY",
+        "garage_session_token": "STT_HUB_GARAGE_SESSION_TOKEN",
+        "worker_token": "STT_HUB_WORKER_TOKEN",
+        "source_grant_secret": config_module.ENV_SOURCE_GRANT_SECRET,
+    }
+    assert field_name in mapping, (
+        f"secret field {field_name!r} has no environment variable in this test's "
+        "mapping; add it here so the enumeration stays complete"
+    )
+    return mapping[field_name]
+
+
 def test_defaults_match_the_documented_values() -> None:
     settings = Settings.from_env(_env())
     assert settings.client_id == "default"

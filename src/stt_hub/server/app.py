@@ -320,19 +320,19 @@ def _job_view(row: dict[str, Any], request: Request) -> dict[str, Any]:
         status = "queued"
 
     # ``upstream`` is rendered from the **row**, never from a code constant
-    # (CB-OPEN-03 / public-compat-table section 6.1): only a historical facade
-    # Job carries ``upstream_request_id``, so its provider is the historical
-    # value it was recorded with; a Job of the new execution plane has no
+    # (CB-OPEN-03 / public-compat-table section 6.1): the one row-level fact that
+    # distinguishes the planes is ``jobs.upstream_request_id`` - only a historical
+    # facade Job ever carries one (``jobs_upstream`` was its unique index, and the
+    # new plane never writes it). A Job with that correlation keeps the historical
+    # provider it was recorded with; a Job of the new execution plane has no
     # upstream correlation at all and answers ``null``. Inventing a provider name
     # for the new plane (or filling in a JetStream/command id) is exactly the
     # fabrication C01 forbids.
     upstream_request_id = row.get("upstream_request_id")
-    historical_provider = row.get("upstream_provider")
+    correlated = isinstance(upstream_request_id, str) and bool(upstream_request_id)
     upstream = {
-        "provider": historical_provider
-        if isinstance(historical_provider, str) and historical_provider
-        else (HISTORICAL_UPSTREAM_PROVIDER if isinstance(upstream_request_id, str) and upstream_request_id else None),
-        "request_id": upstream_request_id if isinstance(upstream_request_id, str) else None,
+        "provider": HISTORICAL_UPSTREAM_PROVIDER if correlated else None,
+        "request_id": upstream_request_id if correlated else None,
     }
 
     error: Any = None
@@ -1859,10 +1859,14 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
     * ``nyralei_config`` is a pure configuration statement (is a base URL set?)
       and is always cheap;
     * ``nyralei`` is the **reachability probe** WP4 adds: one short-timeout
-      request through the injected client. It gates readiness, because a facade
-      that cannot reach its execution plane cannot accept work it can never
-      finish - the whole point of a readiness endpoint is to take such an
-      instance out of rotation before a client hands it a job.
+      request through the injected client. It gates readiness **only while the
+      legacy channel is still the target** (J5-R1-05): once the JetStream
+      execution plane is active, a Server whose topology has no Nyralei must
+      still be able to accept work, so the probe is reported as informational
+      instead of taking the instance out of rotation. A facade that still relies
+      on the legacy channel keeps the original meaning - the whole point of a
+      readiness endpoint is to take such an instance out of rotation before a
+      client hands it a job.
 
     The probe is deliberately bounded and non-fatal: ``check_reachable()`` never
     raises and uses a short timeout, so a dark upstream costs at most that
@@ -1903,18 +1907,28 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
             }
         )
 
+    # The legacy Nyralei channel gates readiness only while it is the target
+    # execution path. Once the J5 publisher/execution plane is enabled, this Server
+    # completes work through the internal Worker surface and the broker, so the
+    # old upstream is no longer a dependency: leaving it as a gate would make the
+    # target topology permanently "not ready". Both checks stay in the document
+    # (an operator still sees the leftover configuration), but as informational.
+    nyaralei_gates = not bool(getattr(deps, "publisher_enabled", False))
     configured = bool(deps.settings.nyralei_base_url)
     checks.append(
         {
             "check": "nyralei_config",
             "ok": configured,
+            "informational": not nyaralei_gates,
             "detail": "upstream configuration present"
             if configured
             else "upstream configuration missing",
         }
     )
 
-    checks.append(_nyralei_reachability_check(deps, configured=configured))
+    checks.append(
+        _nyralei_reachability_check(deps, configured=configured, gates=nyaralei_gates)
+    )
 
     # The dispatcher (WP5). Reported in its own check so an operator can tell
     # "this facade does not dispatch" (informational) from "this facade was
@@ -1972,7 +1986,9 @@ def _readiness_response(deps: JobViewDeps) -> JSONResponse:
     )
 
 
-def _nyralei_reachability_check(deps: JobViewDeps, *, configured: bool) -> dict[str, Any]:
+def _nyralei_reachability_check(
+    deps: JobViewDeps, *, configured: bool, gates: bool = True
+) -> dict[str, Any]:
     """Probe the upstream through the injected client (WP4).
 
     A missing client means the deployment has no upstream configured, which is
@@ -1986,11 +2002,13 @@ def _nyralei_reachability_check(deps: JobViewDeps, *, configured: bool) -> dict[
     tell an unauthenticated caller whether a name resolves, whether a port is
     open, and so on).
     """
+    informational = not gates
     client = getattr(deps, "nyralei_client", None)
     if client is None:
         return {
             "check": "nyralei",
             "ok": False,
+            "informational": informational,
             "detail": "upstream configuration missing"
             if not configured
             else "upstream client is unavailable",
@@ -2000,10 +2018,16 @@ def _nyralei_reachability_check(deps: JobViewDeps, *, configured: bool) -> dict[
     except Exception as exc:  # pragma: no cover - check_reachable never raises
         # Defence in depth: an injected client that violates the contract must
         # degrade readiness, never crash the endpoint.
-        return {"check": "nyralei", "ok": False, "detail": type(exc).__name__}
+        return {
+            "check": "nyralei",
+            "ok": False,
+            "informational": informational,
+            "detail": type(exc).__name__,
+        }
     return {
         "check": "nyralei",
         "ok": reachable,
+        "informational": informational,
         "detail": "upstream is reachable" if reachable else "upstream is not reachable",
     }
 
