@@ -2,7 +2,7 @@
 #
 # PROVENANCE (B10, 2026-09-14)
 #   host      : the single-4070 GPU host (Windows 10 + RTX 4070, driver 616.56)
-#   interpreter: <dev-user-windows>\whisperx-env\Scripts\python.exe  (Python 3.13.2)
+#   interpreter: <worker-venv>\Scripts\python.exe  (Python 3.13.2)
 #   command   : <interpreter> -m pip freeze     (verbatim, sorted case-insensitively)
 #
 # This is an *environment capture*, not a resolver-generated lock: it is the
@@ -11,9 +11,12 @@
 # It carries no credential, no index URL and no private path.
 #
 # Two recorded facts this file makes visible:
-#   * `whisperx==3.8.5` metadata declares `torch~=2.8.0`, while the capture has
-#     `torch==2.6.0+cu124` - the verified host does not satisfy whisperx's own
-#     requirement, and the Worker pin records reality rather than the resolver.
+#   * the torch family is older than two dependency chains want. `pip check`
+#     reports FIVE lines, not one: whisperx 3.8.5 -> torch/torchaudio/torchvision
+#     and pyannote-audio 4.0.4 -> torch/torchaudio. The capture has
+#     `torch==2.6.0+cu124`, so the verified host does not satisfy either chain's
+#     declared floor and the Worker pin records reality rather than the resolver.
+#     Full output: docs/evidence/program/b10-2026-09-14.md section 2.2.
 #   * `torchcodec==0.7.0` is installed but fails to load its FFmpeg bridge on
 #     this host; WhisperX's non-torchcodec decode path is what actually decoded
 #     the B10 audio.

@@ -77,6 +77,14 @@ class BackendRequest:
     ``required_capabilities`` are the capabilities the Job asked for - the
     backend may use them to decide granularity, but it must never silently drop
     one (the Server has already refused the Job if it could not be honoured).
+
+    ``min_speakers``/``max_speakers`` are the Job's own numeric speaker bounds,
+    carried on the internal ``begin`` response's additive ``options`` object
+    (see ``docs/program/protocol-v1.md`` section 3 and the B10-R1-01 decision
+    record). ``None`` means "the Job named no bound", which is a distinct fact
+    from "use the Worker's configured default": a backend resolves ``None``
+    against its own configuration, and a backend with no default passes
+    ``None`` straight through to the diarizer (pyannote then chooses freely).
     """
 
     job_id: str
@@ -94,6 +102,10 @@ class BackendRequest:
     required_capabilities: tuple[str, ...] = ()
     diarize: bool = False
     word_timestamps: bool = False
+    #: Per-request speaker bounds, when the Job named them. The request wins; the
+    #: backend's environment is only the fallback (B10-R1-01).
+    min_speakers: int | None = None
+    max_speakers: int | None = None
 
 
 @dataclass(frozen=True)

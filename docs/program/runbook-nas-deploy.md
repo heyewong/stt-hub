@@ -298,6 +298,98 @@ Two behaviours to know before you rely on it:
   need a clean instant, restore into an empty state directory instead of over a
   used one.
 
+`verify` also fails on a backup directory that contains **files the manifest does
+not describe** (J8-R1-03): an artifact with undescribed bytes is not
+byte-reproducible, and because `restore` refuses a backup that does not verify,
+the extra file blocks a restore instead of being silently carried over.
+
+### Storage high-water mark (set, not unlimited)
+
+`STT_HUB_STORAGE_HIGH_WATER_BYTES` is compared against the Server's **own**
+storage directory (`state/storage`: inputs + results + the multipart spool).
+Above the line, new intake answers `507 storage_full`; reads, in-flight Jobs and
+retention keep working, and nothing is deleted.
+
+The deployment sets **20 GiB (`21474836480`)** in `compose.env`; the derivation
+is recorded in `deploy/nas/compose.env.example`. In one line: `/volume1` is
+shared (576 GiB total, **256 GiB free** at decision time), the largest input is
+250 MiB, and 20 GiB is `<8%` of free space while still absorbing ~11
+maximum-size jobs/day sustained.
+
+```sh
+# what the container actually has
+deploy/nas/build-and-deploy.sh status
+ssh huanghe@<forgejo-host> 'sudo /usr/local/bin/docker inspect stt-hub-server \
+  --format "{{range .Config.Env}}{{println .}}{{end}}" | grep STORAGE_HIGH_WATER'
+# the live verdict, from the panel document
+ssh huanghe@<forgejo-host> 'wget -q -O - --header "Authorization: Bearer $(cat …)" http://127.0.0.1:8188/operator.json'
+```
+
+Changing it is a compose-environment change plus a restart of **only** the
+Server:
+
+```sh
+# on the NAS, edit /volume1/docker/stt-hub/compose.env (root, 0600)
+sudo sed -i 's/^STT_HUB_STORAGE_HIGH_WATER_BYTES=.*/STT_HUB_STORAGE_HIGH_WATER_BYTES=21474836480/' \
+  /volume1/docker/stt-hub/compose.env
+deploy/nas/build-and-deploy.sh up          # recreates only what changed
+deploy/nas/build-and-deploy.sh verify-endpoints
+```
+
+The change is reversible: set `0` (unlimited) and `up` again. Raising the ceiling
+never touches existing data.
+
+### Scheduled backups (DSM Task Scheduler)
+
+Backups are taken by the same one-shot container the driver uses, so the task
+does **not** depend on the workstation being awake. DSM → Control Panel →
+**Task Scheduler** → Create → Scheduled Task → User-defined script, user
+`root`, daily at a low-traffic hour (e.g. 03:20):
+
+```sh
+#!/bin/sh
+# stt-hub online backup + verify. Runs on the NAS as root.
+set -e
+D=/usr/local/bin/docker
+ROOT=/volume1/docker/stt-hub
+LABEL="stt-$(date +%Y%m%d-%H%M)"
+# 1. online snapshot (SQLite backup API + storage tree)
+"$D" run --rm -u 10001:10001 \
+  -v "$ROOT/state:/var/lib/stt-hub" -v "$ROOT/backups:/backups" \
+  stt-hub-server:j8 \
+  python -m stt_hub.operator_ops backup \
+    --db /var/lib/stt-hub/jobs.db --storage /var/lib/stt-hub/storage \
+    --out "/backups/$LABEL"
+# 2. verify from a READ-ONLY mount (fails the task on tamper/missing/extra files)
+"$D" run --rm -u 10001:10001 -v "$ROOT/backups:/backups:ro" stt-hub-server:j8 \
+  python -m stt_hub.operator_ops verify --backup "/backups/$LABEL"
+# 3. retention: keep the 7 newest labels, delete older ones.
+#    Labels sort chronologically as 'stt-YYYYMMDD-HHMM', so this is exact.
+#    Pruning is the ONLY deletion in this task.
+cd "$ROOT/backups" || exit 1
+ls -1d stt-* 2>/dev/null | sort -r | tail -n +8 | while read -r old; do
+  rm -rf -- "$old"
+done
+```
+
+Operational notes:
+
+* **Failure alerts.** A non-zero exit makes DSM mark the task failed; enable
+  Control Panel → Notification → Email so a failed `verify` reaches you. Treat
+  *any* verify failure as "do not restore this label", and take a fresh backup
+  rather than repairing in place.
+* **Retention policy.** Seven daily labels is a starting point; size it to the
+  volume (`df -h /volume1`) and keep a monthly copy elsewhere if the RPO needs
+  more than a week. `inventory <label>` lists what a label holds without
+  printing private names, and `backup` refuses to overwrite a non-empty label,
+  so a date-stamped label never collides.
+* **Restore drill.** Once a quarter, verify a label and restore it into an empty
+  state directory (never over the live one) per §10, then compare
+  `fingerprint before-restore`/`after-restore`. A backup that has never been
+  restored is a hope, not a control.
+* **Do not** schedule `restore`, `rollback-apply` or `down`; those are
+  deliberate, attended operations.
+
 ## 11. Durability and RPO statement
 
 State the scope honestly, because "the restart lost nothing" is a weaker claim

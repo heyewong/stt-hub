@@ -72,8 +72,8 @@ result/artifact schema、source types、cursor/limit、以及全部请求选项�
 | `model` | string 或 null | keep | C01 model option | 保留；Worker 请求的 model 必须真实传给 backend（C06 能力诚实） |
 | `language` | string 或 null | keep | C01 language option | 保留 |
 | `diarize` | bool | keep | C01 diarize option；PRD §2「不得静默丢弃」 | 保留；无能力时 durable `failed(unsupported_option)`，不降级（协议 §11） |
-| `min_speakers` | int 或 null | keep | C01 speaker options | 保留，语义不变（协议 §11 同上） |
-| `max_speakers` | int 或 null | keep | C01 speaker options | 保留，语义不变 |
+| `min_speakers` | int 或 null | keep | C01 speaker options | 保留，语义不变；**数值经 `begin` 响应的 `options` 下发并生效于 backend**（B10-R1-01，协议 §3/§4/§11，[ADR-0003](../decisions/0003-begin-options-additive-v1.md)），不再是"接受但数值不到 backend" |
+| `max_speakers` | int 或 null | keep | C01 speaker options | 保留，语义不变；同 `min_speakers`（经 begin `options` 下发，请求值优先于 Worker 配置） |
 | `metadata` | JSON object，回显，≤8192 字节 | keep | C01；快照 §4 | 保留；继续参与 fingerprint，且不得进入日志/metrics/broker 消息（C05、协议 §2） |
 | `dispatch_attempts` | `int(row.get("dispatch_attempts") or 0)` | keep-semantics-change（字段保留，值对新 Job 恒 `0`，**不是** null；与 §6.3 一致） | C02 计数隔离；baseline §9.2；协议 §0 | 新 Job 恒为 `0`（不再增长）；历史 Job 返回历史只读值；**禁止**把 `delivery_count`/attempt 数写进该列，见 §6.3 |
 | `upstream` | `{provider, request_id}` | deprecate-null | C01 允许历史/null/弃用；不伪造 Nyralei | 子对象保留、值按 §6.1 处置 |
@@ -182,7 +182,7 @@ public `dispatch_attempts`，也 **不等于** attempt 数。J5 契约测试必�
 | `payload_json.source.type` | `source_type` | keep | 协议 §2 | 保留枚举 `upload`/`url`/`garage` |
 | `payload_json.source.rel_path`/`size_bytes`/`sha256` | **不得**进消息 | keep-semantics-change | C02/协议 §2 禁止私有路径；C04 取源授权在 begin 后短期生成 | 路径/hash 只留 Server 侧 store；消息只留 `source_type` 等路由提示 |
 | `payload_json.model`/`language` | `model`/`language` | keep | 协议 §2 | 保留；新增 `required_capabilities`（不再只靠字段存在性） |
-| `payload_json.diarize`/`min_speakers`/`max_speakers` | `required_capabilities: ["diarization", ...]` | keep-semantics-change | 协议 §2/§11；PRD §2 不得静默丢弃 | 由选项推导能力需求；不支持 → permanent `failed(unsupported_option)` |
+| `payload_json.diarize`/`min_speakers`/`max_speakers` | `required_capabilities: ["diarization", ...]` | keep-semantics-change | 协议 §2/§11；PRD §2 不得静默丢弃 | 由选项推导能力需求；不支持 → permanent `failed(unsupported_option)`。**注意**：能力需求仍在 command 消息里（最小路由元数据），而**数字边界**自 B10-R1-01 起走 `begin` 响应的加法 `options`（协议 §3/§4，ADR-0003），二者分工不同、都不静默丢弃 |
 | `outbox.attempts`/`next_attempt_at` | broker 重投递 | out-of-scope（不复用语义） | C05「不用第二套 DLQ/队列」；协议 §14 | 不得把 outbox 重试计数当 broker 投递计数；J2/J3 由 JetStream 承担重投 |
 | `outbox.status`/`sent_at` | 「Job+outbox 同事务；puback 后记 sent」 | keep | C02；PRD §5 | 保留原子性与 sent 语义 |
 | 消费者切换时序 | 无 | 新增约束（不放宽任何 public 语义） | C02「单 active outbox 消费者」；baseline §6；协议 §2 H1 | J2：public 仍写 `submit`、legacy dispatcher 仍是唯一消费者；J3：新 publisher **不在生产启动路径激活**；J5：**原子切换**（移除 legacy + 激活新 publisher + public 改写）；**任何时刻不得两个消费者同时 active**，readiness fail-closed |
@@ -266,7 +266,7 @@ code→HTTP/retryable 单一映射整体 keep（C01；`server/errors.py` 为唯�
 | --- | --- | --- | --- | --- |
 | canonical `file`/`model`/`language`/`diarize`/`min_speakers`/`max_speakers`/`metadata` | 见快照 §4 | keep | C01 | 保留 |
 | `model` ≤128 字符，`language` ≤32 字符 | 校验 | keep | 快照 §4 | 保留 |
-| `min_speakers`/`max_speakers` | 可选正整数 1..1000；同时给出须 `min ≤ max` | keep | C01 speaker options | 保留 |
+| `min_speakers`/`max_speakers` | 可选正整数 1..1000；同时给出须 `min ≤ max` | keep | C01 speaker options | 保留校验与回显；数值经 internal `begin` 响应的 `options` 传到 backend 的 diarizer，请求值优先、Worker 配置仅为缺省回退（B10-R1-01，协议 §3/§4/§11） |
 | `metadata` | 可选 JSON object，UTF-8 ≤8192 字节 | keep | C01；快照 §4 | 保留；继续参与 fingerprint，且不得进队列/日志（C05、协议 §2） |
 | OpenAI `response_format` | `json`(默认)/`verbose_json`/`text`/`srt`，其余 `400 invalid_request` | keep | C01；快照 §4 | 保留 |
 | OpenAI `timestamp_granularities[]` | `segment`/`word` | keep | C01 | 保留 |

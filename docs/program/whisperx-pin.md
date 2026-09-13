@@ -2,7 +2,7 @@
 
 状态：**B10 真机校准完成（2026-09-14，单 4070）**。§2 的 pin 从 J6 的“声明目标”改为
 **实测值**：它是 `pip freeze` 在用户已验证的 4070 环境
-（`<dev-user-windows>\whisperx-env\Scripts\python.exe`，Python 3.13.2）里测到的版本，也就是本仓库
+（`<worker-venv>\Scripts\python.exe`，Python 3.13.2）里测到的版本，也就是本仓库
 Worker 真实跑过的栈。执行链路、结构/能力诚实性、失败分类、重启复用与指标见
 [`docs/evidence/program/b10-2026-09-14.md`](../evidence/program/b10-2026-09-14.md)。
 配套：[执行计划 J6/J8](execution-plan.md)、[protocol-v1](protocol-v1.md)、
@@ -46,13 +46,16 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
    规则意图（不依赖本仓库不控制的镜像/凭据）不变。
 3. **记录的依赖冲突（不改写为 PASS）**：`whisperx==3.8.5` 的 METADATA 声明 `torch~=2.8.0`，
    真机却是 `torch==2.6.0+cu124`。pin 记录**真实跑过的栈**，而不是解析器会装的栈；`pip check`
-   在这一项上会报冲突。这是实测事实，不是被 pin 隐藏的问题。
+   报的是 **5 行** torch 家族冲突（不是 1 行）：`whisperx 3.8.5` →
+   `torch`/`torchaudio`/`torchvision`（3 行），`pyannote-audio 4.0.4` →
+   `torch`/`torchaudio`（2 行）。根因同一个（torch 家族版本），逐行输出记在
+   [B10 证据 §2.2](../evidence/program/b10-2026-09-14.md)。这是实测事实，不是被 pin 隐藏的问题。
 4. **`torchcodec` 装了但加载失败**：真机 `torchcodec==0.7.0` 找不到可用的 FFmpeg 桥
    （`libtorchcodec_core{4..7}.dll` 均加载失败），WhisperX 走**非 torchcodec 的解码回退**才完成
    了 B10 的音频解码与 pyannote 输入。B10 证据里如实记录，不据此声明 torchcodec 可用。
-5. **完整传递闭包**：真机 `pip freeze`（113 行）落在
-   `deploy/worker/requirements-whisperx-lock.txt`（J6 遗留的 transitive-pin 项）。它是**环境捕获**，
-   不是解析器 lock；其中还包含与该 Worker 无关的同解释器工具。
+5. **完整传递闭包**：真机 `pip freeze` 捕获（**113 个发行包 / 136 行**，其中 23 行为注释与
+   出处说明）落在 `deploy/worker/requirements-whisperx-lock.txt`（J6 遗留的 transitive-pin 项）。
+   它是**环境捕获**，不是解析器 lock；其中还包含与该 Worker 无关的同解释器工具。
 
 **为什么不是 `pyproject.toml` 依赖**：torch/whisperx 会把 2–3 GB（CUDA wheel 更多）拉进
 **每个**开发/测试环境，而 ADR-0002 明确 GPU 栈只在 4070。放进 requirements 文件 + 运行时校验，
@@ -68,7 +71,7 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
 | 说话人 | `STT_HUB_WHISPERX_DIARIZATION_MODEL`，默认 `pyannote/speaker-diarization-community-1` | 需要 `STT_HUB_WHISPERX_HF_TOKEN(_FILE)`，且该 HF 账号已接受模型条款（该 repo 为 `gated: auto`；B10 实测账号可读） |
 | VAD | `STT_HUB_WHISPERX_VAD_METHOD`，默认 `pyannote` | **B10 起真的传给 `whisperx.load_model`**；参考服务用 `silero` |
 | 批/解码 | `STT_HUB_WHISPERX_BATCH_SIZE`、`STT_HUB_WHISPERX_BEAM_SIZE`、`STT_HUB_WHISPERX_COMPUTE_TYPE` | beam size 现在经 `asr_options` 真正生效（WhisperX 与自身默认值合并） |
-| 说话人数 | `STT_HUB_WHISPERX_MIN_SPEAKERS` / `MAX_SPEAKERS`（B10 新增，可选正整数） | **Worker 级配置**，见 §3.1 |
+| 说话人数 | `STT_HUB_WHISPERX_MIN_SPEAKERS` / `MAX_SPEAKERS`（B10 新增，可选正整数） | **Worker 级缺省回退**；public 请求自己的边界经 begin `options` 下发并优先，见 §3.1 |
 | 模型 cache | `STT_HUB_WHISPERX_CACHE_DIR`（默认平台 HF cache） | **不得**位于仓库内、不得入库；`LOCAL_FILES_ONLY=true` 时缺模型是显式永久失败，不是静默下载 |
 | 任务 scratch | `STT_HUB_WHISPERX_TASK_CACHE_DIR` | 每次 attempt 的媒体字节写成 0600 临时文件，运行后删除；Worker **不接受**调用方给的本地路径 |
 
@@ -84,10 +87,14 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
    （WhisperX 把它与自身默认值合并，见其 `default_asr_options.update(asr_options)`）。
 3. `min_speakers`/`max_speakers` 之前没有环境变量（永远是 `None`）→ 新增
    `STT_HUB_WHISPERX_MIN_SPEAKERS`/`MAX_SPEAKERS`，并拒绝 `min > max`。
-   **但** protocol-v1 §2 的 command body 只有 `required_capabilities`、没有数字说话人边界，所以
-   **public 请求里的 `min_speakers`/`max_speakers` 只能触发“需要 diarization”这一能力需求，数字本身
-   到不了 backend**：Worker 用自己配置的边界跑 diarization。这是**已记录的协议缺口**，不是静默降级；
-   要给 wire 加字段属于未版本化扩展，需要 decision（见 §8 未决项）。
+   B10 当时如实记录了一个缺口：protocol-v1 §2 的 command body 只有
+   `required_capabilities`、没有数字说话人边界，所以 public 请求里的数字到不了 backend。
+   **该缺口已由 B10-R1-01 关闭**（见 §8）：数字**不**进 command 消息，而是随 internal
+   `begin` 响应的加法 `options`（`diarize`/`min_speakers`/`max_speakers`/`model`/
+   `language`，源自 Job 行）下发给 Worker，再由 `BackendRequest` 传给 diarizer。
+   请求值**优先**，本节的环境变量只是未命名边界时的缺省回退；`diarize=false` 的 Job
+   不跑说话人。决策与兼容性记录在
+   [`docs/decisions/0003-begin-options-additive-v1.md`](../decisions/0003-begin-options-additive-v1.md)。
 
 `.env.example` / `deploy/env.example` 的 J6 块逐条文档化这些变量（默认注释，不激活）。
 
@@ -212,8 +219,10 @@ adapter 调用**验证，不是伪造一条线上链路。
 
 **未决 / 需 decision（不在 B10 伪造完成）**：
 
-- **数字说话人边界不上 wire**（§3.1 第 3 条）：要么接受“Worker 级边界”，要么提 decision 给
-  internal command body 加版本化字段。
+- ~~**数字说话人边界不上 wire**（§3.1 第 3 条）~~ → **B10-R1-01 已决策并实现**：采用
+  "begin 响应的 v1 加法 `options`"，公开语义与拓扑不变（
+  [`docs/decisions/0003-begin-options-additive-v1.md`](../decisions/0003-begin-options-additive-v1.md)）。
+  本项不再是未决项，等待增量复审。
 - **`pip check` 的 whisperx↔torch 冲突**（§2.1 第 3 条）：要么把环境升级到 whisperx 3.8.6 +
   torch 2.8，要么把冲突写成长期接受的部署事实。都需要真机重装与重新验证，B10 未做。
 - **torchcodec 解码桥**（§2.1 第 4 条）：回退路径可用，但 torchcodec 本身在本机不可用。

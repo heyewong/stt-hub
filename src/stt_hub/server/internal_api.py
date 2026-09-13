@@ -673,6 +673,43 @@ def _job_plane(database: store.Database, job_id: str | None) -> tuple[str | None
     )
 
 
+def _execution_options(job: Mapping[str, Any]) -> dict[str, Any]:
+    """The Job's execution options, as the additive ``begin`` response field.
+
+    B10-R1-01: the public ``min_speakers``/``max_speakers`` values were accepted
+    and recorded on the Job row, but nothing carried them to the Worker - so a
+    request for exactly three speakers silently ran with the Worker's own 1/10.
+    Rather than widen the frozen command message (protocol-v1 section 2 keeps the
+    broker payload to routing metadata), the Server answers the internal
+    ``begin`` with this object and the Worker forwards it into ``BackendRequest``.
+
+    The field is **additive within v1**: ``protocol_version`` stays ``"1"``, a
+    Worker that does not know the field ignores it, and a Server that predates it
+    simply omits it (the Worker then uses its configured fallbacks). Every value
+    is taken from the durable Job row, so the numbers a client sent are the
+    numbers the backend receives - or ``None`` when it named none.
+    """
+    return {
+        "diarize": bool(job.get("diarize")),
+        "min_speakers": _optional_bound(job.get("min_speakers")),
+        "max_speakers": _optional_bound(job.get("max_speakers")),
+        "model": job.get("model") if isinstance(job.get("model"), str) else None,
+        "language": job.get("language") if isinstance(job.get("language"), str) else None,
+    }
+
+
+def _optional_bound(value: Any) -> int | None:
+    """A durable speaker bound as a positive int, or ``None`` if unusable.
+
+    The value is written by the Server's own intake validation, so this is a
+    defensive read, not a trust boundary: it never coerces a bool or a string
+    into a number the client did not send.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return int(value)
+
+
 def _outcome_body(
     database: store.Database, outcome: exec_store.ResultOutcome
 ) -> tuple[int, dict[str, Any]]:
@@ -823,6 +860,13 @@ async def begin(request: Request) -> Any:
                 source = issue_source(request, job=job, attempt_id=str(outcome.attempt_id))
                 if source is not None:
                     response["source"] = source
+                # B10-R1-01: the Job's own execution options travel here rather
+                # than in the JetStream command body (protocol-v1 section 2 keeps
+                # the broker message minimal: routing metadata only). This is an
+                # *additive* v1 field - an old Worker ignores it, and an old
+                # Server omits it, in which case the Worker uses its configured
+                # fallbacks. ``protocol_version`` does not change.
+                response["options"] = _execution_options(job)
         return response
 
     return await _run_sync(work)

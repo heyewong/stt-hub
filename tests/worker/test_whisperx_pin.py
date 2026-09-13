@@ -16,9 +16,25 @@ from stt_hub.worker.whisperx_backend import WHISPERX_ENV_NAMES, WHISPERX_PIN
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS_PATH = REPO_ROOT / "deploy" / "worker" / "requirements-whisperx.txt"
+LOCK_PATH = REPO_ROOT / "deploy" / "worker" / "requirements-whisperx-lock.txt"
 PIN_DOC_PATH = REPO_ROOT / "docs" / "program" / "whisperx-pin.md"
+EVIDENCE_PATH = REPO_ROOT / "docs" / "evidence" / "program" / "b10-2026-09-14.md"
+BACKEND_PATH = REPO_ROOT / "src" / "stt_hub" / "worker" / "whisperx_backend.py"
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
 DEPLOY_ENV_EXAMPLE_PATH = REPO_ROOT / "deploy" / "env.example"
+
+#: B10-R1-04: the five tracked artifacts that carried a host user's absolute
+#: path. The pattern covers POSIX homes **and** Windows drive-letter homes; the
+#: old regex only knew `/home/` and `/Users/`, so `C:\Users\<user>\...` slipped
+#: through in a docstring, a lock header and an evidence line.
+FORBIDDEN_PATTERNS = re.compile(
+    r"(BEGIN [A-Z ]*PRIVATE KEY"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|ghp_[A-Za-z0-9]{20,}"
+    r"|/home/"
+    r"|/Users/"
+    r"|[A-Za-z]:\\[Uu]sers\\)"
+)
 
 
 def requirements_pins() -> dict[str, str]:
@@ -108,10 +124,39 @@ def test_the_templates_do_not_activate_the_gpu_stack() -> None:
 
 
 def test_the_requirements_and_pin_document_carry_no_credentials_or_private_paths() -> None:
-    forbidden = re.compile(r"(BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|/home/|/Users/)")
-    for path in (REQUIREMENTS_PATH, PIN_DOC_PATH):
+    """No credential shape and no host user's absolute path, in any B10 artifact.
+
+    B10-R1-04: the scan now covers all five artifacts that actually carried a
+    `C:\\Users\\<user>\\...` path (requirements, lock, pin document, B10 evidence
+    and the adapter docstring), and the pattern blocks Windows drive-letter home
+    paths as well as POSIX ones. The files use `<worker-venv>` /
+    `<worker-ship-dir>` placeholders instead.
+    """
+    for path in (
+        REQUIREMENTS_PATH,
+        LOCK_PATH,
+        PIN_DOC_PATH,
+        EVIDENCE_PATH,
+        BACKEND_PATH,
+    ):
         text = path.read_text(encoding="utf-8")
-        assert not forbidden.search(text), f"{path.name} carries credential-shaped or private content"
+        match = FORBIDDEN_PATTERNS.search(text)
+        assert match is None, (
+            f"{path.name} carries credential-shaped or private content: {match.group(0)!r}"
+        )
+
+
+def test_the_windows_home_path_pattern_really_matches() -> None:
+    """The added alternative is not a dead branch (B10-R1-04).
+
+    A `[A-Za-z]:\\\\Users\\\\` path must be caught; without this assertion the
+    extended regex could be silently mistyped and still pass every artifact.
+    """
+    assert FORBIDDEN_PATTERNS.search(r"C:\Users\someone\venv\python.exe")
+    assert FORBIDDEN_PATTERNS.search(r"d:\users\someone\x")  # Windows paths are case-insensitive
+    assert FORBIDDEN_PATTERNS.search("/Users/someone/venv")
+    assert FORBIDDEN_PATTERNS.search("/home/someone/venv")
+    assert FORBIDDEN_PATTERNS.search("<worker-venv>\\Scripts\\python.exe") is None
 
 
 def test_the_requirements_install_line_targets_a_dedicated_worker_environment() -> None:

@@ -129,6 +129,15 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 版本：请求头 `X-Protocol-Version: 1` 与消息内 `protocol_version` 必须同时为 `1`；
 不支持 → `400 version_unsupported`（internal 错误码）。
 
+**v1 内的加法字段（B10-R1-01 决策）**：v1 允许**可选**的新增字段，只要旧实现忽略它
+即可保持行为不变；这类加法**不**改变 `protocol_version`，也**不**是新版本。当前只有
+一个：`begin` 200 响应在 `action="execute"` 时携带的 `options`（§4）。它把 Job 行上
+已经 durable 的执行选项（`diarize`/`min_speakers`/`max_speakers`/`model`/`language`）
+交给 Worker，从而让 public 的 `min_speakers`/`max_speakers` 真正到达 backend——而不是
+把数字塞进 command 消息（§2 的 command 体保持最小）。旧 Worker 忽略该字段并使用自身
+配置回退；旧 Server 不发送该字段，新 Worker 同样回退。理由、兼容性与可失败回归见
+[ADR-0003](../decisions/0003-begin-options-additive-v1.md)。
+
 请求/响应体上限：普通 JSON ≤ `STT_HUB_INTERNAL_JSON_MAX_BYTES`=65536；
 `progress`/`worker/status` body ≤ 8192；inline result ≤ `STT_HUB_MAX_INLINE_RESULT_BYTES`=1048576。
 
@@ -198,7 +207,26 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 `start_request_id` 每次 begin **必须新生成**，在 `(worker_id, incarnation)` 内唯一。
 
 `begin` 200 body：`{"action": "execute"|"skip"|"reject", "attempt_id": "...", "job_state": "...",
-"command_state": "...", "source": {...}?}`。
+"command_state": "...", "source": {...}?, "options": {...}?}`。
+
+`options` 是 §3 描述的 **v1 可选加法**，仅在 `action="execute"` 时出现（`skip`/`reject`
+不携带），形状固定为：
+
+```json
+{
+  "diarize": true,
+  "min_speakers": 3,
+  "max_speakers": 3,
+  "model": "...",
+  "language": "zh"
+}
+```
+
+语义（B10-R1-01 / [ADR-0003](../decisions/0003-begin-options-additive-v1.md)）：
+每个值逐字取自 Job 行（`jobs.diarize`/`min_speakers`/`max_speakers`/`model`/`language`），
+未命名时为 `null`（诚实未知，不是 0）；Worker 用它构造 backend 请求，且**请求值优先于
+Worker 自身配置**（配置只作缺省回退）。该对象**不改变** begin 的授权/幂等/决策顺序，
+也不进入 command 消息（§2）。
 
 决策顺序（**唯一**创建/复用 attempt 的规则）：
 
@@ -370,6 +398,10 @@ Worker 行为与 ACK 结果都相同，不存在"该 ACK 却重投"的歧义。
 - Job 需要而 Worker 不支持的能力 → Server durable `failed`（permanent，
   public `unsupported_option`）并指示 ACK；**不静默降级**（例如不得因无 diarize 而
   丢掉 `diarize=true` 请求）。
+- **per-request 数值边界**（B10-R1-01）：public 的 `min_speakers`/`max_speakers` 经
+  `begin` 响应的 `options`（§3/§4）到达 Worker 的 backend 请求，并**覆盖** Worker 的
+  `STT_HUB_WHISPERX_MIN/MAX_SPEAKERS` 配置；配置只是未命名边界时的缺省回退。能力需求
+  仍由 command 的 `required_capabilities` 表达（§2），二者不互相替代。
 - 未知 `protocol_version` → `400 version_unsupported`，不消耗投递语义。
 
 ## 12. 观测与脱敏（C05/B12）

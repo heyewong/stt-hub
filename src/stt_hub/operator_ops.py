@@ -60,7 +60,7 @@ import os
 import shutil
 import sqlite3
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -394,6 +394,9 @@ class VerifyReport:
     manifest: dict[str, Any]
     files_checked: int
     bytes_checked: int
+    #: Files present under the backup directory that the manifest does not
+    #: describe (J8-R1-03). Empty for a clean artifact.
+    unexpected_files: list[str] = field(default_factory=list)
 
     def as_document(self) -> dict[str, Any]:
         return {
@@ -401,6 +404,7 @@ class VerifyReport:
             "problems": self.problems,
             "files_checked": self.files_checked,
             "bytes_checked": self.bytes_checked,
+            "unexpected_files": self.unexpected_files,
             "database_facts": self.manifest.get("database_facts"),
             "created_at": self.manifest.get("created_at"),
             "content_sha256": self.manifest.get("content_sha256"),
@@ -410,7 +414,7 @@ class VerifyReport:
 def verify(backup_dir: Path) -> VerifyReport:
     """Re-derive every fact in the manifest and report all mismatches.
 
-    Four independent checks, because they catch different failures:
+    Five independent checks, because they catch different failures:
 
     1. every recorded file exists and its size matches;
     2. every recorded file's sha256 matches the bytes on disk (a truncated or
@@ -418,7 +422,10 @@ def verify(backup_dir: Path) -> VerifyReport:
     3. the manifest's own ``content_sha256`` matches the file list it carries (a
        hand-edited manifest);
     4. the database opens, passes ``PRAGMA integrity_check``, and reproduces the
-       recorded structural facts (a valid SQLite file that is not this backup).
+       recorded structural facts (a valid SQLite file that is not this backup);
+    5. the backup directory contains **nothing the manifest does not describe**
+       (J8-R1-03). Files the manifest omits are reported as problems by default,
+       which also makes ``restore`` refuse the artifact.
     """
     backup_dir = Path(backup_dir)
     manifest = _read_manifest(backup_dir)
@@ -433,6 +440,7 @@ def verify(backup_dir: Path) -> VerifyReport:
 
     checked = 0
     bytes_checked = 0
+    described: set[str] = {MANIFEST_NAME}
     for item in files:
         if not isinstance(item, Mapping):
             problems.append("manifest contains a malformed file entry")
@@ -441,6 +449,7 @@ def verify(backup_dir: Path) -> VerifyReport:
         if not isinstance(relative, str) or not relative:
             problems.append("manifest contains a file entry with no path")
             continue
+        described.add(Path(relative).as_posix())
         candidate = backup_dir / relative
         if not candidate.is_file():
             problems.append(f"missing file: {relative}")
@@ -456,6 +465,17 @@ def verify(backup_dir: Path) -> VerifyReport:
             problems.append(f"sha256 mismatch: {relative}")
         if candidate.is_symlink():  # pragma: no cover - _relative_files excludes them
             problems.append(f"symlink in backup: {relative}")
+
+    # J8-R1-03: a backup directory the manifest does not fully describe is not
+    # byte-reproducible - an extra file may be a partially-cleaned sidecar, a
+    # stray copy, or content someone added by hand. Fail by default (rather than
+    # warn) because `restore` refuses any backup whose `verify` failed, and that
+    # is the safe direction: a silently extra file is exactly what an operator
+    # must look at before restoring over live state.
+    present = {path.as_posix() for path in _relative_files(backup_dir)}
+    unexpected = sorted(present - described)
+    for relative in unexpected:
+        problems.append(f"unexpected file in backup: {relative}")
 
     database_path = backup_dir / str(manifest.get("database") or DB_NAME)
     if not database_path.is_file():
@@ -503,6 +523,7 @@ def verify(backup_dir: Path) -> VerifyReport:
         manifest=manifest,
         files_checked=checked,
         bytes_checked=bytes_checked,
+        unexpected_files=unexpected,
     )
 
 

@@ -168,6 +168,20 @@ def _new_start_request_id() -> str:
     return "sr_" + uuid.uuid4().hex
 
 
+def _optional_request_bound(value: Any) -> int | None:
+    """A begin-response speaker bound, or ``None`` when it is absent/not usable.
+
+    The field is Server-authored, so a malformed value means an old or broken
+    peer - not attacker input. It is still never guessed at: only a genuine
+    positive integer (never a bool, never a float, never a string) becomes a
+    bound, and anything else degrades to the backend's configured fallback
+    instead of a fabricated number.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return int(value)
+
+
 async def _maybe_await(value: Any) -> Any:
     """Await ``value`` when it is awaitable, otherwise return it unchanged.
 
@@ -391,7 +405,9 @@ class WorkerHarness:
         )
         if refused is not None:
             return refused
-        return await self._execute(delivery, attempt_id, command_id, payload, source)
+        return await self._execute(
+            delivery, attempt_id, command_id, payload, source, response.body.get("options")
+        )
 
     # -- execution ---------------------------------------------------------- #
 
@@ -402,6 +418,7 @@ class WorkerHarness:
         command_id: str,
         payload: Mapping[str, Any],
         source: Mapping[str, Any] | None,
+        options: Mapping[str, Any] | None = None,
     ) -> WorkerOutcome:
         media: bytes | None = None
         if source is not None and self._source_fetcher is not None:
@@ -409,10 +426,27 @@ class WorkerHarness:
         required = tuple(
             item for item in (payload.get("required_capabilities") or []) if isinstance(item, str)
         )
+        # B10-R1-01: the Job's own options travel on the begin response (an
+        # additive v1 field), not on the command message - the broker payload
+        # stays routing metadata only (protocol-v1 section 2). An old Server
+        # omits ``options`` entirely, which is exactly "no per-request bounds":
+        # the backend then falls back to its configured default. A malformed
+        # value is treated as absent rather than guessed at.
+        job_options = options if isinstance(options, Mapping) else {}
+        # The command message is the primary source (protocol-v1 section 2); the
+        # begin response's Job-derived options fill in only what it does not
+        # carry, so the canonical Job row and the routing metadata cannot
+        # disagree in a way that changes the request.
         model = payload.get("model")
+        if not isinstance(model, str) or not model:
+            option_model = job_options.get("model")
+            model = option_model if isinstance(option_model, str) and option_model else None
         if not isinstance(model, str) or not model:
             model = (self._config.models or (self._backend.capabilities.models or ("unknown",)))[0]
         language = payload.get("language")
+        if not isinstance(language, str):
+            option_language = job_options.get("language")
+            language = option_language if isinstance(option_language, str) else None
         request = BackendRequest(
             job_id=str(payload["job_id"]),
             command_id=command_id,
@@ -422,8 +456,10 @@ class WorkerHarness:
             source=source,
             media=media,
             required_capabilities=required,
-            diarize="diarization" in required,
+            diarize="diarization" in required or job_options.get("diarize") is True,
             word_timestamps="word_timestamps" in required,
+            min_speakers=_optional_request_bound(job_options.get("min_speakers")),
+            max_speakers=_optional_request_bound(job_options.get("max_speakers")),
         )
 
         cancel_event = threading.Event()

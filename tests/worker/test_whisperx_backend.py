@@ -42,6 +42,7 @@ from stt_hub.worker.whisperx_backend import (
     WhisperXConfigError,
     classify_exception,
     installed_versions,
+    resolve_speaker_bounds,
     verify_pinned_versions,
 )
 
@@ -103,7 +104,19 @@ class StubPipeline:
     def diarization(self) -> bool:
         return self._diarization
 
-    def run(self, audio_path, *, language, diarize, word_timestamps, on_stage, on_progress, cancel):
+    def run(
+        self,
+        audio_path,
+        *,
+        language,
+        diarize,
+        word_timestamps,
+        on_stage,
+        on_progress,
+        cancel,
+        min_speakers=None,
+        max_speakers=None,
+    ):
         self.audio_paths.append(audio_path)
         self.existed_during_run.append(os.path.exists(audio_path))
         self.runs.append(
@@ -111,6 +124,8 @@ class StubPipeline:
                 "language": language,
                 "diarize": diarize,
                 "word_timestamps": word_timestamps,
+                "min_speakers": min_speakers,
+                "max_speakers": max_speakers,
             }
         )
         if cancel():
@@ -369,6 +384,84 @@ def test_speaker_is_dropped_when_diarization_was_not_requested() -> None:
         request(required_capabilities=(), diarize=False, word_timestamps=False),
     )
     assert all(segment["speaker"] is None for segment in document["segments"])
+
+
+# --------------------------------------------------------------------------- #
+# B10-R1-01: the request's own speaker bounds reach the diarizer
+# --------------------------------------------------------------------------- #
+
+
+def test_the_requests_speaker_bounds_reach_the_diarizer_and_beat_the_environment() -> None:
+    """A Job asking for exactly three speakers must run with 3/3.
+
+    Before B10-R1-01 the numbers never left the Server, so this ran with the
+    Worker's configured 1/10 and the client had no signal. The assertion is on
+    what the *pipeline* was actually handed, not on what was reported.
+    """
+    pipeline = StubPipeline(diarization=True)
+    instance, _ = backend(pipeline=pipeline, cfg=config(min_speakers=1, max_speakers=10))
+    instance.load()
+    run(
+        instance,
+        request(
+            required_capabilities=("diarization",),
+            diarize=True,
+            min_speakers=3,
+            max_speakers=3,
+        ),
+    )
+    assert pipeline.runs[0]["diarize"] is True
+    assert pipeline.runs[0]["min_speakers"] == 3
+    assert pipeline.runs[0]["max_speakers"] == 3
+
+
+def test_without_request_bounds_the_worker_configuration_is_the_fallback() -> None:
+    """An old Server (no ``options``) must behave exactly as before: the env wins."""
+    pipeline = StubPipeline(diarization=True)
+    instance, _ = backend(pipeline=pipeline, cfg=config(min_speakers=2, max_speakers=9))
+    instance.load()
+    run(instance, request(required_capabilities=("diarization",), diarize=True))
+    assert pipeline.runs[0]["min_speakers"] == 2
+    assert pipeline.runs[0]["max_speakers"] == 9
+
+
+def test_no_diarization_request_means_no_diarizer_call_and_no_bounds() -> None:
+    """``diarize=false`` never runs the diarizer, whatever the environment says."""
+    pipeline = StubPipeline(diarization=True)
+    instance, _ = backend(pipeline=pipeline, cfg=config(min_speakers=1, max_speakers=10))
+    instance.load()
+    document, _ = run(
+        instance,
+        request(
+            required_capabilities=(),
+            diarize=False,
+            word_timestamps=False,
+            min_speakers=None,
+            max_speakers=None,
+        ),
+    )
+    assert pipeline.runs[0]["diarize"] is False
+    assert all(segment["speaker"] is None for segment in document["segments"])
+
+
+def test_a_request_bound_conflicting_with_the_worker_fallback_keeps_the_request() -> None:
+    """The request wins even when one side comes from the Worker's config.
+
+    ``min_speakers=5`` with a configured ``max_speakers=3`` cannot both hold; the
+    request's bound must survive and the conflicting *fallback* is dropped rather
+    than allowed to override it (or to raise).
+    """
+    assert resolve_speaker_bounds(
+        request_min=5, request_max=None, fallback_min=1, fallback_max=3
+    ) == (5, None)
+    assert resolve_speaker_bounds(
+        request_min=None, request_max=2, fallback_min=8, fallback_max=10
+    ) == (None, 2)
+    # Both sides from the request: the Server already refused min > max, so a
+    # well-formed pair passes through untouched.
+    assert resolve_speaker_bounds(
+        request_min=4, request_max=4, fallback_min=8, fallback_max=10
+    ) == (4, 4)
 
 
 def test_progress_is_only_forwarded_when_the_pipeline_reports_it() -> None:

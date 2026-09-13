@@ -155,12 +155,17 @@ class FakeInternal:
         begin_action: str = "execute",
         begin_source: Any = _UNSET,
         source_grant: Mapping[str, Any] | None = None,
+        begin_options: Any = _UNSET,
     ) -> None:
         self.attempt_id = attempt_id
         self.begin_action = begin_action
         self.begin_source: Mapping[str, Any] | None = (
             future_grant() if begin_source is _UNSET else begin_source
         )
+        #: Sentinel by default: an **old** Server's begin body carries no
+        #: ``options`` at all, which is exactly the compatibility case the
+        #: B10-R1-01 regression has to keep passing.
+        self.begin_options = begin_options
         self.source_grant: Mapping[str, Any] = source_grant or future_grant(token="refreshed-grant")
         self.responses: dict[str, list[InternalResponse]] = {}
         self.transport_errors: dict[str, int] = {}
@@ -191,16 +196,16 @@ class FakeInternal:
         scripted = self._next("begin")
         if scripted is not None:
             return scripted
-        return InternalResponse(
-            200,
-            {
-                "action": self.begin_action,
-                "attempt_id": self.attempt_id if self.begin_action == "execute" else None,
-                "job_state": "queued",
-                "command_state": "sent",
-                "source": self.begin_source,
-            },
-        )
+        body: dict[str, Any] = {
+            "action": self.begin_action,
+            "attempt_id": self.attempt_id if self.begin_action == "execute" else None,
+            "job_state": "queued",
+            "command_state": "sent",
+            "source": self.begin_source,
+        }
+        if self.begin_options is not _UNSET:
+            body["options"] = self.begin_options
+        return InternalResponse(200, body)
 
     async def source(self, attempt_id: str) -> InternalResponse:
         self.calls.append(("source", {"attempt_id": attempt_id}))

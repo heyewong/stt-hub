@@ -114,7 +114,7 @@ WHISPERX_BACKEND_NAME = "whisperx"
 #:
 #: **Provenance (B10, 2026-09-14)**: these are the versions measured by
 #: ``pip freeze`` in the verified GPU environment on the single 4070 host
-#: (``<dev-user-windows>\whisperx-env``), which is the stack this Worker really ran
+#: (``<worker-venv>``), which is the stack this Worker really ran
 #: on. They replace the J6 *declared* pin (``whisperx==3.8.6`` /
 #: ``pyannote-audio==4.0.0`` / ``torch==2.8.0`` / ``faster-whisper==1.2.0`` /
 #: ``ctranslate2==4.5.0`` / ``nltk==3.9.1``), which was never installed anywhere
@@ -230,14 +230,14 @@ ENV_ALIGNMENT_MODELS = "STT_HUB_WHISPERX_ALIGNMENT_MODELS"
 ENV_ALIGNMENT_ENABLED = "STT_HUB_WHISPERX_ALIGNMENT_ENABLED"
 ENV_DIARIZATION_ENABLED = "STT_HUB_WHISPERX_DIARIZATION_ENABLED"
 ENV_DIARIZATION_MODEL = "STT_HUB_WHISPERX_DIARIZATION_MODEL"
-#: Speaker-count bounds handed to the diarization pipeline. They are **Worker**
-#: configuration, not per-request options: protocol-v1 section 2's command body
-#: carries ``required_capabilities`` (which is how ``diarize``/``min_speakers``/
-#: ``max_speakers`` on the public API turn into a capability requirement) but no
-#: numeric speaker bounds, so a request's own numbers cannot reach the backend.
-#: The Worker therefore runs every diarization with the bounds configured here;
-#: the limitation is recorded in ``docs/program/whisperx-pin.md`` rather than
-#: hidden by inventing a wire field.
+#: Speaker-count bounds handed to the diarization pipeline. These are the
+#: **Worker default**, not the only source: since B10-R1-01 a Job's own
+#: ``min_speakers``/``max_speakers`` reach this adapter on the internal ``begin``
+#: response's additive ``options`` field (protocol-v1 section 3), are carried on
+#: ``BackendRequest``, and take precedence over these values. The environment
+#: stays the fallback for a Job that names no bound (and for an old Server that
+#: sends no ``options`` at all), so a request can never be silently widened or
+#: narrowed by the Worker's own configuration.
 ENV_MIN_SPEAKERS = "STT_HUB_WHISPERX_MIN_SPEAKERS"
 ENV_MAX_SPEAKERS = "STT_HUB_WHISPERX_MAX_SPEAKERS"
 ENV_LANGUAGE = "STT_HUB_WHISPERX_LANGUAGE"
@@ -687,6 +687,8 @@ class WhisperXPipeline(Protocol):
         on_stage: Callable[[str], None],
         on_progress: Callable[[float], None],
         cancel: Callable[[], bool],
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
     ) -> PipelineOutput: ...
 
     def gpu_observation(self) -> Mapping[str, int | None]: ...
@@ -767,6 +769,38 @@ def _cache_keyword(func: Callable[..., Any], candidates: tuple[str, ...]) -> str
         if candidate in parameters:
             return candidate
     return None
+
+
+def resolve_speaker_bounds(
+    *,
+    request_min: int | None,
+    request_max: int | None,
+    fallback_min: int | None,
+    fallback_max: int | None,
+) -> tuple[int | None, int | None]:
+    """The bounds one diarization run actually uses (B10-R1-01).
+
+    The **request wins per field**; the Worker's configured values only fill a
+    field the Job left unset. That ordering is the whole point of the fix: a Job
+    that asks for exactly three speakers must not be silently widened to the
+    Worker's configured maximum, and a Job that names no bound must still get the
+    Worker's operational default.
+
+    A contradiction can only arise *between* the two sources (the Server already
+    refuses a request whose own ``min > max``). When the request pins one side
+    and the Worker's fallback on the other side conflicts with it, the fallback
+    is dropped rather than allowed to override the request or to raise: dropping
+    an upper (or lower) bound leaves pyannote's own free inference, which is the
+    honest "the request won" outcome instead of a fabricated value.
+    """
+    resolved_min = fallback_min if request_min is None else request_min
+    resolved_max = fallback_max if request_max is None else request_max
+    if resolved_min is not None and resolved_max is not None and resolved_min > resolved_max:
+        if request_min is not None and request_max is None:
+            resolved_max = None
+        elif request_max is not None and request_min is None:
+            resolved_min = None
+    return resolved_min, resolved_max
 
 
 class _PinnedWhisperXPipeline:
@@ -866,6 +900,8 @@ class _PinnedWhisperXPipeline:
         on_stage: Callable[[str], None],
         on_progress: Callable[[float], None],
         cancel: Callable[[], bool],
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
     ) -> PipelineOutput:
         if cancel():
             raise BackendCancelled()
@@ -902,8 +938,8 @@ class _PinnedWhisperXPipeline:
             on_stage(STAGE_DIARIZING)
             speaker_turns = self._diarize(
                 audio,
-                min_speakers=self._config.min_speakers,
-                max_speakers=self._config.max_speakers,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
             )
             labelled = self._whisperx.assign_word_speakers(
                 speaker_turns, {"segments": segments, "language": detected}
@@ -1208,6 +1244,17 @@ class WhisperXBackend:
             self._stage = STAGE_ERROR
             raise classify_exception(exc) from exc
         try:
+            # B10-R1-01: the Job's own bounds win; the Worker's configuration is
+            # the fallback for a bound the Job did not name (and for an old
+            # Server that sends no ``options`` at all). The resolution lives here,
+            # next to ``self._config``, so the pipeline seam receives the numbers
+            # that will really be used.
+            effective_min, effective_max = resolve_speaker_bounds(
+                request_min=request.min_speakers,
+                request_max=request.max_speakers,
+                fallback_min=self._config.min_speakers,
+                fallback_max=self._config.max_speakers,
+            )
             output = pipeline.run(
                 audio_path,
                 language=request.language,
@@ -1215,6 +1262,8 @@ class WhisperXBackend:
                 word_timestamps=bool(
                     request.word_timestamps or "word_timestamps" in request.required_capabilities
                 ),
+                min_speakers=effective_min,
+                max_speakers=effective_max,
                 on_stage=self._note_stage,
                 on_progress=progress,
                 cancel=cancel,

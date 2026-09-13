@@ -54,6 +54,7 @@ import json
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -581,12 +582,26 @@ def build_snapshot(
             for row in jobs
         ]
         document["next_cursor"] = next_cursor
-        legacy_rows = _safe(
-            lambda: database.list_legacy_jobs(limit=limit)[0], fallback=[]
+        legacy_rows, legacy_next_cursor = _safe(
+            lambda: database.list_legacy_jobs(limit=limit), fallback=([], None)
         )
-        document["legacy_nonterminal"] = _legacy_nonterminal_lanes(
+        legacy_lanes = _legacy_nonterminal_lanes(
             database, legacy_rows, now=now, stale_seconds=stale_seconds
         )
+        document["legacy_nonterminal"] = legacy_lanes
+        # J7-R1-02: the isolated list is bounded by the page limit, while the
+        # count card reports the true total. Saying only the count invited the
+        # reader to assume the list was the whole set, so the truncation is now
+        # explicit: the document carries the total and a boolean, and the page
+        # renders "showing N of M". The legacy cursor is exposed too, even though
+        # this panel has no second cursor parameter to follow it with.
+        legacy_total = (document.get("planes") or {}).get("legacy_nonterminal")
+        document["legacy_nonterminal_total"] = legacy_total
+        document["legacy_nonterminal_shown"] = len(legacy_lanes)
+        document["legacy_nonterminal_truncated"] = (
+            isinstance(legacy_total, int) and len(legacy_lanes) < legacy_total
+        )
+        document["legacy_nonterminal_next_cursor"] = legacy_next_cursor
     return document
 
 
@@ -1183,6 +1198,18 @@ def render_panel(
         + "</p>"
     )
     body.append(_jobs_table(legacy_jobs, empty="no legacy non-terminal jobs"))
+    if document.get("legacy_nonterminal_truncated"):
+        # J7-R1-02: never let a bounded list read as the whole set. The count
+        # card above already has the true total; this says it in the list.
+        body.append(
+            "<p class='stale'>showing "
+            + html.escape(str(document.get("legacy_nonterminal_shown")))
+            + " of "
+            + html.escape(str(document.get("legacy_nonterminal_total")))
+            + " legacy non-terminal jobs (page size "
+            + html.escape(str(int(limit)))
+            + "); the list is truncated</p>"
+        )
 
     # -- jobs ---------------------------------------------------------------- #
     body.append("<h2>jobs</h2>")
@@ -1196,14 +1223,20 @@ def render_panel(
     )
     body.append(_jobs_table(document.get("jobs") or [], empty="no jobs"))
     if document.get("next_cursor"):
-        body.append(
-            "<p><a href='"
-            + html.escape(
-                f"{OPERATOR_BASE}?limit={int(limit)}&amp;cursor={document['next_cursor']}"
-                + (f"&amp;status={html.escape(status)}" if status else "")
-            )
-            + "'>next page</a></p>"
-        )
+        # J7-R1-01: build the query from raw values, then escape the whole href
+        # exactly once. The old code wrote `&amp;` into the string and ran it
+        # through `html.escape` again, producing `&amp;amp;`: a browser decoded
+        # that to a parameter literally named `amp;cursor`, so `cursor` was lost
+        # and "next page" re-served page 1. The JSON mirror was unaffected, which
+        # is why the pagination test (JSON path) never caught it.
+        parameters: dict[str, str] = {
+            "limit": str(int(limit)),
+            "cursor": str(document["next_cursor"]),
+        }
+        if status:
+            parameters["status"] = status
+        href = f"{OPERATOR_BASE}?{urlencode(parameters)}"
+        body.append("<p><a href='" + html.escape(href, quote=True) + "'>next page</a></p>")
     if status:
         body.append(f"<p><a href='{OPERATOR_BASE}'>clear filter</a></p>")
 

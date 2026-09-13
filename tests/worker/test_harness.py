@@ -638,6 +638,94 @@ def test_recover_queries_the_durable_command_state() -> None:
 # --------------------------------------------------------------------------- #
 
 
+def test_begin_options_reach_the_backend_request_intact() -> None:
+    """B10-R1-01: the Job's own speaker bounds survive begin -> BackendRequest.
+
+    The public API always accepted ``min_speakers``/``max_speakers``; before this
+    fix the numbers never reached the backend, so the client was silently
+    ignored. The bounds now travel on the begin response's additive ``options``
+    object (the broker command body stays routing metadata only) and the backend
+    request carries exactly the numbers the Job named.
+    """
+    recorded: list[BackendRequest] = []
+    backend = RecordingBackend(SyntheticBackend(diarization=True), on_call=recorded.append)
+    internal = FakeInternal(
+        begin_options={
+            "diarize": True,
+            "min_speakers": 3,
+            "max_speakers": 3,
+            "model": "synthetic-v1",
+            "language": "zh",
+        }
+    )
+    delivery = FakeDelivery(
+        command_id=COMMAND_ID,
+        payload=command_payload(required_capabilities=["diarization"]),
+    )
+    harness, _, _, _ = build(internal=internal, backend=backend, deliveries=[delivery])
+
+    assert run(harness.run_once()).action == ACKED
+    assert len(recorded) == 1
+    assert recorded[0].min_speakers == 3
+    assert recorded[0].max_speakers == 3
+    assert recorded[0].diarize is True
+
+
+def test_a_begin_response_without_options_keeps_the_pre_fix_behaviour() -> None:
+    """An old Server omits ``options``; the Worker must behave exactly as before.
+
+    This is the backward-compatibility half of the additive field: no bounds, and
+    diarization still derived from the command's capability requirement.
+    """
+    recorded: list[BackendRequest] = []
+    backend = RecordingBackend(SyntheticBackend(diarization=True), on_call=recorded.append)
+    internal = FakeInternal()  # no options: an old Server
+    delivery = FakeDelivery(
+        command_id=COMMAND_ID,
+        payload=command_payload(required_capabilities=["diarization"]),
+    )
+    harness, _, _, _ = build(internal=internal, backend=backend, deliveries=[delivery])
+
+    assert run(harness.run_once()).action == ACKED
+    assert recorded[0].min_speakers is None
+    assert recorded[0].max_speakers is None
+    assert recorded[0].diarize is True
+
+
+def test_a_job_that_asked_for_no_diarization_carries_no_speaker_bounds() -> None:
+    """``diarize=false`` with no bounds: no capability, no numbers, no speakers."""
+    recorded: list[BackendRequest] = []
+    backend = RecordingBackend(SyntheticBackend(diarization=True), on_call=recorded.append)
+    internal = FakeInternal(
+        begin_options={"diarize": False, "min_speakers": None, "max_speakers": None}
+    )
+    delivery = FakeDelivery(command_id=COMMAND_ID, payload=command_payload())
+    harness, _, _, _ = build(internal=internal, backend=backend, deliveries=[delivery])
+
+    assert run(harness.run_once()).action == ACKED
+    assert recorded[0].diarize is False
+    assert recorded[0].min_speakers is None
+    assert recorded[0].max_speakers is None
+
+
+def test_malformed_begin_options_degrade_to_the_worker_fallback() -> None:
+    """A non-integer bound is treated as absent, never coerced or invented."""
+    recorded: list[BackendRequest] = []
+    backend = RecordingBackend(SyntheticBackend(diarization=True), on_call=recorded.append)
+    internal = FakeInternal(
+        begin_options={"diarize": True, "min_speakers": "3", "max_speakers": True}
+    )
+    delivery = FakeDelivery(
+        command_id=COMMAND_ID,
+        payload=command_payload(required_capabilities=["diarization"]),
+    )
+    harness, _, _, _ = build(internal=internal, backend=backend, deliveries=[delivery])
+
+    assert run(harness.run_once()).action == ACKED
+    assert recorded[0].min_speakers is None
+    assert recorded[0].max_speakers is None
+
+
 def test_the_committed_document_is_the_canonical_shape_with_no_fabricated_timing() -> None:
     recorded: list[BackendRequest] = []
     backend = RecordingBackend(SyntheticBackend(diarization=True), on_call=recorded.append)

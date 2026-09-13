@@ -243,6 +243,67 @@ def test_hand_edited_manifest_is_detected(tmp_path: Path) -> None:
     assert any("content_sha256" in problem for problem in report.problems)
 
 
+def test_extra_files_in_the_backup_directory_are_detected(tmp_path: Path) -> None:
+    """J8-R1-03: the manifest must describe the *whole* directory.
+
+    The independent review planted two files the manifest did not list - one at
+    the backup root and one inside ``storage/`` - and the old ``verify`` still
+    returned ``ok=True`` with no problems, because it only walked manifest
+    entries. An artifact with undescribed bytes is not byte-reproducible, so this
+    now fails by default (and therefore blocks ``restore``, which refuses a
+    backup that does not verify).
+    """
+    db_path = tmp_path / "facade.sqlite3"
+    storage = tmp_path / "storage"
+    seeded_db(db_path)
+    write_storage(storage)
+    backup_dir = tmp_path / "b1"
+    backup(db_path=db_path, storage_root=storage, out_dir=backup_dir)
+    assert verify(backup_dir).ok is True
+
+    (backup_dir / "extra-root.bin").write_bytes(b"not-described")
+    (backup_dir / "storage" / "inputs" / "extra-input.bin").write_bytes(b"also-not-described")
+
+    report = verify(backup_dir)
+    assert report.ok is False
+    assert sorted(report.unexpected_files) == [
+        "extra-root.bin",
+        "storage/inputs/extra-input.bin",
+    ]
+    assert any(
+        problem == "unexpected file in backup: extra-root.bin" for problem in report.problems
+    )
+    assert any(
+        problem == "unexpected file in backup: storage/inputs/extra-input.bin"
+        for problem in report.problems
+    )
+    # The described files are still checked: an extra file does not mask damage.
+    assert report.files_checked == len(report.manifest["files"])
+    assert report.as_document()["unexpected_files"] == report.unexpected_files
+
+    # And the restore gate follows: a backup with undescribed bytes is refused.
+    with pytest.raises(BackupError) as caught:
+        restore(
+            backup_dir=backup_dir,
+            db_path=tmp_path / "restored" / "facade.sqlite3",
+            storage_root=tmp_path / "restored" / "storage",
+        )
+    assert "does not verify" in str(caught.value)
+
+
+def test_a_clean_backup_reports_no_unexpected_files(tmp_path: Path) -> None:
+    db_path = tmp_path / "facade.sqlite3"
+    storage = tmp_path / "storage"
+    seeded_db(db_path)
+    write_storage(storage)
+    backup_dir = tmp_path / "b1"
+    manifest = backup(db_path=db_path, storage_root=storage, out_dir=backup_dir)
+    report = verify(backup_dir)
+    assert report.ok is True, report.problems
+    assert report.unexpected_files == []
+    assert report.files_checked == manifest["files_total"]
+
+
 def test_restore_refuses_to_overwrite_without_the_flag(tmp_path: Path) -> None:
     db_path = tmp_path / "facade.sqlite3"
     storage = tmp_path / "storage"

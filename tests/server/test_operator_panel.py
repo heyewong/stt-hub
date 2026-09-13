@@ -24,8 +24,10 @@ text is printed by an assertion.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -792,3 +794,98 @@ def test_pagination_never_repeats_a_job(client: TestClient, settings: Settings) 
         if not cursor:
             break
     assert len(seen) == len(set(seen)) == 5
+
+
+def test_the_html_next_page_link_actually_pages(client: TestClient, settings: Settings) -> None:
+    """J7-R1-01: follow the *rendered* href, not the JSON cursor.
+
+    The HTML link was written with `&amp;` and then escaped again, so a browser
+    decoded it to a parameter named `amp;cursor`, the real `cursor` was lost, and
+    "next page" re-served page 1. The JSON mirror was fine, so only a test that
+    parses and follows the rendered link can catch it.
+    """
+    job_ids = [f"tr_{index:032d}" for index in range(3)]
+    for job_id in job_ids:
+        plant_legacy_job(settings, job_id=job_id, status="completed", progress=1.0)
+
+    first = client.get(f"{OPERATOR_BASE}?limit=1", headers=operator_headers())
+    assert first.status_code == 200
+    match = re.search(r"<a href='([^']+)'>next page</a>", first.text)
+    assert match is not None, first.text
+    href = match.group(1)
+    # The raw attribute may contain `&amp;` exactly once (that is correct HTML),
+    # but never the double-escaped `&amp;amp;` that broke the cursor.
+    assert "&amp;amp;" not in href
+    decoded = html.unescape(href)
+    assert "amp;cursor" not in decoded
+    assert re.search(r"[?&]cursor=", decoded)
+    assert "limit=1" in decoded
+
+    second = client.get(decoded, headers=operator_headers())
+    assert second.status_code == 200
+    first_ids = set(re.findall(r"href='/operator/jobs/(tr_[0-9a-f]{32})'", first.text))
+    second_ids = set(re.findall(r"href='/operator/jobs/(tr_[0-9a-f]{32})'", second.text))
+    assert first_ids and second_ids
+    assert first_ids != second_ids, (first_ids, second_ids)
+
+
+def test_the_html_next_page_link_stays_correct_with_a_status_filter(
+    client: TestClient, settings: Settings
+) -> None:
+    """The same link builder is used with a filter; the filter must survive too."""
+    for index in range(3):
+        plant_legacy_job(
+            settings, job_id=f"tr_{index:032d}", status="completed", progress=1.0
+        )
+    response = client.get(
+        f"{OPERATOR_BASE}?limit=1&status=completed", headers=operator_headers()
+    )
+    match = re.search(r"<a href='([^']+)'>next page</a>", response.text)
+    assert match is not None, response.text
+    decoded = html.unescape(match.group(1))
+    assert "&amp;amp;" not in match.group(1)
+    assert "status=completed" in decoded
+    followed = client.get(decoded, headers=operator_headers())
+    assert followed.status_code == 200
+    assert "filter: status=completed" in followed.text
+
+
+def test_a_truncated_legacy_list_says_so_in_the_json_and_the_page(
+    client: TestClient, settings: Settings
+) -> None:
+    """J7-R1-02: the bounded list must not read as the whole set.
+
+    Three old non-terminal Jobs, a page limit of one: the count card was always
+    right, but the list silently showed one row with no hint that two more
+    existed. The document now carries the total and the truncation flag, and the
+    page renders it.
+    """
+    for index in range(3):
+        plant_legacy_job(
+            settings, job_id=f"tr_{index:032d}", status="processing", progress=0.1
+        )
+    document = client.get(
+        f"{OPERATOR_JSON_BASE}?limit=1", headers=operator_headers()
+    ).json()
+    assert document["planes"]["legacy_nonterminal"] == 3
+    assert document["legacy_nonterminal_shown"] == 1
+    assert document["legacy_nonterminal_total"] == 3
+    assert document["legacy_nonterminal_truncated"] is True
+    assert len(document["legacy_nonterminal"]) == 1
+    assert document["legacy_nonterminal_next_cursor"]
+
+    page = client.get(f"{OPERATOR_BASE}?limit=1", headers=operator_headers()).text
+    assert "showing 1 of 3 legacy non-terminal jobs" in page
+    assert "truncated" in page
+
+
+def test_a_complete_legacy_list_carries_no_truncation_note(
+    client: TestClient, settings: Settings
+) -> None:
+    plant_legacy_job(settings, job_id="tr_" + "6" * 32, status="processing")
+    document = client.get(OPERATOR_JSON_BASE, headers=operator_headers()).json()
+    assert document["legacy_nonterminal_shown"] == 1
+    assert document["legacy_nonterminal_total"] == 1
+    assert document["legacy_nonterminal_truncated"] is False
+    page = client.get(OPERATOR_BASE, headers=operator_headers()).text
+    assert "truncated" not in page

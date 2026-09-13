@@ -106,6 +106,10 @@ def provision(
     *,
     required_capabilities: list[str] | None = None,
     source_locator: str = '{"kind": "file", "key": "inputs/placeholder.bin"}',
+    diarize: bool = False,
+    min_speakers: int | None = None,
+    max_speakers: int | None = None,
+    language: str | None = None,
 ) -> tuple[str, str, bytes]:
     """Create a command, move the Job to ``submitting`` and return its payload.
 
@@ -134,6 +138,10 @@ def provision(
         job_id=job_id,
         command_id=command_id,
         size_bytes=2048,
+        diarize=diarize,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+        language=language,
     )
     database.set_status(job_id, "submitting")
     return command_id, job_id, payload.encode("utf-8")
@@ -342,6 +350,48 @@ def test_a_published_command_is_executed_and_completed_end_to_end(
     # stored document has no fabricated offset at all.
     assert all(segment.get("start") is None for segment in document["segments"])
     assert asyncio.run(consumer_state(config)).get("num_pending") == 0
+
+
+def test_the_jobs_speaker_bounds_reach_the_backend_end_to_end(
+    nats_broker: NatsBroker, start_server: Any, local_db: Database
+) -> None:
+    """B10-R1-01 across the real HTTP + broker boundary.
+
+    A Job that asked for exactly three speakers is published on the real broker;
+    the real Worker harness authenticates against the real Server, gets the
+    numeric bounds on the begin response's additive ``options`` object, and hands
+    them to the backend. Before the fix the numbers stopped at the Server and the
+    backend saw only the command's ``required_capabilities``.
+    """
+    command_id, job_id, payload = provision(
+        local_db,
+        required_capabilities=["diarization"],
+        diarize=True,
+        min_speakers=3,
+        max_speakers=3,
+        language="zh",
+    )
+    config = stream_config(nats_broker)
+    server = start_server()
+    recorded: list[Any] = []
+
+    async def scenario() -> Any:
+        await publish(config, command_id, payload)
+        backend = RecordingBackend(SyntheticBackend(diarization=True), on_call=recorded.append)
+        async with WorkerSession(
+            config=worker_config(server, nats_broker), stream=config, backend=backend
+        ) as session:
+            return await session.handle()
+
+    outcome = asyncio.run(scenario())
+
+    assert outcome.action == ACKED, outcome
+    assert len(recorded) == 1
+    assert recorded[0].min_speakers == 3
+    assert recorded[0].max_speakers == 3
+    assert recorded[0].diarize is True
+    assert recorded[0].language == "zh"
+    assert local_db.get_job(job_id)["status"] == "completed"
 
 
 def test_the_worker_status_heartbeat_lands_in_worker_observations(

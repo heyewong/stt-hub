@@ -204,11 +204,19 @@ services:
       STT_HUB_INPUT_RETENTION_DAYS: "7"
       STT_HUB_RESULT_RETENTION_DAYS: "30"
       STT_HUB_CLEANUP_INTERVAL_SECONDS: "900"
-      # 0 = no ceiling. The Alpha deployment runs without a high-water mark
-      # first (the J8 resource observation measures how fast storage actually
-      # grows); the runbook records how to set a real ceiling.
-      STT_HUB_STORAGE_HIGH_WATER_BYTES: "0"
-      STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES: "0"
+      # Storage high-water mark, compared against the Server's own storage
+      # directory (inputs + results + spool). Above it, *new* intake answers
+      # `507 storage_full`; reads, in-flight Jobs and the retention cleaner keep
+      # working and nothing is deleted. `0` = no ceiling.
+      #
+      # The default here is deliberately "no ceiling" so a hand-run `compose
+      # config` renders without the env file, but the deployment sets the real
+      # value in `compose.env` (see `compose.env.example` and runbook section 10
+      # for the measured derivation: 20 GiB, <8% of the 256 GiB free on the
+      # shared `/volume1`). Keeping the substitution means the ceiling can be
+      # changed on the NAS without editing this tracked file.
+      STT_HUB_STORAGE_HIGH_WATER_BYTES: ${STT_HUB_STORAGE_HIGH_WATER_BYTES:-0}
+      STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES: ${STT_HUB_STORAGE_HIGH_WATER_FLOOR_BYTES:-0}
 
       # -- read-only operator panel ---------------------------------------- #
       # The operator credential is configured (so `/operator` answers 200

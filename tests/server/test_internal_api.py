@@ -97,6 +97,10 @@ def accept_command(
     source_locator_json: str | None = None,
     status: str | None = None,
     source_type: str = "upload",
+    diarize: bool = False,
+    min_speakers: int | None = None,
+    max_speakers: int | None = None,
+    language: str | None = None,
 ) -> tuple[str, str]:
     """Create one canonical command + Job through the J2 store."""
     command_id = es.new_command_id()
@@ -120,6 +124,10 @@ def accept_command(
         job_id=job_id,
         command_id=command_id,
         size_bytes=1024,
+        diarize=diarize,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+        language=language,
     )
     if status is not None:
         app.state.database.set_status(job_id, status)
@@ -331,6 +339,94 @@ def test_begin_execute_authorizes_exactly_one_attempt(client: TestClient, app: A
     assert len(attempts) == 1
     assert attempts[0]["state"] == "active"
     assert attempts[0]["broker_delivery_count"] == 1
+
+
+def test_begin_options_carry_the_public_speaker_bounds_to_the_worker(
+    client: TestClient, app: Any
+) -> None:
+    """B10-R1-01: a public request's numbers survive to the begin response.
+
+    The end-to-end shape of the defect: the public API accepted
+    ``min_speakers``/``max_speakers`` (and required the diarization capability),
+    but nothing carried the numbers past the Server, so the Worker ran with its
+    own 1/10 and the client saw no signal. This test drives the **public** create
+    and then the internal begin, so the values asserted here are the ones the
+    Worker would forward into ``BackendRequest``.
+    """
+    created = client.post(
+        "/v1/transcriptions",
+        files={"file": ("placeholder.wav", b"RIFFplaceholder", "audio/wav")},
+        data={"diarize": "true", "min_speakers": "3", "max_speakers": "3", "language": "zh"},
+        headers=client_headers(),
+    )
+    assert created.status_code == 202, created.text
+    job_id = created.json()["id"]
+    assert created.json()["min_speakers"] == 3
+    assert created.json()["max_speakers"] == 3
+    command_id = app.state.database.connection.execute(
+        "SELECT id FROM execution_commands WHERE job_id=?", (job_id,)
+    ).fetchone()["id"]
+
+    response = do_begin(client, begin_body(command_id, job_id))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["action"] == "execute"
+    assert set(body["options"]) == {
+        "diarize",
+        "min_speakers",
+        "max_speakers",
+        "model",
+        "language",
+    }
+    assert body["options"]["diarize"] is True
+    assert body["options"]["min_speakers"] == 3
+    assert body["options"]["max_speakers"] == 3
+    assert body["options"]["language"] == "zh"
+    assert body["options"]["model"]
+    # The command body itself stays minimal (protocol-v1 section 2): no numbers
+    # were smuggled into the broker message.
+    payload = json.loads(
+        app.state.database.connection.execute(
+            "SELECT payload_json FROM outbox WHERE job_id=?", (job_id,)
+        ).fetchone()["payload_json"]
+    )
+    assert "min_speakers" not in payload and "max_speakers" not in payload
+    assert payload["protocol_version"] == ia.PROTOCOL_VERSION == "1"
+
+
+def test_begin_options_are_null_when_the_job_named_no_bounds(
+    client: TestClient, app: Any
+) -> None:
+    """The field is always present on ``execute``, with an honest ``null``.
+
+    A missing bound is a fact ("the Job named none"), not an error, and it is the
+    Worker - not the Server - that resolves it against its own fallback.
+    """
+    command_id, job_id = accept_command(app)
+    body = do_begin(client, begin_body(command_id, job_id)).json()
+    assert body["options"]["diarize"] is False
+    assert body["options"]["min_speakers"] is None
+    assert body["options"]["max_speakers"] is None
+
+
+def test_begin_options_do_not_bump_the_protocol_version(client: TestClient, app: Any) -> None:
+    """The additive field is v1: an unsupported version is still refused.
+
+    The fix must not become "protocol v2 by accident". The version negotiation is
+    exactly what it was, and the option object only ever appears on a v1 begin.
+    """
+    command_id, job_id = accept_command(app, required_capabilities=["diarization"], diarize=True)
+    refused = client.post(
+        f"{BASE}/attempts/begin",
+        json=begin_body(command_id, job_id, protocol_version="2"),
+        headers=worker_headers(**{ia.PROTOCOL_VERSION_HEADER: "2"}),
+    )
+    assert refused.status_code == 400
+    assert refused.json()["error"]["code"] == "version_unsupported"
+    assert "options" not in refused.json()
+    accepted = do_begin(client, begin_body(command_id, job_id))
+    assert accepted.status_code == 200
+    assert accepted.json()["options"]["diarize"] is True
 
 
 def test_begin_replay_with_the_same_start_request_id_returns_the_same_attempt(
