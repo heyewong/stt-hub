@@ -81,7 +81,7 @@ result/artifact schema、source types、cursor/limit、以及全部请求选项�
 | `error` | `{code, message, retryable}` 或 null | keep | C01 error envelope 子集 | 保留；code 限 14 个错误码，message 继续为安全摘要（C05/B12） |
 | `created_at`/`updated_at` | ISO 时间戳 | keep | C01 | 保留 |
 | `started_at`/`completed_at`/`cancelled_at` | ISO 时间戳或 null | keep | C01；PRD §3 取消语义 | 保留；`cancelled_at` 幂等返回原值 |
-| 运行时长 | 客户端自算 | keep | PRD §7 面板按 age 展示 | 不改字段；新内部观测提供真实阶段/age（J7 面板消费） |
+| 运行时长 / age（**非 Job 文档字段**，面板派生量） | 客户端自算 | keep（说明行，非字段映射） | PRD §7 面板按 age 展示 | 不改字段；`_job_view` 无此键；新内部观测提供真实阶段/age（J7 面板消费） |
 | `upstream_phase`/`reconcile_after`/`last_observed_at`/`upstream_status_json` | 内部列，**不在响应中** | out-of-scope | 快照 §6；C05 | 继续不外露；列处置见 §6.4 |
 
 ## 4. 状态与转移
@@ -99,7 +99,8 @@ result/artifact schema、source types、cursor/limit、以及全部请求选项�
 | `processing → completed/failed/cancelled` | 合法 | keep | C01 | 保留 |
 | 终态无出边 | `completed`/`failed`/`cancelled` 无目标 | keep | C01 不可逆终态；C05 迟到不覆盖 | 保留；`jobs_idem`/终态保护继续由 store 强制 |
 | broker 重投递 | 旧实现无此概念 | keep | PRD §3「重投递不回退公共 processing」 | 新 attempt 不改变已前进的 public 状态；attempt 状态只存在于 internal |
-| internal `command_state`/`attempt_state`（`active`/`superseded`/`done`/`exhausted`） | 无 | out-of-scope | 协议 §4/§5 | **不**映射为公共状态；不得作为 `status` 取值 |
+| internal `command_state`（`pending`/`sent`/`satisfied`/`failed`/`cancelled`/`exhausted`） | 无 | out-of-scope | 协议 §2/§4/§5 | **不**映射为公共状态；不得作为 `status` 取值 |
+| internal `attempt_state`（`active`/`superseded`/`done`/`failed`） | 无 | out-of-scope | 协议 §4/§5；schema-design §3.2 CHECK 词表 | **不**映射为公共状态；注意 `exhausted` 是 **command** 状态，**不是** attempt 状态 |
 
 ## 5. 取消语义
 
@@ -131,17 +132,24 @@ result/artifact schema、source types、cursor/limit、以及全部请求选项�
 
 | 项目 | 当前实测形状 | 处置 | 理由 | J5 实现动作 |
 | --- | --- | --- | --- | --- |
-| 存储 | `jobs.progress REAL NOT NULL DEFAULT 0` | keep-semantics-change | J0 §9.6；协议 §12「未报告即未知」 | 新链路**不**依赖 `NOT NULL DEFAULT 0` 表达未知（新列/新表表达 unknown，旧列保持不改旧 migration） |
+| 存储（历史 facade Job） | `jobs.progress REAL NOT NULL DEFAULT 0` | keep-semantics-change | J0 §9.6；协议 §12「未报告即未知」 | 历史 Job 的 `progress` 仍读 `jobs.progress`（历史只读值，不改旧 migration） |
+| 存储（新链路 Job） | — | keep-semantics-change | PRD §3「不伪造百分比」 | 新链路 Job 的 public `progress` **不**读 `jobs.progress`（该列 `NOT NULL DEFAULT 0`，对新 Job 恒为默认 `0`，无法表达 unknown），改读 `attempts.reported_progress`（可空，`NULL`=unknown；schema-design §3.2） |
+| **读路径（必须显式实现）** | 当前 `_job_view` 只读 Job 行 | keep-semantics-change | J1-R1-01：不给出来源则新 Job 恒 `0.0`，§11.3 断言必失败 | store 读取时按**行级 plane** 选择来源：新链路 Job（有 `execution_commands` 行）→ 当前/最近 attempt 的 `reported_progress`（无观测 → `None`）；历史 Job → `jobs.progress`。`_job_view` 渲染该解析后的值，**不再** `or 0.0` |
 | 公共视图 | `float(row.get("progress") or 0.0)` | keep-semantics-change | **PRD §3「没有真实阶段进度时不伪造百分比」**；J0 §9.6 | 未报告 → 响应 `progress: null`；真实 `0.0` → `0.0`；两者必须可区分 |
-| unknown 的 public 表示 | 当前不可区分 | 定案：**`null`**（不省略字段） | 省略会与「字段被移除」混淆并破坏 OpenAPI required/optional 稳定性；`null` 是 PRD 已认可的「未知」编码（同 segment timing 诚实标记，C04） | `_job_view` 用 `row.get("progress")` 原值渲染（`None` → `null`），不再 `or 0.0` |
+| unknown 的 public 表示 | 当前不可区分 | 定案：**`null`**（不省略字段） | 省略会与「字段被移除」混淆并破坏 OpenAPI required/optional 稳定性；`null` 是 PRD 已认可的「未知」编码（同 segment timing 诚实标记，C04） | 对解析后的值渲染（`None` → `null`），不再 `or 0.0` |
 | 合法值域 | 任意实数（未校验 0..1） | keep-semantics-change | PRD §3「progress 为 0..1 的可选观测值」 | 写入侧校验 `0.0 ≤ p ≤ 1.0`（J2/J4）；读取侧对越界历史值不做伪造，按原值/或按 §12 处理 |
 | 兼容影响 | 现有 e2e 断言 `body["progress"] == 0.0` | keep-semantics-change | 断言与 PRD 诚实性冲突，须随实现更新 | J5 把「queued/无观测」断言改为 `is None`，并新增「unknown ≠ 0.0」契约断言（见 §11） |
+
+> **J1-R1-01 闭合**：新 Job 的 `progress` 来源是 `attempts.reported_progress`（可空），
+> 由 `_job_view` 的**行级 plane 解析**得到；`jobs.progress` 对新 Job 不再是读取来源。
+> 因此 §11.3 的 `progress is None`（无观测）与 `== 0.0`（真实 0%）两条路径**都可被观测到**，
+> 不存在「新 Job 恒 0.0」的必然失败。
 
 ### 6.3 计数命名隔离（J0 §9.2 / C02）
 
 | 名称 | 含义 | 权威方 | 处置 | J5 动作 |
 | --- | --- | --- | --- | --- |
-| `dispatch_attempts` | 旧 facade 的投递计数（public 兼容字段） | 旧 dispatcher | deprecate-null | 新 Job 恒 `0`；**不**再被新 publisher/Worker 写入 |
+| `dispatch_attempts` | 旧 facade 的投递计数（public 兼容字段） | 旧 dispatcher | keep-semantics-change（字段保留，值对新 Job 恒 `0`，**不是** null） | 新 Job 恒 `0`；**不**再被新 publisher/Worker 写入 |
 | `command_id` | 一个 Job 的一个逻辑执行命令；publish 重试用同一 ID | Server | out-of-scope（internal） | 只存在于 command/outbox/store，不进 Job 文档 |
 | `attempt_id` | 一次被授权的执行 | Server | out-of-scope（internal） | 只在 `/internal/v1` 与面板（J7）出现 |
 | `delivery_count` / `redelivered` | broker 对该消息的投递次数/是否重投 | JetStream | out-of-scope（internal） | 由 Worker 在 begin 上报，仅用于 attempt 决策（协议 §4） |
@@ -168,7 +176,8 @@ public `dispatch_attempts`，也 **不等于** attempt 数。J5 契约测试必�
 
 | 旧 outbox | 新 command v1 | 处置 | 理由 | J5 动作 |
 | --- | --- | --- | --- | --- |
-| `outbox.kind = 'submit'`（`OUTBOX_KIND_SUBMIT = "submit"`） | `schema="stt.command"`, `protocol_version="1"`（协议 §2） | keep-semantics-change | C02；J0 §9.5 | 映射后发布；旧 dispatcher 与唯一 publisher 不得同时消费同一行 |
+| `outbox.kind = 'submit'`（`OUTBOX_KIND_SUBMIT = "submit"`） | —（**不映射**） | historical-readonly | C02；PRD §9「旧非终态不自动迁入新执行队列」；schema-design §2.4/§6（**永远不进入 JetStream**） | **既有 `submit` 行不被翻译为 command、不被发布到 JetStream、不被新 publisher 消费**；J5 起**新** public create 在同一 Job+outbox 事务写 `kind='command'`。旧 `submit` 行作历史保留（J7 定查询/显式重提） |
+| 概念映射（新旧字段对照，**仅用于设计新行**） | `schema="stt.command"`, `protocol_version="1"`（协议 §2） | keep-semantics-change | C02；J0 §9.5 | 该对照只描述"新 public create 写什么"，**不是**对既有旧行的数据迁移 |
 | `payload_json.job_id` | `command_id`（独立生成，≠`job_id`）+ `job_id` | keep-semantics-change | C02「同 Job 一次逻辑执行命令」；协议 §0 | 新增稳定 `command_id` 列/字段；publish 重试复用同一 ID |
 | `payload_json.source.type` | `source_type` | keep | 协议 §2 | 保留枚举 `upload`/`url`/`garage` |
 | `payload_json.source.rel_path`/`size_bytes`/`sha256` | **不得**进消息 | keep-semantics-change | C02/协议 §2 禁止私有路径；C04 取源授权在 begin 后短期生成 | 路径/hash 只留 Server 侧 store；消息只留 `source_type` 等路由提示 |
@@ -176,7 +185,11 @@ public `dispatch_attempts`，也 **不等于** attempt 数。J5 契约测试必�
 | `payload_json.diarize`/`min_speakers`/`max_speakers` | `required_capabilities: ["diarization", ...]` | keep-semantics-change | 协议 §2/§11；PRD §2 不得静默丢弃 | 由选项推导能力需求；不支持 → permanent `failed(unsupported_option)` |
 | `outbox.attempts`/`next_attempt_at` | broker 重投递 | out-of-scope（不复用语义） | C05「不用第二套 DLQ/队列」；协议 §14 | 不得把 outbox 重试计数当 broker 投递计数；J2/J3 由 JetStream 承担重投 |
 | `outbox.status`/`sent_at` | 「Job+outbox 同事务；puback 后记 sent」 | keep | C02；PRD §5 | 保留原子性与 sent 语义 |
-| single-publisher guard | 无 | 新增约束（不放宽任何 public 语义） | C02「单 active outbox publisher」；baseline §6 | J2 提供 guard；J5 断言迁移期不双消费 |
+| 消费者切换时序 | 无 | 新增约束（不放宽任何 public 语义） | C02「单 active outbox 消费者」；baseline §6；协议 §2 H1 | J2：public 仍写 `submit`、legacy dispatcher 仍是唯一消费者；J3：新 publisher **不在生产启动路径激活**；J5：**原子切换**（移除 legacy + 激活新 publisher + public 改写）；**任何时刻不得两个消费者同时 active**，readiness fail-closed |
+
+> **J1-R1-04 闭合**：既有 `kind='submit'` 行**仅历史只读**，与 `schema-design.md` §2.4/§6 及
+> PRD §9 一致；上文"概念映射"只是新行设计对照，不构成数据迁移，也不产生 J3–J5 无消费者窗口
+> （窗口处置见 `protocol-v1.md` §2 的 J2/J3/J5 时序）。
 
 ### 6.6 非终态旧 Job 迁移边界与 `jobs_idem` 幂等保真（J0 §9.3）
 
@@ -277,6 +290,9 @@ code→HTTP/retryable 单一映射整体 keep（C01；`server/errors.py` 为唯�
    Worker begin 授权成功后发生；`submitting → queued` 只表示尚未发布/发布失败，不创建重试队列。
 3. **progress 诚实性**：未报告观测时 Job 文档 `progress is None`；真实 0% 时 `progress == 0.0`；
    两者同时断言且互不相等；不存在把 unknown 写成 `0.0` 的路径。
+   读路径断言：新链路 Job 的 `progress` 来自 `attempts.reported_progress`（无观测 → `null`），
+   **不**来自 `jobs.progress`；历史 Job 仍读 `jobs.progress`（历史只读值）。
+   即两条路径必须**分别可观测**（一个 Job 无观测 → `null`；另一个上报 `0.0` → `0.0`）。
 4. **`dispatch_attempts` 隔离**：新 Job 恒 `0`；即使 broker 多次投递/多 attempt，
    该字段不增长；把 `delivery_count`/attempt 数写进该字段的实现必须失败。
 5. **`upstream` 不伪造**：新 Job `upstream.provider is None` 且 `upstream.request_id is None`；

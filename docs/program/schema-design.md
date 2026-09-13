@@ -245,9 +245,16 @@ CREATE INDEX worker_observations_seen ON worker_observations(last_seen_at, worke
 
 - 一 Worker 一行（最新 incarnation）；**每次启动的历史留在 `attempts`**，不建心跳时序表
   （时序表既无当前需求，也容易被误当成租约/续期存储）。
+- **唯一 writer（J1-R1-02）**：`POST /internal/v1/worker/status`（protocol-v1 §3.1）写入本表
+  并重置 `last_seen_at`；`phase`/`capabilities_json`/`error_class`/`last_activity_at` 均来自
+  该已认证 internal 请求（或由 attempt 的 `progress` 路径派生 `last_activity_at`）。
+  本表**没有**其他 writer，也不由任何扫描器写入。
 - 存的是**上报事实**：`phase`/`capabilities_json`/`error_class` 来自已认证 internal 请求。
-  `offline`/`unknown` 是**读取时派生**（`last_seen_at` 过期或缺失），
-  不是写入的状态、不是过期列、没有扫描器把行改成 offline（protocol-v1 §12）。
+  `offline`/`unknown` 是**读取时派生**（`last_seen_at` 过期——阈值
+  `STT_HUB_WORKER_STALE_SECONDS`——或缺失），不是写入的状态、不是过期列、没有扫描器把行改成
+  offline（protocol-v1 §3.1/§12）。
+- 与 `attempts.last_activity_at` 分工：`last_seen_at` 只表示进程报活，`last_activity_at`
+  表示执行进展；**不得**用 `last_seen_at` 证明 pipeline 健康（protocol-v1 §3.1）。
 - 不含任何 secret 字段：Worker 身份与 secret 由配置（secret 文件）提供，
   `worker_id` 是身份字符串，本表不存 token/hash。单 Worker 下这是 ADR-0002
   "配置固定 Worker identity + secret"的最小落地；将来多 Worker 若要库内身份表，
@@ -356,10 +363,16 @@ begin 的 skip 谓词是 **Job 终态 或 command ∈ {satisfied, failed, cancel
 ### 4.2 begin 决策（唯一创建/复用 attempt 的规则，§4 顺序不变量）
 
 1. skip 谓词成立 → `action=skip`，**不插入** attempt。
-2. 命中 `attempts_begin_idempotency` → 返回同一 `attempt_id`（不新建）。
-3. 已有 active attempt 且其 `broker_delivery_count`/`broker_redelivered` 与本次
-   begin 上报一致 → 返回该 attempt（重投重放）。
-4. 否则 → 同事务 supersede 旧 active + 新建 active。
+2. 命中 `attempts_begin_idempotency` `(worker_id, incarnation, start_request_id)` →
+   **先校验**命中 attempt 的 `command_id`/`job_id` 与本次 begin 一致：一致 → 返回同一
+   `attempt_id`（不新建）；不一致 → `400 invalid_payload`
+   （`start_request_id_reused_for_other_command`）。`start_request_id` 每次 begin 必须新生成。
+3. 已有 active attempt **且 `worker_id`/`incarnation` 与本次 begin 相同**，且其
+   `broker_delivery_count`/`broker_redelivered` 与本次 begin 上报**均存在且相等** →
+   返回该 attempt（同一次投递重投重放）。投递事实缺失 → 不满足本规则（走规则 4）；
+   `broker_delivery_count`/`broker_redelivered` 在 begin 请求中**必填**。
+4. 否则（新投递 / 崩溃后重投 / **不同 incarnation** / **投递事实缺失或不等**）→
+   同事务 supersede 旧 active + 新建 active。**不同 incarnation 永不命中规则 3。**
 5. 部分唯一索引保证任意时刻至多一个 active。
 
 `pending` → `sent` 的补记：若 puback 已发生但 Server 在记账前崩溃，消息仍会投递，
@@ -379,7 +392,7 @@ begin 的 skip 谓词是 **Job 终态 或 command ∈ {satisfied, failed, cancel
 | complete 接受 | artifact 行 + `jobs.result_*` + `status='completed'` + command `satisfied` + attempt `done` | `completed` |
 | permanent fail | `jobs.error_json` + `status='failed'` + command `failed` + attempt `failed` | `failed` |
 | cancel | `jobs.status='cancelled'` + command `cancelled` + attempt supersede | `cancelled` |
-| 投递耗尽核对 | `jobs.error_json` + `status='failed'` + command `exhausted` | `failed` |
+| 投递耗尽核对 | `jobs.error_json` + `status='failed'` + command `exhausted`（**仅 Job 非终态**；Job 已终态时只结算 command/忽略，绝不把 `completed` 覆盖为 `failed`） | `failed` |
 
 不变式：**任何把 Job 写入终态的路径，必须在同一事务内把 command 结算为终态**
 （`satisfied`/`failed`/`cancelled`/`exhausted`）；不允许出现"Job 终态但 command 仍 pending/sent"。
@@ -393,7 +406,8 @@ begin 的 skip 谓词是 **Job 终态 或 command ∈ {satisfied, failed, cancel
   Job 终态 → `409 terminal_job`。两者都不触碰 canonical 行。
 - `source`/`progress`/`complete`/`fail` 全部先做同一 current 判定，再写任何持久状态。
 - 重复 `complete` 同 `sha256` → `already_accepted`（读 `result_artifacts` + Job 三列，
-  无新写）；不同 `sha256` → `conflict_result`（不 ACK，permanent fail，protocol-v1 §9）。
+  无新写）；不同 `sha256` → `conflict_result`（Job 非终态时；按 protocol-v1 §6 **终态优先**
+  规则：Job/command 已终结一律 **ACK**，不重投、不写 canonical；本地该 attempt 记 permanent fail）。
 
 ## 5. 原子性与崩溃恢复
 
@@ -456,7 +470,7 @@ SQLite 的 CHECK 不能跨表表达该不变式，因此它在 J2 以存储不�
 | `jobs.last_observed_at` | **弃用** | 否 | 由 `attempts.last_activity_at` + `worker_observations.last_seen_at` 取代 |
 | `jobs.dispatch_attempts` | **弃用** | **禁止写入** | 语义固定为"旧 facade 投递计数"；新 Job 恒 `0` 且不再增长；`increment_dispatch_attempts`/`record_submit_started` 不再出现在新链路（[public-compat-table](public-compat-table.md) §6.3） |
 | `jobs.upstream_status_json` | 历史只读 | 否 | 旧 Nyralei 原始状态快照，仅历史查询 |
-| `jobs.progress` | 保留（旧列，形状不可改） | 新链路不直接写 | attempt 进展的权威是 `attempts.reported_progress`（`NULL`=unknown）；public 呈现见 [public-compat-table](public-compat-table.md) §6.2（未报告 = `null`，不得渲染为 `0.0`） |
+| `jobs.progress` | 保留（旧列，形状不可改） | 新链路不直接写 | attempt 进展的权威是 `attempts.reported_progress`（`NULL`=unknown）。**读路径（J1-R1-01）**：store 读取时按**行级 plane** 解析——新链路 Job（存在 `execution_commands` 行）的 public `progress` 取自其当前/最近 attempt 的 `reported_progress`（无观测 → `None`）；历史 Job 仍取 `jobs.progress`。`_job_view` 渲染解析后的值，**不得**再用 `or 0.0`。public 呈现见 [public-compat-table](public-compat-table.md) §6.2 |
 | `jobs.result_locator_json`/`result_sha256`/`result_schema_version` | **保留（canonical）** | 是（同一提交事务） | 既有定位语义与 hash 校验继续有效；与 `result_artifacts.committed` 行同事务一致 |
 | `outbox`（核心列） | 保留 | 是 | 新链路只新增 `kind='command'` 行与 `command_id` 关联 |
 | `outbox` 中 `kind='submit'` 行 | 历史只读 | 否 | 不被新 publisher 消费；不与新执行面双写、不双消费（baseline §6） |
@@ -466,8 +480,13 @@ SQLite 的 CHECK 不能跨表表达该不变式，因此它在 J2 以存储不�
 汇总规则：
 
 1. 旧列一律**不 DROP**、不重写、不回填；新执行面只写新结构（加 `outbox` 的两个新对象）。
-2. **不双写两个执行面**：新 publisher 只消费 `kind='command'`，旧 dispatcher 只认识
-   `kind='submit'`；两者不得同时运行（§5.3）。旧 `submit` 行不会被翻译成 JetStream command。
+2. **不双写两个执行面，且不留无消费者窗口（J1-R1-04）**：新 publisher 只消费
+   `kind='command'`，旧 dispatcher 只认识 `kind='submit'`；两者**任何时刻不得同时 active**，
+   readiness 在检测到两者同启时 fail-closed。切换时序（与 protocol-v1 §2 一致）：
+   J2 public 仍写 `submit`（legacy dispatcher 是唯一消费者）；J3 新 publisher **不在生产
+   启动路径激活**（command 行只由隔离测试/内部驱动产生），故 J3–J5 无"有 submit 行却无
+   消费者"的窗口；J5 **原子切换**（移除 legacy dispatcher + 激活新 publisher + public 改写）。
+   旧 `submit` 行**不被翻译**成 JetStream command，也不被新 publisher 消费。
 3. **旧非终态 Job 不自动迁入新执行队列**：003/004 无数据迁移，旧 Job 没有 command 行；
    J7 为它们指定历史查询/显式重新提交策略（ADR-0002 迁移与回滚）。
 4. 旧 terminal Job/幂等/结果保持查询与 replay 语义（`jobs_idem` 不动）。

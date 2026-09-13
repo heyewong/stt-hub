@@ -228,9 +228,55 @@ def test_protocol_doc_freezes_the_internal_routes():
         "/internal/v1/attempts/{attempt_id}/result-artifact",
         "/internal/v1/attempts/{attempt_id}/complete",
         "/internal/v1/attempts/{attempt_id}/fail",
+        "/internal/v1/worker/status",
         "/internal/v1/commands/{command_id}",
     ):
         assert route in text, route
+
+
+def test_protocol_doc_defines_worker_status_reporting():
+    """J1-R1-02: C03's internal status/heartbeat entry point must exist."""
+    text = _program_doc("protocol-v1.md")
+    for field in ("phase", "last_seen_at", "capabilities", "incarnation"):
+        assert field in text, field
+    assert "STT_HUB_WORKER_STALE_SECONDS" in text
+    # Observational, never an authorization or ACK lever.
+    assert "不授予/延续 attempt 授权" in text or "不授予" in text
+    assert "不影响 broker" in text
+
+
+def test_protocol_doc_begin_rule_three_requires_matching_incarnation():
+    """J1-R1-03: a stale incarnation must never reuse another incarnation's attempt."""
+    text = _program_doc("protocol-v1.md")
+    assert "incarnation 是授权边界" in text
+    assert "永不" in text and "supersede" in text
+    # Missing delivery facts must not be treated as "same delivery".
+    assert "必填" in text
+    assert "同一次投递" in text
+
+
+def test_protocol_doc_begin_rule_two_checks_command_identity():
+    """J1-R1-06: an idempotency-key hit must not hand over another command's attempt."""
+    text = _program_doc("protocol-v1.md")
+    assert "start_request_id_reused_for_other_command" in text
+    assert "必须新生成" in text
+
+
+def test_protocol_doc_has_terminal_priority_for_ack():
+    """J1-R1-05: terminal wins; never overwrite completed with failed."""
+    text = _program_doc("protocol-v1.md")
+    assert "终态优先" in text
+    assert "绝不" in text and "覆盖" in text
+
+
+def test_protocol_doc_defines_the_atomic_consumer_cutover():
+    """J1-R1-04: no window where submit rows have no consumer."""
+    text = _program_doc("protocol-v1.md")
+    assert "原子切换" in text
+    assert "不在生产启动路径激活" in text
+    assert "两个 outbox 消费者同时 active" in text
+    # Old submit rows are historical, never translated into commands.
+    assert "不**翻译为 command" in text or "不翻译为 command" in text
 
 
 def test_protocol_doc_declares_id_shapes_and_limits():

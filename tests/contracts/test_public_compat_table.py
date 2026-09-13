@@ -95,3 +95,40 @@ def test_compat_table_keeps_char_unsupported():
     assert any(
         ("unsupported_option" in line) or ("400" in line) for line in char_lines
     ), "char must remain a 400 unsupported_option"
+
+
+def test_progress_read_path_is_explicit():
+    """J1-R1-01: unknown progress needs a defined, implementable source."""
+    text = _text()
+    assert "attempts.reported_progress" in text
+    assert "读路径" in text
+    # The new-plane source must be row-level determinable, not inferred from a constant.
+    assert "行级 plane" in text or "行级" in text
+    # jobs.progress must no longer be the new-plane read source.
+    assert "不**读" in text or "不读" in text
+
+
+def test_old_submit_rows_are_historical_only():
+    """J1-R1-04: submit rows are never translated into JetStream commands."""
+    text = _text()
+    submit_lines = [line for line in text.splitlines() if "kind = 'submit'" in line or "kind='submit'" in line]
+    assert submit_lines, "the legacy submit kind must be mapped"
+    joined = "\n".join(submit_lines)
+    assert "historical-readonly" in joined, "legacy submit rows are historical only"
+    assert "不映射" in joined or "不被发布到 JetStream" in joined
+    # No data-migration mapping may survive in the row itself.
+    assert "映射后发布" not in joined
+
+
+def test_attempt_state_vocabulary_matches_the_schema_check():
+    """J1-R1-07: exhausted is a command state, never an attempt state."""
+    text = _text()
+    attempt_lines = [line for line in text.splitlines() if "attempt_state" in line]
+    assert attempt_lines, "attempt_state vocabulary must be declared"
+    joined = "\n".join(attempt_lines)
+    for state in ("active", "superseded", "done", "failed"):
+        assert state in joined, state
+    assert "exhausted" in joined and "command" in joined
+    # dispatch_attempts is kept as an int 0, not deprecated to null.
+    dispatch_lines = [line for line in text.splitlines() if "`dispatch_attempts`" in line]
+    assert any("keep-semantics-change" in line for line in dispatch_lines)

@@ -97,12 +97,23 @@ command 状态集（与 Job 状态**分离**，J2 落库同义）：
 去重：`Nats-Msg-Id = command_id` 是有限窗口优化；窗口外重复由 §4 的 durable
 command/attempt 规则兜底，不靠 broker 去重保证正确性。
 
-**单一 publisher 约束（J2/J3，来自 J1 schema 设计风险 H1）**：Alpha 只有一个 active
-outbox publisher。旧 facade dispatcher 对不认识的 `kind` 会直接标记完成
-（`server/outbox.py` 的 `read_retry_plan` → `unsupported_kind`），因此：
-- J2 **不得**在启动/公开路径启用新命令创建（public create 直到 J5 仍写旧 `kind='submit'`）；
-- J3 替换消费者时**必须同时**移除 legacy dispatcher，并让 readiness 在两者同启时
-  fail-closed，而不是让两条消费者并存。
+**单一 publisher 约束与消费者切换（J2/J3/J5，来自 J1 schema 设计风险 H1）**：Alpha 只有
+一个 active outbox 消费者。旧 facade dispatcher 对不认识的 `kind` 会直接标记完成
+（`server/outbox.py` 的 `read_retry_plan` → `unsupported_kind`），因此 `kind='submit'`
+与 `kind='command'` 都**不得**落进"错的"消费者。切换时序（消除 J3–J5 无消费者窗口）：
+
+- **J2**：只加 schema/store 与 internal 接口；public create 仍写 `kind='submit'`，
+  唯一消费者仍是 legacy dispatcher。**不得**在启动/公开路径启用新命令创建。
+- **J3**：加入 JetStream transport 与 command publisher，但**不在生产启动路径激活**它
+  （command 行只由隔离测试/内部驱动产生）；生产 outbox 消费者仍是 legacy dispatcher。
+  于是 J3–J5 之间不存在"有 submit 行却无消费者"的窗口。
+- **J5**：**原子切换**——同一次改动内停止并移除 legacy dispatcher、激活新 publisher、
+  把 public create 改写为在同一 Job+outbox 事务写 `kind='command'`。
+  **任何时刻不允许两个 outbox 消费者同时 active**；readiness 在检测到两者同启时 fail-closed。
+- 切换时残留的 `kind='submit'` 行**不**翻译为 command、**不**发布到 JetStream、**不**被
+  新 publisher 消费；按 PRD §9 作历史处理（旧非终态不自动迁入新执行队列），J7 给出历史
+  查询/显式重提策略。这与 `schema-design.md` §2.4/§6 一致。
+
 这是"不双写两个执行面"的落点，不是新增调度语义。
 
 ## 3. Internal Worker HTTP v1
@@ -119,7 +130,7 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 不支持 → `400 version_unsupported`（internal 错误码）。
 
 请求/响应体上限：普通 JSON ≤ `STT_HUB_INTERNAL_JSON_MAX_BYTES`=65536；
-`progress`/`fail` body ≤ 8192；inline result ≤ `STT_HUB_MAX_INLINE_RESULT_BYTES`=1048576。
+`progress`/`worker/status` body ≤ 8192；inline result ≤ `STT_HUB_MAX_INLINE_RESULT_BYTES`=1048576。
 
 路由：
 
@@ -131,7 +142,39 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 | POST | `/internal/v1/attempts/{attempt_id}/result-artifact` | 流式上传大结果制品 |
 | POST | `/internal/v1/attempts/{attempt_id}/complete` | 提交结果（幂等） |
 | POST | `/internal/v1/attempts/{attempt_id}/fail` | 上报失败（分类） |
+| POST | `/internal/v1/worker/status` | Worker 心跳/阶段/能力/GPU 观测上报（**观测性**，见 §3.1） |
 | GET | `/internal/v1/commands/{command_id}` | 崩溃后恢复查询 |
+
+### 3.1 Worker 状态/心跳上报（C03 的 internal `status`；C05/PRD §7）
+
+`POST /internal/v1/worker/status` body：
+
+```json
+{
+  "protocol_version": "1",
+  "worker_id": "w1",
+  "incarnation": "inc_...",
+  "phase": "loading|idle|working|error",
+  "capabilities": {"word_timestamps": true, "diarization": false, "models": ["..."]},
+  "current_command_id": "cmd_...|null",
+  "reported_progress": 0.42,
+  "error_class": "pipeline_stalled|null",
+  "gpu": {"vram_free_bytes": 0, "vram_total_bytes": 0}
+}
+```
+
+语义：
+- 写入 `worker_observations`（schema-design §3.4）；`last_seen_at` 在每次被接受的 status
+  重置。`phase` 取值与 schema CHECK 一致：`loading`/`idle`/`working`/`error`。
+- **职责分离**：该路由是**观测**入口。它不授予、也不延续 attempt 授权，**不**续 broker
+  in-progress，**不**改变任何 Job/command/attempt 的 canonical 状态，也不影响 broker
+  ACK/NAK 处置（status 失败不是 ACK/NAK 的理由）。
+- `last_seen_at` 与 `attempts.last_activity_at`（§10 的 stall 判定依据）分工不同：
+  `last_activity_at` 由 attempt 的 `progress`/结果路径更新，用于**执行健康**；
+  `last_seen_at` 只表示 Worker 进程在报活，**不得**用它证明 pipeline 健康。
+- stale/unknown 派生：`now - last_seen_at > STT_HUB_WORKER_STALE_SECONDS`（默认 60，可配置）
+  或无任何观测 → 面板显示 `offline`/`unknown`，**不**显示 healthy/0。
+- 同样受 Worker 认证与 `X-Protocol-Version` 协商约束；`phase=error` 时 `error_class` 为安全枚举值。
 
 ## 4. begin 与 attempt 生命周期（C03 核心）
 
@@ -150,6 +193,10 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 }
 ```
 
+`broker.delivery_count` 与 `broker.redelivered` **必填**（Worker 从 JetStream 投递元数据取得）；
+缺任一项 → `400 invalid_payload`。**不允许**把"未提供投递事实"当作"同一次投递"。
+`start_request_id` 每次 begin **必须新生成**，在 `(worker_id, incarnation)` 内唯一。
+
 `begin` 200 body：`{"action": "execute"|"skip"|"reject", "attempt_id": "...", "job_state": "...",
 "command_state": "...", "source": {...}?}`。
 
@@ -158,22 +205,27 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 1. command 已满足或终结（§2 终结集合 `{satisfied, failed, cancelled, exhausted}`）
    或 Job 已终结（`completed`/`failed`/`cancelled`）→
    `action=skip`，不创建 attempt。Worker 直接 ACK，不下载/不执行。
-2. 同 `(worker_id, incarnation, start_request_id)` 已有 attempt → 返回**同一**
-   `attempt_id`（begin 重放幂等，不新建）。
-3. 现有 active attempt 且属于同一次 broker 投递（`delivery_count` 与 `redelivered`
-   与创建时一致）→ 返回该 active attempt（重投重放，不新建）。
-4. 否则（新投递 / 崩溃后的重投 / 旧 incarnation 遗留）→ **supersede**：将旧 active
-   attempt 置 `superseded`，创建新 attempt 为 `active`。
+2. 同 `(worker_id, incarnation, start_request_id)` 已有 attempt → **先校验**该 attempt 的
+   `command_id`/`job_id` 与本次 begin 一致：一致则返回**同一** `attempt_id`（begin 重放幂等，
+   不新建）；不一致 → `400 invalid_payload`（`start_request_id_reused_for_other_command`）。
+3. 现有 active attempt **且 `worker_id`、`incarnation` 三者相同**，且 `broker.delivery_count`
+   与 `broker.redelivered` **均存在且与创建该 attempt 时记录的投递事实相等** →
+   返回该 active attempt（同一次投递的重投重放，不新建）。
+4. 否则（新投递 / 崩溃后的重投 / **不同 incarnation** / **投递事实缺失或不等**）→
+   **supersede**：将旧 active attempt 置 `superseded`，创建新 attempt 为 `active`。
 5. 同 command 任意时刻**至多一个** active attempt。
 
 边界规则：
 - **新 attempt 只响应合法 broker 投递**。Server 不靠定时扫描/lease 超时创建 attempt；
   `broker.*` 仅由已认证 Worker 提供，Server 用它决定是否 supersede，不作为"任意 public
   输入可伪造的 redelivery 凭证"。
+- **incarnation 是授权边界**：不同 `incarnation` 的 begin **永不**命中规则 3（不得复用旧
+  incarnation 名下的 active attempt），一律走规则 4 supersede。规则 2 的幂等键重放同样受
+  §2 的 command/job 一致性校验约束。
 - **Server crash 后恢复**：attempt 已 durable；重放同 `start_request_id` 按规则 2 返回同一
   attempt；已 supersede 的 attempt 按 §5 拒绝写入。
-- **重复/迟到 begin**：对旧 incarnation 的 begin 返回新 attempt 或 `action=skip`，
-  不复活已 supersede 的 attempt。
+- **重复/迟到 begin**：对旧 incarnation 的 begin 返回**新** attempt 或 `action=skip`，
+  不复活已 supersede 的 attempt，也不复用旧 incarnation 的 active attempt。
 
 ## 5. attempt 授权与 stale 规则（C03/C05）
 
@@ -185,7 +237,10 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 - stale 拒绝**不**等于阻止旧 GPU 继续计算；它只拒绝写入 canonical 结果。
 - Job 进入终态后，任何 attempt 的写请求 → `409 terminal_job`（`cancelled` 后迟到结果
   **不得**覆盖终态）。
-- `progress` 只影响观测（§12），不参与授权、不续 broker ACK、不阻止 stall 判定。
+- `progress` **必须来自 current attempt 才会被接受**（与 `source`/`complete`/`fail` 同一
+  current 判定）；被接受后它**只影响观测**（§12）——不参与 attempt/Job 级授权决策、不改变
+  `is_current`、不续 broker in-progress、也不单独阻止 stall 判定。
+  即："需 current attempt 才被接受"与"不影响授权结果"并不矛盾。
 
 ## 6. internal 错误码与 ACK/NAK 动作表（C03/C05）
 
@@ -196,15 +251,20 @@ internal 错误码（**不是** public `ERROR_CODES`）：`unauthorized`、`vers
 
 Worker 收到响应后的 broker 动作（**必须**按下表，不得自由发挥）：
 
+**终态优先规则（先于下表所有行求值）**：若 Job 已终态或 command ∈ 终结集合，
+Worker **一律 ACK**，不尝试写 canonical 结果、不把 `conflict_result`/耗尽等分支解释为
+"再写一次失败"。下表的失败分支只在 **Job 非终态且 command 非终结** 时适用。
+
 | 情况 | Server 响应/状态 | Worker 动作 |
 | --- | --- | --- |
 | Job 已完成/已取消/已失败（无需执行） | `skip` | **ACK**（不下载、不执行） |
+| Job/command 已终态（终态优先） | 任意 | **ACK**；不写 canonical |
 | 获得执行授权 | `execute` | 执行 pipeline |
 | 结果被 durable 接受 | `200 accepted` | **ACK** |
 | 重复 complete 且内容相同 | `200 already_accepted` | **ACK**（跳过 GPU） |
-| complete 内容与已接受结果冲突 | `409 conflict_result` | 不 ACK；记 permanent fail（§9） |
+| complete 内容与已接受结果冲突（Job 非终态） | `409 conflict_result` | **ACK**（command 实际已满足）；对本地该 attempt 记 permanent fail（§9），不重投 |
 | 非 current attempt | `409 stale_attempt` | 停止提交；见下"stale ACK 规则" |
-| Job 已终态 | `409 terminal_job` | 停止提交；按终态处理 |
+| Job 已终态 | `409 terminal_job` | **ACK**；按终态处理 |
 | Worker 凭据缺失/无效 | `401 unauthorized` | 不 ACK；Worker 配置错误，上报运维，不自旋重试 |
 | 请求体非法 | `400 invalid_payload` | 不 ACK；按 permanent fail 上报（`error_class=invalid_input`），不做无限重投 |
 | 版本不受支持 | `400 version_unsupported` | 不 ACK；上报运维（部署错误） |
@@ -213,8 +273,8 @@ Worker 收到响应后的 broker 动作（**必须**按下表，不得自由发�
 | broker 压力 | `503 broker_pressure` | **NAK + delay** |
 | Server 内部错误 | `500 internal_error` | **NAK + delay**（瞬时，受 MaxDeliver 约束） |
 | 其它瞬时错误（Server 5xx/超时） | `5xx`/超时 | **NAK + delay**，不 ACK |
-| 结果接受失败（未 durable） | 任意失败响应 | **绝不 ACK**；重试提交，重投后按"已完成则跳过 GPU" |
-| 投递次数耗尽 | broker advisory | `fail(error_class=delivery_exhausted)`（§9） |
+| 结果接受失败（未 durable） | 任意失败响应（非 409 conflict/终态） | **绝不 ACK**；重试提交，重投后按"已完成则跳过 GPU" |
+| 投递次数耗尽（Job 非终态） | broker advisory | `fail(error_class=delivery_exhausted)`（§9） |
 
 **stale ACK 规则（必须用真实 broker 测试，J3/J4）**：stale attempt 收到明确拒绝后必须停止
 提交，但其 ACK/NAK 动作**不得删除仍需当前 attempt 完成的 command**。由于 Alpha 单 Worker、
@@ -275,9 +335,12 @@ Server 处理顺序（**固定**）：
   `fail(error_class=delivery_exhausted)` → Server durable：command `exhausted`，
   Job `failed`（public `error.code = "upstream_failed"`, `retryable=false`，
   internal reason `delivery_exhausted`），面板可见。
+  **前置条件**：耗尽结算**只作用于非终态 Job**。若 Job 已 `completed`/`failed`/`cancelled`
+  （或 command 已终结），则不写 Job，只把 command 结算为 `exhausted`/保持已终结，
+  并按 §6 终态优先规则 **ACK**——**绝不**把 `completed` 覆盖为 `failed`。
 - Worker 离线导致 broker 侧耗尽而无人上报：Server 通过 consumer advisory 做**有界**
   "投递耗尽核对"，**只写终态处置**，不创建 attempt、不重新投递（因此不是 retry/lease
-  scheduler）。
+  scheduler），且同样受上面"只作用于非终态 Job"的前置条件约束。
 - **不使用** DLQ consumer / 第二队列；超限消息处置与保留按 §9 与 J3 stream 保留策略。
 
 ## 10. stall 预算与进程终止（C05）
@@ -301,10 +364,15 @@ Server 处理顺序（**固定**）：
 
 ## 12. 观测与脱敏（C05/B12）
 
-- Worker 上报：incarnation、phase、`progress`（可选）、last activity、能力、错误类别。
+- Worker 上报来源：**`POST /internal/v1/worker/status`（§3.1）** 负责 incarnation、phase、
+  能力、GPU 观测、`last_seen_at`；**attempt 的 `progress` 路由**负责该 attempt 的进度与
+  `last_activity_at`。两者分工见 §3.1。
 - `progress` unknown 语义（J0 发现项）：**未报告即未知**。internal/wire 用"字段缺省"
-  表示 unknown；public 兼容表规定不再把 unknown 渲染为 `0.0`（见兼容表）。
-- **不**把"心跳在线"当作 pipeline 健康；stale 心跳显示 offline/unknown。
+  表示 unknown；public 兼容表规定用 `progress: null` 表示未知，且**读路径**来自新链路的
+  可空观测（见 `public-compat-table.md` §6.2、`schema-design.md` §3.2），不再把 unknown
+  渲染为 `0.0`。
+- **不**把"心跳在线"当作 pipeline 健康：`last_seen_at` 只表示进程报活；执行健康看
+  `last_activity_at`/stall 预算。stale 心跳或无观测显示 offline/unknown，**不**显示 healthy/0。
 - logs/metrics/evidence 无 token/source URL/私有路径/正文；仅有安全 ID、状态、计数、
   hash、版本、耗时与错误类别。
 
