@@ -543,3 +543,81 @@ def test_the_driver_and_the_compose_unit_agree_on_the_deployment_root():
     compose_text = COMPOSE_PATH.read_text(encoding="utf-8")
     assert '/volume1/docker/stt-hub' in driver
     assert '${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}' in compose_text
+
+
+# --------------------------------------------------------------------------- #
+# 7. runbook / evidence consistency
+# --------------------------------------------------------------------------- #
+RUNBOOK_PATH = HELPERS_ROOT / "docs" / "program" / "runbook-nas-deploy.md"
+EVIDENCE_PATH = HELPERS_ROOT / "docs" / "evidence" / "program" / "j8-2026-09-13.md"
+
+
+def test_the_nas_runbook_and_evidence_exist():
+    assert RUNBOOK_PATH.is_file(), "the NAS runbook is a J8 deliverable"
+    assert EVIDENCE_PATH.is_file(), "the J8 evidence file is a deliverable"
+    evidence = EVIDENCE_PATH.read_text(encoding="utf-8")
+    # The honest-scope sections are the reason this package can be reviewed at
+    # all: a missing RPO statement or a missing "not run" list would let the
+    # rest of the document read as a stronger claim than it is.
+    assert "RPO / durability statement" in evidence
+    assert "Not run / pending" in evidence or "Not run / pending / decisions" in evidence
+
+
+def test_the_runbook_carries_no_credential_shaped_value():
+    """The runbook is copy-paste material; it must not carry a live value.
+
+    The evidence file is deliberately *not* scanned by the 64-hex rule: it
+    quotes image digests, image ids, a backup content hash and a Garage bucket
+    id, which are publishable identifiers and hashes rather than credentials.
+    The runbook has no such reason to contain one.
+    """
+    text = RUNBOOK_PATH.read_text(encoding="utf-8")
+    for match in _SECRET_ASSIGNMENT.finditer(text):
+        value = match.group("value").strip().strip("`\"'").rstrip(".,;:)`\"'")
+        if value in _ALLOWED_RHS_VALUES or value.startswith(_ALLOWED_RHS_PREFIXES):
+            continue
+        assert not _VALUE_SHAPED.search(value), (
+            f"the runbook contains a credential-shaped value: {match.group(0)!r}"
+        )
+    assert not _HEX64.search(text), "the runbook contains a 64-hex run"
+    # A rotation instruction is only useful if it says where the file lives.
+    assert "/volume1/docker/stt-hub/secrets/" in text
+
+
+def test_every_deployment_artifact_the_runbook_names_really_exists():
+    """A runbook that installs a file that is not in the tree is a trap."""
+    runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
+    referenced = set()
+    for line in runbook.splitlines():
+        for token in line.replace("`", " ").replace("(", " ").replace(")", " ").split():
+            cleaned = token.strip("`'\",;:")
+            if cleaned.startswith("deploy/nas/") or cleaned.startswith("tests/"):
+                referenced.add(cleaned)
+    assert referenced, "the runbook names no deployment artifact"
+    for relative in sorted(referenced):
+        # Only file references are asserted; a directory reference (or a
+        # trailing-slash prefix such as `deploy/nas/`) is not an install step.
+        if relative.endswith("/") or relative.endswith("...") or "*" in relative:
+            continue
+        candidate = HELPERS_ROOT / relative
+        assert candidate.exists(), f"the runbook references {relative!r}, which does not exist"
+
+
+def test_every_driver_subcommand_the_runbook_uses_really_exists():
+    """The runbook's copy-paste steps must be real subcommands."""
+    runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
+    driver = DRIVER_PATH.read_text(encoding="utf-8")
+    dispatch = driver.split('case "${1:-}" in', 1)[1].split("esac", 1)[0]
+    implemented = set(re.findall(r"^\s*([a-z][a-z-]*)\)", dispatch, re.M))
+    used = set(
+        re.findall(r"build-and-deploy\.sh\s+([a-z][a-z-]*)", runbook)
+    )
+    assert used, "the runbook never invokes the driver"
+    missing = sorted(used - implemented)
+    assert not missing, f"the runbook uses {missing}, which the driver does not implement"
+    # And the driver's own usage block must not advertise a command it lacks.
+    usage = driver.split("case \"${1:-}\" in", 1)[0]
+    advertised = set(re.findall(r"build-and-deploy\.sh ([a-z][a-z-]*)", usage))
+    assert advertised <= implemented, (
+        f"the driver advertises {sorted(advertised - implemented)} but does not implement it"
+    )
