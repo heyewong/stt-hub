@@ -152,21 +152,10 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 #: Canonical result v1 is closed on both levels (``tests/contracts/fixtures/
 #: program/result-v1.schema.json``): unknown top-level or segment keys are a
-#: caller bug, not a forward-compatibility hint.
-_RESULT_KEYS = frozenset(
-    {
-        "text",
-        "language",
-        "segments",
-        "alignment_precision",
-        "backend",
-        "model",
-        "schema_version",
-    }
-)
-_SEGMENT_KEYS = frozenset({"text", "start", "end", "speaker"})
-_REQUIRED_RESULT_KEYS = _RESULT_KEYS
-_REQUIRED_SEGMENT_KEYS = frozenset({"text", "speaker"})
+#: caller bug, not a forward-compatibility hint. The key sets themselves live in
+#: :mod:`stt_hub.server.execution_store` (``RESULT_WIRE_KEYS``/``SEGMENT_WIRE_KEYS``)
+#: so the inline route and the ``result-artifact`` route share ONE gate
+#: (J4-R1-01); this module no longer keeps a second copy.
 
 #: Worker phase vocabulary (protocol-v1 section 3.1, 004 CHECK domain).
 _PHASES = exec_store.WORKER_PHASES
@@ -478,29 +467,16 @@ def _worker_capabilities(value: Any) -> tuple[list[str], dict[str, Any]]:
 def _validate_result(document: Any) -> str:
     """Validate a canonical result and return its canonical JSON text.
 
-    Two layers, because they answer different questions: the closed key sets of
-    the frozen ``result-v1`` schema (an unknown key is a caller bug) and
-    :func:`contracts.validate_canonical_result` (the facade-owned canonical
-    shape). Unknown timing stays unknown - nothing here invents ``start``/``end``
-    or coerces ``null`` to ``0``.
+    Delegates to the **shared store gate** (``execution_store``), so the inline
+    route and the ``result-artifact`` route answer with exactly the same rule
+    (J4-R1-01). The gate applies the closed wire key sets first (an unknown key is
+    a caller bug) and then :func:`contracts.validate_canonical_result`; unknown
+    timing stays unknown - nothing here invents ``start``/``end`` or coerces
+    ``null`` to ``0``.
     """
-    if not isinstance(document, Mapping):
-        raise InternalApiError("invalid_payload")
-    keys = set(document)
-    if not _REQUIRED_RESULT_KEYS <= keys or not keys <= _RESULT_KEYS:
-        raise InternalApiError("invalid_payload")
-    segments = document.get("segments")
-    if not isinstance(segments, list):
-        raise InternalApiError("invalid_payload")
-    for segment in segments:
-        if not isinstance(segment, Mapping):
-            raise InternalApiError("invalid_payload")
-        segment_keys = set(segment)
-        if not _REQUIRED_SEGMENT_KEYS <= segment_keys or not segment_keys <= _SEGMENT_KEYS:
-            raise InternalApiError("invalid_payload")
     try:
-        normalized = c.validate_canonical_result(dict(document))
-    except ValueError as exc:
+        normalized = exec_store.require_canonical_result(document)
+    except store.InvalidInputError as exc:
         raise InternalApiError("invalid_payload") from exc
     return c.canonical_json(normalized)
 
@@ -820,8 +796,12 @@ async def result_artifact(request: Request, attempt_id: str) -> Any:
             outcome = exec_store.stage_result_upload(
                 database, attempt_id=attempt_id, data=data, file_store=file_store
             )
-        except store.InvalidInputError as exc:
+        except exec_store.ResultTooLargeError as exc:
             raise InternalApiError("invalid_payload", status_code=413) from exc
+        except store.InvalidInputError as exc:
+            # Shape/schema refusal (J4-R1-01): same code, but 400 - this is not a
+            # size problem even though both are InvalidInputError to the store.
+            raise InternalApiError("invalid_payload") from exc
         if outcome.kind != "staged":
             _outcome_body(database, outcome)  # raises stale/terminal
             raise InternalApiError("internal_error")  # pragma: no cover
@@ -869,8 +849,10 @@ async def complete(request: Request, attempt_id: str) -> Any:
                     file_store=file_store,
                     inline_result_json=encoded,
                 )
-            except store.InvalidInputError as exc:
+            except exec_store.ResultTooLargeError as exc:
                 raise InternalApiError("invalid_payload", status_code=413) from exc
+            except store.InvalidInputError as exc:
+                raise InternalApiError("invalid_payload") from exc
             status, payload = _outcome_body(database, outcome)
             payload["status"] = status
             return payload

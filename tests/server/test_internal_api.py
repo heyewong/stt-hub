@@ -908,3 +908,70 @@ def test_public_readiness_and_routes_are_unchanged_by_the_internal_surface(
     assert client.get("/healthz").json() == {"status": "ok"}
     assert client.get("/readyz").status_code in {200, 503}
     assert c.FACADE_STATES  # contracts untouched
+
+
+# --------------------------------------------------------------------------- #
+# J4-R1-01: the artifact route shares the inline route's canonical gate
+# --------------------------------------------------------------------------- #
+
+#: The same six shapes the inline ``complete`` already refused. J4-R1-01 was that
+#: the ``result-artifact`` route accepted all of them - non-JSON bytes included -
+#: because the canonical check lived in this HTTP layer instead of the shared
+#: store gate. Each case is now refused at upload time.
+_NON_CANONICAL_UPLOADS = (
+    ("not-json", b"this is not json at all"),
+    ("json-but-not-object", b'["text"]'),
+    ("wrong-schema-version", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"2"}'),
+    ("unknown-top-level-key", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1","surprise":1}'),
+    ("missing-language", b'{"text":"t","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
+    ("segments-not-a-list", b'{"text":"t","language":"zh","segments":{},"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
+)
+
+
+@pytest.mark.parametrize(
+    "name,payload", _NON_CANONICAL_UPLOADS, ids=[n for n, _ in _NON_CANONICAL_UPLOADS]
+)
+def test_artifact_upload_refuses_a_non_canonical_result(
+    client: TestClient, app: Any, name: str, payload: bytes
+) -> None:
+    """J4-R1-01 regression: the artifact route is no longer a weaker gate."""
+    _, job_id, attempt_id = attempt_for(client, app)
+    upload = client.post(
+        f"{BASE}/attempts/{attempt_id}/result-artifact",
+        content=payload,
+        headers={**worker_headers(), "Content-Type": "application/json"},
+    )
+    assert upload.status_code == 400, upload.text
+    assert upload.json()["error"]["code"] == "invalid_payload"
+    # No canonical state, and not even a staged artifact row.
+    assert es.list_artifacts(app.state.database.connection, job_id) == []
+    assert app.state.database.get_job(job_id)["status"] != "completed"
+
+
+def test_artifact_upload_size_is_checked_against_the_stored_bytes(
+    client: TestClient, app: Any
+) -> None:
+    """J4-R1-01: a declared size that does not match the bytes is refused."""
+    _, job_id, attempt_id = attempt_for(client, app)
+    payload = json.dumps(RESULT).encode("utf-8")
+    upload = client.post(
+        f"{BASE}/attempts/{attempt_id}/result-artifact",
+        content=payload,
+        headers={**worker_headers(), "Content-Type": "application/json"},
+    )
+    assert upload.status_code == 200
+    artifact = upload.json()
+    complete = client.post(
+        f"{BASE}/attempts/{attempt_id}/complete",
+        json={"protocol_version": "1", "artifact": dict(artifact, size_bytes=artifact["size_bytes"] + 1)},
+        headers=worker_headers(),
+    )
+    assert complete.status_code == 400
+    assert complete.json()["error"]["code"] == "invalid_payload"
+    committed = [
+        row
+        for row in es.list_artifacts(app.state.database.connection, job_id)
+        if row["state"] == "committed"
+    ]
+    assert committed == []
+    assert app.state.database.get_job(job_id)["status"] != "completed"

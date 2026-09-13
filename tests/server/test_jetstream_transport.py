@@ -797,7 +797,7 @@ def test_exhaustion_never_overwrites_a_completed_job(tmp_path: Path):
         database,
         attempt_id=begin.attempt_id,
         file_store=files,
-        inline_result_json='{"schema":"stt.result","text":"placeholder"}',
+        inline_result_json='{"text":"placeholder","language":"zh","segments":[],"alignment_precision":"none","backend":"synthetic","model":"synthetic-v1","schema_version":"1"}',
     )
     assert outcome.accepted
 

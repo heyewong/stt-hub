@@ -49,7 +49,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from stt_hub.contracts import SOURCE_TYPES, TERMINAL_STATES, canonical_json
+from stt_hub.contracts import (
+    SOURCE_TYPES,
+    TERMINAL_STATES,
+    canonical_json,
+    validate_canonical_result,
+)
 from stt_hub.server import db as store
 
 __all__ = [
@@ -198,6 +203,15 @@ class CompletedWithoutArtifactError(store.StoreError):
     """
 
 
+class ResultTooLargeError(store.InvalidInputError):
+    """A result payload exceeded its byte budget.
+
+    A distinct subclass so the wire layer can answer 413 for "too large" while a
+    shape/schema refusal stays 400 ``invalid_payload`` (J4-R1-01): both are
+    ``InvalidInputError`` to the store, but they are different protocol answers.
+    """
+
+
 class AttemptIdentityReusedError(store.InvalidInputError):
     """A ``start_request_id`` was reused for a different command/Job.
 
@@ -274,6 +288,83 @@ def _require_delivery_facts(delivery_count: Any, redelivered: Any) -> tuple[int,
     if not isinstance(redelivered, bool):
         raise store.InvalidInputError("broker.redelivered must be a boolean")
     return delivery_count, 1 if redelivered else 0
+
+
+def _require_canonical_result_bytes(data: bytes) -> None:
+    """The ONE canonical-result gate, shared by every result submission path.
+
+    J4-R1-01: protocol-v1 section 8 step 1 and C04 require the Server to validate
+    a result's schema (and, separately, its size/hash) *before* accepting it -
+    whichever path delivered the bytes. The inline path validated in the HTTP
+    layer while the ``result-artifact`` path did not, so a Worker could commit a
+    non-canonical (even non-JSON) payload as the canonical result.
+
+    Validation therefore lives here, below both paths: UTF-8, JSON, then
+    :func:`require_canonical_result` (the frozen wire shape plus the canonical
+    contract). Anything else is ``InvalidInputError``, which the internal API
+    maps to its ``invalid_payload`` refusal with no canonical state written.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise store.InvalidInputError("result payload is not UTF-8 JSON") from exc
+    try:
+        document = json.loads(text)
+    except ValueError as exc:
+        raise store.InvalidInputError("result payload is not valid JSON") from exc
+    require_canonical_result(document)
+
+
+#: Closed key sets of the frozen ``result-v1`` **wire** shape. The canonical
+#: contract (``contracts.validate_canonical_result``) deliberately *drops*
+#: unknown keys - that is the public normalization rule and stays unchanged - so
+#: the stricter "no unknown key, no missing key" wire rule is enforced here and
+#: shared by every result submission path (J4-R1-01).
+RESULT_WIRE_KEYS = frozenset(
+    {
+        "text",
+        "language",
+        "segments",
+        "alignment_precision",
+        "backend",
+        "model",
+        "schema_version",
+    }
+)
+REQUIRED_RESULT_WIRE_KEYS = RESULT_WIRE_KEYS
+SEGMENT_WIRE_KEYS = frozenset({"text", "start", "end", "speaker"})
+REQUIRED_SEGMENT_WIRE_KEYS = frozenset({"text", "speaker"})
+
+
+def require_canonical_result(document: Any) -> dict[str, Any]:
+    """Validate the result wire shape and return the normalized canonical dict.
+
+    The single gate behind both the inline and the ``result-artifact`` paths, and
+    the one the internal API's request validator delegates to. Raises
+    ``InvalidInputError`` (never a bare ``ValueError``) so every caller maps it to
+    the same refusal.
+    """
+    if not isinstance(document, Mapping):
+        raise store.InvalidInputError("result payload must be a JSON object")
+    keys = set(document)
+    if not REQUIRED_RESULT_WIRE_KEYS <= keys or not keys <= RESULT_WIRE_KEYS:
+        raise store.InvalidInputError("result payload has unknown or missing keys")
+    segments = document.get("segments")
+    if not isinstance(segments, list):
+        raise store.InvalidInputError("result.segments must be an array")
+    for segment in segments:
+        if not isinstance(segment, Mapping):
+            raise store.InvalidInputError("result segment must be an object")
+        segment_keys = set(segment)
+        if (
+            not REQUIRED_SEGMENT_WIRE_KEYS <= segment_keys
+            or not segment_keys <= SEGMENT_WIRE_KEYS
+        ):
+            raise store.InvalidInputError("result segment has unknown or missing keys")
+    try:
+        return validate_canonical_result(dict(document))
+    except ValueError as exc:
+        raise store.InvalidInputError("result payload is not a canonical result") from exc
 
 
 def command_payload_json(
@@ -1110,7 +1201,9 @@ def submit_result(
             else bytes(inline_result_json)
         )
         if len(data) > MAX_INLINE_RESULT_BYTES:
-            raise store.InvalidInputError("inline result exceeds the 1 MiB budget")
+            raise ResultTooLargeError("inline result exceeds the 1 MiB budget")
+        # The shared canonical gate (J4-R1-01): schema before any file I/O.
+        _require_canonical_result_bytes(data)
         digest = hashlib.sha256(data).hexdigest()
         # Cheap pre-checks BEFORE any file I/O: a stale attempt, a terminal Job
         # or an already-accepted hash must not even produce a temp file.
@@ -1127,8 +1220,15 @@ def submit_result(
         if early is not None:
             return early
         # The upload arrives from the Worker: the Server verifies the bytes it
-        # actually has before accepting the declared hash.
-        file_store.read(locator, expected_sha256=digest)
+        # actually has before accepting the declared hash - and then applies the
+        # SAME canonical gate as the inline path (J4-R1-01), so the artifact route
+        # cannot commit a payload the inline route would refuse.
+        uploaded = file_store.read(locator, expected_sha256=digest)
+        if len(uploaded) != size_bytes:
+            raise store.InvalidInputError(
+                "size_bytes does not match the uploaded result bytes"
+            )
+        _require_canonical_result_bytes(uploaded)
         staged = _Staged(
             artifact_id=new_artifact_id(),
             job_id=job_id,
@@ -1181,10 +1281,14 @@ def stage_result_upload(
         raise store.InvalidInputError("result payload must be bytes")
     payload = bytes(data)
     if len(payload) > MAX_RESULT_ARTIFACT_BYTES:
-        raise store.InvalidInputError("result artifact exceeds the upload budget")
+        raise ResultTooLargeError("result artifact exceeds the upload budget")
     permission = attempt_authorization(database, attempt_id)
     if permission.kind != "accepted" or permission.job_id is None:
         return permission
+    # The same canonical gate as the inline path (J4-R1-01): an invalid artifact
+    # is refused before it is written, so a Worker cannot stage bytes that
+    # ``complete`` would have to accept unchecked.
+    _require_canonical_result_bytes(payload)
     staged = file_store.stage(permission.job_id, payload)
     return ResultOutcome(
         "staged",

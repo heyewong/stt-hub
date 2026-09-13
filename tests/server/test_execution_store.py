@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from stt_hub import contracts as c
 from stt_hub.server import db as dbmod
 from stt_hub.server import execution_store as es
 from stt_hub.server.db import Database, IdempotencyConflictError
@@ -43,6 +44,31 @@ INCARNATION = "inc_" + "a" * 32
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+
+
+def canonical_result(text: str = "placeholder") -> str:
+    """A valid canonical result document, as canonical JSON text.
+
+    J4-R1-01 put the canonical-shape gate inside the store, shared by the inline
+    and artifact paths, so store-level tests must submit a document that really
+    is a canonical result (the earlier minimal ``{"text": ...}`` payloads were
+    only ever accepted because the store did not check).
+    """
+    return c.canonical_json(
+        c.validate_canonical_result(
+            {
+                "text": text,
+                "language": "zh",
+                "segments": [
+                    {"text": text, "start": 0.0, "end": 1.0, "speaker": None}
+                ],
+                "alignment_precision": "segment",
+                "backend": "synthetic",
+                "model": "synthetic-v1",
+                "schema_version": "1",
+            }
+        )
+    )
 
 
 def open_db(tmp_path: Path, name: str = "execution.sqlite3", **kwargs) -> Database:
@@ -785,7 +811,7 @@ def test_a_superseded_attempt_cannot_write_progress_complete_or_fail(tmp_path, a
         assert progress.kind == "stale_attempt"
         result = es.submit_result(
             database, attempt_id=old.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"stale"}',
+            inline_result_json=canonical_result("stale"),
         )
         assert result.kind == "stale_attempt"
         failed = es.fail_attempt(database, attempt_id=old.attempt_id, error_class="pipeline_stalled")
@@ -854,7 +880,7 @@ def test_result_commit_moves_job_command_and_attempt_together(tmp_path, artifact
         granted = begin(database, accepted)
         outcome = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"hello"}',
+            inline_result_json=canonical_result("hello"),
         )
         assert outcome.kind == "accepted" and outcome.wrote is True
         job = database.get_job(accepted["job"]["id"])
@@ -880,14 +906,14 @@ def test_repeat_with_the_same_hash_is_already_accepted_and_writes_nothing(tmp_pa
         granted = begin(database, accepted)
         first = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"hello"}',
+            inline_result_json=canonical_result("hello"),
         )
         before = counts(database)
         artifact_before = artifact_rows(database, granted.attempt_id)
 
         repeat = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"hello"}',
+            inline_result_json=canonical_result("hello"),
         )
         assert repeat.kind == "already_accepted"
         assert repeat.wrote is False
@@ -905,13 +931,13 @@ def test_repeat_with_a_different_hash_is_a_conflict_and_leaves_canonical_state(t
         granted = begin(database, accepted)
         first = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"hello"}',
+            inline_result_json=canonical_result("hello"),
         )
         job_before = database.get_job(accepted["job"]["id"])
 
         conflict = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"different"}',
+            inline_result_json=canonical_result("different"),
         )
         assert conflict.kind == "conflict_result"
         assert conflict.sha256 == first.sha256
@@ -931,7 +957,7 @@ def test_a_late_result_after_a_terminal_job_is_refused_without_touching_canonica
 
         outcome = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"late"}',
+            inline_result_json=canonical_result("late"),
         )
         assert outcome.kind == "terminal_job"
         assert outcome.wrote is False
@@ -967,7 +993,7 @@ def test_a_staged_upload_is_hash_verified_before_it_becomes_canonical(tmp_path, 
     try:
         accepted = accept(database)
         granted = begin(database, accepted)
-        staged = artifacts.stage(accepted["job"]["id"], b'{"text":"streamed"}')
+        staged = artifacts.stage(accepted["job"]["id"], canonical_result("streamed").encode("utf-8"))
         with pytest.raises(dbmod.StoreError):
             es.submit_result(
                 database, attempt_id=granted.attempt_id, file_store=artifacts,
@@ -1016,7 +1042,7 @@ def test_staged_rows_of_the_attempt_become_orphans_on_commit(tmp_path, artifacts
 
         outcome = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"canonical"}',
+            inline_result_json=canonical_result("canonical"),
         )
         assert outcome.kind == "accepted"
         states = sorted(row["state"] for row in artifact_rows(database, granted.attempt_id))
@@ -1039,7 +1065,7 @@ def test_every_completed_job_has_a_committed_artifact_whose_file_matches(tmp_pat
             granted = begin(database, accepted, start_request_id=f"sr_{index}")
             outcome = es.submit_result(
                 database, attempt_id=granted.attempt_id, file_store=artifacts,
-                inline_result_json='{"text":"job %d"}' % index,
+                inline_result_json=canonical_result("job %d" % index),
             )
             assert outcome.kind == "accepted"
 
@@ -1083,7 +1109,7 @@ def test_a_locator_never_contains_a_presigned_url_or_private_absolute_path(tmp_p
         granted = begin(database, accepted)
         outcome = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"hello"}',
+            inline_result_json=canonical_result("hello"),
         )
         key = es.ResultFileStore.locator_key(outcome.locator_json)
         assert not key.startswith("/")
@@ -1128,7 +1154,7 @@ def test_crash_after_rename_before_commit_leaves_an_orphan_file_no_row(tmp_path,
     try:
         accepted = accept(database)
         granted = begin(database, accepted)
-        staged = artifacts.stage(accepted["job"]["id"], b'{"text":"orphan"}')
+        staged = artifacts.stage(accepted["job"]["id"], canonical_result("orphan").encode("utf-8"))
         assert staged.path.exists()
 
         assert artifact_rows(database, granted.attempt_id) == []
@@ -1139,7 +1165,7 @@ def test_crash_after_rename_before_commit_leaves_an_orphan_file_no_row(tmp_path,
         recovered = begin(database, accepted, start_request_id="sr_retry", delivery_count=2)
         outcome = es.submit_result(
             database, attempt_id=recovered.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"orphan"}',
+            inline_result_json=canonical_result("orphan"),
         )
         assert outcome.kind == "accepted"
         assert outcome.sha256 == staged.sha256
@@ -1156,7 +1182,7 @@ def test_crash_after_commit_before_ack_acknowledges_without_re_executing(tmp_pat
         granted = begin(database, accepted)
         first = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"committed"}',
+            inline_result_json=canonical_result("committed"),
         )
         attempts_before = counts(database)["attempts"]
 
@@ -1171,7 +1197,7 @@ def test_crash_after_commit_before_ack_acknowledges_without_re_executing(tmp_pat
 
         repeat = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"committed"}',
+            inline_result_json=canonical_result("committed"),
         )
         assert repeat.kind == "already_accepted"
         assert repeat.sha256 == first.sha256
@@ -1196,7 +1222,7 @@ def test_partial_write_never_produces_a_completed_job(tmp_path, artifacts, monke
         with pytest.raises(OSError):
             es.submit_result(
                 database, attempt_id=granted.attempt_id, file_store=artifacts,
-                inline_result_json='{"text":"partial"}',
+                inline_result_json=canonical_result("partial"),
             )
         monkeypatch.setattr(es.os, "replace", real_replace)
 
@@ -1277,7 +1303,7 @@ def test_no_terminal_job_is_left_with_a_pending_or_sent_command(tmp_path):
         completed = accept(database, key="k1", fingerprint="fp1")
         es.submit_result(
             database, attempt_id=begin(database, completed).attempt_id,
-            file_store=store_for_results, inline_result_json='{"text":"one"}',
+            file_store=store_for_results, inline_result_json=canonical_result("one"),
         )
 
         failed = accept(database, key="k2", fingerprint="fp2")
@@ -1347,7 +1373,7 @@ def test_fail_attempt_is_permanent_and_moves_all_three_rows(tmp_path):
         late = es.submit_result(
             database, attempt_id=granted.attempt_id,
             file_store=es.ResultFileStore(tmp_path / "artifacts"),
-            inline_result_json='{"text":"late"}',
+            inline_result_json=canonical_result("late"),
         )
         assert late.kind == "terminal_job"
     finally:
@@ -1367,7 +1393,7 @@ def test_exhaustion_settlement_never_overwrites_a_completed_job(tmp_path, artifa
         granted = begin(database, accepted)
         es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"done"}',
+            inline_result_json=canonical_result("done"),
         )
         before = database.get_job(accepted["job"]["id"])
         assert before["status"] == "completed"
@@ -1780,7 +1806,7 @@ def test_the_completion_guard_leaves_the_real_result_commit_working(tmp_path, ar
         granted = begin(database, accepted)
         outcome = es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"placeholder"}',
+            inline_result_json=canonical_result("placeholder"),
         )
         assert outcome.kind == "accepted" and outcome.wrote is True
         job = database.get_job(accepted["job"]["id"])
@@ -1798,7 +1824,7 @@ def test_a_completed_job_is_never_missing_its_artifact_across_the_schema(tmp_pat
         granted = begin(database, accepted)
         es.submit_result(
             database, attempt_id=granted.attempt_id, file_store=artifacts,
-            inline_result_json='{"text":"placeholder"}',
+            inline_result_json=canonical_result("placeholder"),
         )
         for row in database.connection.execute(
             "SELECT id, result_locator_json, result_sha256 FROM jobs WHERE status='completed'"
@@ -1809,5 +1835,107 @@ def test_a_completed_job_is_never_missing_its_artifact_across_the_schema(tmp_pat
             ).fetchone()
             assert committed is not None, f"completed Job {row['id']} has no committed artifact"
             assert row["result_locator_json"] and row["result_sha256"]
+    finally:
+        database.close()
+
+
+# --------------------------------------------------------------------------- #
+# J4-R1-01: the artifact path shares the inline path's canonical gate
+# --------------------------------------------------------------------------- #
+
+#: Six shapes the inline path already refused. J4-R1-01 was that the artifact
+#: path accepted all of them (including non-JSON bytes) because the canonical
+#: check lived in the HTTP layer instead of the shared store gate.
+_NON_CANONICAL_PAYLOADS = (
+    ("not-json", b"this is not json at all"),
+    ("json-but-not-object", b'["text"]'),
+    ("wrong-schema-version", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"2"}'),
+    ("unknown-top-level-key", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1","surprise":1}'),
+    ("missing-language", b'{"text":"t","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
+    ("segments-not-a-list", b'{"text":"t","language":"zh","segments":{},"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
+)
+
+
+@pytest.mark.parametrize("name,payload", _NON_CANONICAL_PAYLOADS, ids=[n for n, _ in _NON_CANONICAL_PAYLOADS])
+def test_stage_result_upload_refuses_a_non_canonical_payload(tmp_path, artifacts, name, payload):
+    """J4-R1-01: no non-canonical artifact may even be staged on disk."""
+    database = open_db(tmp_path)
+    try:
+        accepted = accept(database)
+        granted = begin(database, accepted)
+        with pytest.raises(dbmod.InvalidInputError):
+            es.stage_result_upload(
+                database, attempt_id=granted.attempt_id, data=payload, file_store=artifacts
+            )
+        assert artifact_rows(database, granted.attempt_id) == []
+        assert database.get_job(accepted["job"]["id"])["status"] != "completed"
+        assert not artifacts.exists(
+            es.result_locator_json(accepted["job"]["id"], "art_" + "0" * 32)
+        )
+    finally:
+        database.close()
+
+
+def test_stage_result_upload_accepts_a_canonical_payload(tmp_path, artifacts):
+    """The gate must not block the legitimate artifact path."""
+    database = open_db(tmp_path)
+    try:
+        accepted = accept(database)
+        granted = begin(database, accepted)
+        staged = es.stage_result_upload(
+            database, attempt_id=granted.attempt_id,
+            data=canonical_result("streamed").encode("utf-8"), file_store=artifacts,
+        )
+        assert staged.kind == "staged" and staged.wrote is True
+        outcome = es.complete_uploaded_result(
+            database, attempt_id=granted.attempt_id, file_store=artifacts,
+            artifact_id=staged.artifact_id, sha256=staged.sha256, size_bytes=staged.size_bytes,
+        )
+        assert outcome.kind == "accepted"
+        assert database.get_job(accepted["job"]["id"])["status"] == "completed"
+        assert artifact_rows(database, granted.attempt_id)[0]["state"] == "committed"
+    finally:
+        database.close()
+
+
+def test_complete_uploaded_result_refuses_a_size_that_does_not_match_the_bytes(tmp_path, artifacts):
+    """J4-R1-01: the declared size is checked against the bytes actually stored."""
+    database = open_db(tmp_path)
+    try:
+        accepted = accept(database)
+        granted = begin(database, accepted)
+        staged = es.stage_result_upload(
+            database, attempt_id=granted.attempt_id,
+            data=canonical_result("sized").encode("utf-8"), file_store=artifacts,
+        )
+        with pytest.raises(dbmod.InvalidInputError):
+            es.complete_uploaded_result(
+                database, attempt_id=granted.attempt_id, file_store=artifacts,
+                artifact_id=staged.artifact_id, sha256=staged.sha256,
+                size_bytes=staged.size_bytes + 1,
+            )
+        assert artifact_rows(database, granted.attempt_id) == []
+        assert database.get_job(accepted["job"]["id"])["status"] != "completed"
+    finally:
+        database.close()
+
+
+def test_the_store_gate_refuses_a_non_canonical_staged_result_at_commit(tmp_path, artifacts):
+    """Defence in depth: even bytes staged outside the gate cannot be committed."""
+    database = open_db(tmp_path)
+    try:
+        accepted = accept(database)
+        granted = begin(database, accepted)
+        # Bypass `stage_result_upload` (as an on-disk leftover would): write bytes
+        # straight into the artifact root, then try to commit them as canonical.
+        rogue = artifacts.stage(accepted["job"]["id"], b'{"not":"canonical"}')
+        with pytest.raises(dbmod.InvalidInputError):
+            es.submit_result(
+                database, attempt_id=granted.attempt_id, file_store=artifacts,
+                staged_locator_json=rogue.locator_json, sha256=rogue.sha256,
+                size_bytes=rogue.size_bytes,
+            )
+        assert artifact_rows(database, granted.attempt_id) == []
+        assert database.get_job(accepted["job"]["id"])["status"] != "completed"
     finally:
         database.close()
