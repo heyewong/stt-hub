@@ -20,9 +20,19 @@ requires-python = ">=3.11"
 # three in a form this facade can enforce: it follows redirects inside the
 # opener and its timeout does not bound the whole transfer. The change and its
 # rationale are recorded in ``docs/evidence/m1/wp3.md``.
+#
+# ``nats-py`` is a *runtime* dependency as of J3 (ADR-0002): the NAS Server owns
+# a JetStream task stream and the outbox publisher speaks to it directly, so the
+# client is part of the Server, not of a test extra. The pin is exact
+# (``==2.15.0``) because the transport depends on specific client behaviour
+# (``Nats-Msg-Id`` publish headers, pull-consumer ``fetch``/``nak(delay)``/
+# ``in_progress``, ``stream_seq`` advisories) that a minor bump may move.
+# Rationale and the isolated real-broker evidence are in
+# ``docs/evidence/program/j3-2026-09-13.md``.
 dependencies = [
   "fastapi>=0.115,<1",
   "httpx>=0.27,<1",
+  "nats-py==2.15.0",
   "python-multipart>=0.0.9,<1",
   "uvicorn[standard]>=0.30,<1",
 ]

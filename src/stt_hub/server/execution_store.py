@@ -72,6 +72,7 @@ __all__ = [
     "AttemptIdentityReusedError",
     "ResultOutcome",
     "BeginResult",
+    "PublishAckResult",
     "ResultFileStore",
     "new_command_id",
     "new_attempt_id",
@@ -83,6 +84,7 @@ __all__ = [
     "submit_result",
     "fail_attempt",
     "settle_exhausted",
+    "record_publish_ack",
     "settle_command_for_job_terminal",
     "get_command",
     "get_command_for_job",
@@ -1444,8 +1446,107 @@ def settle_exhausted(
 
 
 # --------------------------------------------------------------------------- #
-# Worker observations (write path belongs to the authenticated status route)
+# Puback accounting (protocol-v1 section 2 / schema-design section 4.3)
 # --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class PublishAckResult:
+    """Outcome of the puback accounting transaction.
+
+    ``command_state`` is the command's state *after* the call; ``outbox_done``
+    says whether a publish-intent row was retired by it. A duplicate puback for
+    an already-``sent`` command is not an error - the broker's ``Nats-Msg-Id``
+    dedup window makes it the normal outcome of a retry that actually landed -
+    so the call is idempotent and reports ``wrote=False``.
+    """
+
+    command_id: str
+    job_id: str
+    command_state: str
+    outbox_done: bool
+    wrote: bool
+
+
+def record_publish_ack(
+    database: store.Database,
+    *,
+    command_id: str,
+    outbox_id: str | None = None,
+    now: str | None = None,
+) -> PublishAckResult:
+    """Record a confirmed broker puback: outbox ``done`` + command ``sent``.
+
+    protocol-v1 section 2 fixes the rule this implements: the publisher uses a
+    stable ``command_id`` and only records ``sent`` **after** a successful
+    puback. schema-design section 4.3 lists the pair - ``outbox.status='done'``
+    and command ``pending``→``sent`` - as one row of the state table, so they
+    are written in ONE short transaction here. There is therefore no durable
+    state in which the publish intent is retired while the command still claims
+    to be unpublished, or the reverse.
+
+    Directions are one-way, exactly like :func:`begin_attempt`'s ``pending``→
+    ``sent`` backfill and :func:`settle_exhausted`: a command already ``sent``
+    is left alone, and a **terminal** command is never moved back to ``sent``
+    (a late puback after a cancel/exhaustion must not resurrect it). Retiring
+    the outbox row is likewise limited to ``pending``/``processing``.
+
+    This function writes publish **accounting** only. It creates no attempt,
+    changes no Job status, and is not a delivery or retry path.
+    """
+    _require_text(command_id, "command_id")
+    if outbox_id is not None:
+        _require_text(outbox_id, "outbox_id")
+    moment = now or store.utc_now_iso()
+
+    def work(connection: sqlite3.Connection) -> PublishAckResult:
+        command = get_command(connection, command_id)
+        if command is None:
+            raise store.JobNotFoundError(f"unknown command {command_id!r}")
+        job_id = str(command["job_id"])
+        state = str(command["state"])
+        wrote = False
+        if state == "pending":
+            cursor = connection.execute(
+                "UPDATE execution_commands SET state='sent', sent_at=COALESCE(sent_at, ?),"
+                " updated_at=? WHERE id=? AND state='pending'",
+                (moment, moment, command_id),
+            )
+            wrote = cursor.rowcount == 1
+            state = "sent"
+        if outbox_id is not None:
+            cursor = connection.execute(
+                "UPDATE outbox SET status=?, sent_at=COALESCE(sent_at, ?), last_error=NULL"
+                " WHERE id=? AND status IN (?, ?)",
+                (
+                    store.OUTBOX_DONE,
+                    moment,
+                    outbox_id,
+                    store.OUTBOX_PENDING,
+                    store.OUTBOX_PROCESSING,
+                ),
+            )
+        else:
+            cursor = connection.execute(
+                "UPDATE outbox SET status=?, sent_at=COALESCE(sent_at, ?), last_error=NULL"
+                " WHERE command_id=? AND status IN (?, ?)",
+                (
+                    store.OUTBOX_DONE,
+                    moment,
+                    command_id,
+                    store.OUTBOX_PENDING,
+                    store.OUTBOX_PROCESSING,
+                ),
+            )
+        return PublishAckResult(
+            command_id=command_id,
+            job_id=job_id,
+            command_state=state,
+            outbox_done=cursor.rowcount == 1,
+            wrote=wrote or cursor.rowcount == 1,
+        )
+
+    return database._write(work)
 
 
 def record_worker_observation(

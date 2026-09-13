@@ -175,6 +175,25 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_SINGLE_PROCESS",
         "STT_OPENAI_SYNC_ENABLED",
         "STT_OPENAI_SYNC_TIMEOUT_SECONDS",
+        # J3 JetStream task transport. Declared here so the env-file grammar
+        # accepts them; the publisher is off by default and no production
+        # start-up path activates it (H1).
+        "STT_HUB_NATS_URL",
+        "STT_HUB_NATS_STREAM",
+        "STT_HUB_NATS_CONSUMER",
+        "STT_HUB_NATS_SUBJECT",
+        "STT_HUB_NATS_MAX_BYTES",
+        "STT_HUB_NATS_MAX_MSGS",
+        "STT_HUB_NATS_MAX_AGE_SECONDS",
+        "STT_HUB_NATS_DUPLICATE_WINDOW_SECONDS",
+        "STT_HUB_NATS_MAX_DELIVER",
+        "STT_HUB_NATS_ACK_WAIT_SECONDS",
+        "STT_HUB_NATS_NAK_DELAY_SECONDS",
+        "STT_HUB_NATS_PUBLISH_TIMEOUT_SECONDS",
+        "STT_HUB_NATS_CONNECT_TIMEOUT_SECONDS",
+        "STT_HUB_COMMAND_MAX_BYTES",
+        "STT_HUB_OUTBOX_MAX_PENDING",
+        "STT_HUB_JS_PUBLISHER_ENABLED",
         # ``_FILE`` indirections for the secret variables.
         "STT_HUB_CLIENT_TOKEN_FILE",
         "STT_HUB_NYRALEI_TOKEN_FILE",

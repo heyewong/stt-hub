@@ -39,6 +39,17 @@ __all__ = [
     "DEFAULT_RECONCILE_INTERVAL_SECONDS",
     "DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS",
     "DEFAULT_CLEANUP_INTERVAL_SECONDS",
+    "DEFAULT_NATS_MAX_BYTES",
+    "DEFAULT_NATS_MAX_MSGS",
+    "DEFAULT_NATS_MAX_AGE_SECONDS",
+    "DEFAULT_NATS_DUPLICATE_WINDOW_SECONDS",
+    "DEFAULT_NATS_MAX_DELIVER",
+    "DEFAULT_NATS_ACK_WAIT_SECONDS",
+    "DEFAULT_NATS_NAK_DELAY_SECONDS",
+    "DEFAULT_NATS_PUBLISH_TIMEOUT_SECONDS",
+    "DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS",
+    "DEFAULT_COMMAND_MAX_BYTES",
+    "DEFAULT_OUTBOX_MAX_PENDING",
 ]
 
 
@@ -117,6 +128,34 @@ ENV_GARAGE_ENDPOINT = "STT_HUB_GARAGE_ENDPOINT"
 ENV_GARAGE_BUCKET = "STT_HUB_GARAGE_BUCKET"
 ENV_SINGLE_PROCESS = "STT_HUB_SINGLE_PROCESS"
 
+#: J3 (JetStream transport). The task stream/consumer contract, its capacity and
+#: retention bounds, and the publisher's own limits. All of them are declared
+#: here because PRD section 8 requires the deployment to state stream/consumer
+#: names, message size, MaxBytes/MaxAge, the outbox bound and the offline
+#: recovery window explicitly. Defaults are conservative *bounds*, not promises.
+#:
+#: ``STT_HUB_JS_PUBLISHER_ENABLED`` is the single switch and it defaults to
+#: ``false``: J3 introduces the transport and starts nothing (H1). The legacy
+#: facade dispatcher remains the only production outbox consumer until the J5
+#: atomic cutover, and ``stt_hub.server.jetstream.assert_single_active_consumer``
+#: fails closed if a deployment ever enables both.
+ENV_NATS_URL = "STT_HUB_NATS_URL"
+ENV_NATS_STREAM = "STT_HUB_NATS_STREAM"
+ENV_NATS_CONSUMER = "STT_HUB_NATS_CONSUMER"
+ENV_NATS_SUBJECT = "STT_HUB_NATS_SUBJECT"
+ENV_NATS_MAX_BYTES = "STT_HUB_NATS_MAX_BYTES"
+ENV_NATS_MAX_MSGS = "STT_HUB_NATS_MAX_MSGS"
+ENV_NATS_MAX_AGE_SECONDS = "STT_HUB_NATS_MAX_AGE_SECONDS"
+ENV_NATS_DUPLICATE_WINDOW_SECONDS = "STT_HUB_NATS_DUPLICATE_WINDOW_SECONDS"
+ENV_NATS_MAX_DELIVER = "STT_HUB_NATS_MAX_DELIVER"
+ENV_NATS_ACK_WAIT_SECONDS = "STT_HUB_NATS_ACK_WAIT_SECONDS"
+ENV_NATS_NAK_DELAY_SECONDS = "STT_HUB_NATS_NAK_DELAY_SECONDS"
+ENV_NATS_PUBLISH_TIMEOUT_SECONDS = "STT_HUB_NATS_PUBLISH_TIMEOUT_SECONDS"
+ENV_NATS_CONNECT_TIMEOUT_SECONDS = "STT_HUB_NATS_CONNECT_TIMEOUT_SECONDS"
+ENV_COMMAND_MAX_BYTES = "STT_HUB_COMMAND_MAX_BYTES"
+ENV_OUTBOX_MAX_PENDING = "STT_HUB_OUTBOX_MAX_PENDING"
+ENV_JS_PUBLISHER_ENABLED = "STT_HUB_JS_PUBLISHER_ENABLED"
+
 #: Not in the PRD section 9 list. WP3 part 2 requires "presigned passthrough by
 #: default, controlled relay as the fallback" but the PRD names no switch for it;
 #: these six variables are that switch plus the credential material. All six are
@@ -183,6 +222,43 @@ DEFAULT_OUTBOX_PROCESSING_STALE_SECONDS = 60.0
 #: changing it changes only how quickly a retained artifact disappears, never
 #: whether one should.
 DEFAULT_CLEANUP_INTERVAL_SECONDS = 900.0
+
+# --------------------------------------------------------------------------- #
+# J3 defaults: JetStream task transport
+# --------------------------------------------------------------------------- #
+
+#: Stream capacity, 256 MiB / 100k messages. These are *refusal* thresholds, not
+#: discard thresholds: the stream is declared ``discard=NEW``, so reaching them
+#: produces an observable publish refusal and the oldest pending command stays
+#: exactly where it is (PRD section 8).
+DEFAULT_NATS_MAX_BYTES = 268_435_456
+DEFAULT_NATS_MAX_MSGS = 100_000
+
+#: Stream retention, 7 days. PRD section 8: ``MaxAge`` must not be shorter than
+#: the declared offline-recovery window, so the default matches the length of
+#: time a Worker may be offline and still find its command.
+DEFAULT_NATS_MAX_AGE_SECONDS = 604_800.0
+
+#: JetStream ``Nats-Msg-Id`` dedup window, 2 minutes (the broker's own default).
+#: A finite window *optimisation* only - C02 makes the durable command/attempt
+#: rules, not this number, the correctness argument for a duplicate.
+DEFAULT_NATS_DUPLICATE_WINDOW_SECONDS = 120.0
+
+#: Delivery contract: at most 5 deliveries, 60 second ACK-wait window, and one
+#: unacknowledged message at a time (Worker concurrency 1, C02). The ACK-wait
+#: window is the Worker's to renew (``in-progress``); it is never renewed by the
+#: Server and never extended to hide a stalled pipeline (protocol-v1 section 10).
+DEFAULT_NATS_MAX_DELIVER = 5
+DEFAULT_NATS_ACK_WAIT_SECONDS = 60.0
+DEFAULT_NATS_NAK_DELAY_SECONDS = 5.0
+
+#: Publisher bounds: one puback timeout, one connect timeout, the command
+#: message budget (protocol-v1 section 2), and the ``kind='command'`` outbox
+#: backlog bound the J5 create path consults.
+DEFAULT_NATS_PUBLISH_TIMEOUT_SECONDS = 5.0
+DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS = 5.0
+DEFAULT_COMMAND_MAX_BYTES = 4096
+DEFAULT_OUTBOX_MAX_PENDING = 10_000
 
 #: Default connect timeout for a URL source relay, in seconds. Deliberately
 #: short: a source host that cannot complete a TCP/TLS handshake in ten seconds
@@ -509,6 +585,31 @@ class Settings:
     #: ``false``. See ``docs/evidence/m1/wp6.md``.
     openai_sync_enabled: bool = False
 
+    # -- J3 JetStream task transport ---------------------------------------- #
+    #: Broker URL. ``None`` (the default) means "no JetStream transport is
+    #: configured". It is excluded from ``repr`` and reduced to presence-only by
+    #: :meth:`redacted`: a NATS URL may embed ``user:password`` credentials.
+    nats_url: str | None = field(default=None, repr=False)
+    nats_stream: str = "STT_TASKS"
+    nats_consumer: str = "stt-worker"
+    nats_subject: str = "stt.tasks.command"
+    nats_max_bytes: int = DEFAULT_NATS_MAX_BYTES
+    nats_max_msgs: int = DEFAULT_NATS_MAX_MSGS
+    nats_max_age_seconds: float = DEFAULT_NATS_MAX_AGE_SECONDS
+    nats_duplicate_window_seconds: float = DEFAULT_NATS_DUPLICATE_WINDOW_SECONDS
+    nats_max_deliver: int = DEFAULT_NATS_MAX_DELIVER
+    nats_ack_wait_seconds: float = DEFAULT_NATS_ACK_WAIT_SECONDS
+    nats_nak_delay_seconds: float = DEFAULT_NATS_NAK_DELAY_SECONDS
+    nats_publish_timeout_seconds: float = DEFAULT_NATS_PUBLISH_TIMEOUT_SECONDS
+    nats_connect_timeout_seconds: float = DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS
+    nats_command_max_bytes: int = DEFAULT_COMMAND_MAX_BYTES
+    nats_outbox_max_pending: int = DEFAULT_OUTBOX_MAX_PENDING
+    #: The single switch for the new outbox publisher. Default ``false``: J3
+    #: introduces the transport and activates nothing (H1). Enabling it while the
+    #: legacy dispatcher still runs is refused by
+    #: ``stt_hub.server.jetstream.assert_single_active_consumer``.
+    nats_publisher_enabled: bool = False
+
     # -- construction ------------------------------------------------------- #
 
     @classmethod
@@ -664,6 +765,54 @@ class Settings:
                 env, ENV_SOURCE_TIMEOUT_SECONDS, default=DEFAULT_SOURCE_TIMEOUT_SECONDS
             ),
             openai_sync_enabled=_flag(env, ENV_OPENAI_SYNC_ENABLED, default=False),
+            # -- J3 JetStream transport (declared, not activated) ----------- #
+            # No default URL: an unconfigured deployment has no broker, and
+            # inventing ``nats://localhost`` would aim traffic at whatever
+            # happens to listen there.
+            nats_url=_optional(env, ENV_NATS_URL),
+            nats_stream=_optional(env, ENV_NATS_STREAM) or "STT_TASKS",
+            nats_consumer=_optional(env, ENV_NATS_CONSUMER) or "stt-worker",
+            nats_subject=_optional(env, ENV_NATS_SUBJECT) or "stt.tasks.command",
+            nats_max_bytes=_positive_int(
+                env, ENV_NATS_MAX_BYTES, default=DEFAULT_NATS_MAX_BYTES
+            ),
+            nats_max_msgs=_positive_int(
+                env, ENV_NATS_MAX_MSGS, default=DEFAULT_NATS_MAX_MSGS
+            ),
+            nats_max_age_seconds=_positive_float(
+                env, ENV_NATS_MAX_AGE_SECONDS, default=DEFAULT_NATS_MAX_AGE_SECONDS
+            ),
+            nats_duplicate_window_seconds=_positive_float(
+                env,
+                ENV_NATS_DUPLICATE_WINDOW_SECONDS,
+                default=DEFAULT_NATS_DUPLICATE_WINDOW_SECONDS,
+            ),
+            nats_max_deliver=_positive_int(
+                env, ENV_NATS_MAX_DELIVER, default=DEFAULT_NATS_MAX_DELIVER
+            ),
+            nats_ack_wait_seconds=_positive_float(
+                env, ENV_NATS_ACK_WAIT_SECONDS, default=DEFAULT_NATS_ACK_WAIT_SECONDS
+            ),
+            nats_nak_delay_seconds=_positive_float(
+                env, ENV_NATS_NAK_DELAY_SECONDS, default=DEFAULT_NATS_NAK_DELAY_SECONDS
+            ),
+            nats_publish_timeout_seconds=_positive_float(
+                env,
+                ENV_NATS_PUBLISH_TIMEOUT_SECONDS,
+                default=DEFAULT_NATS_PUBLISH_TIMEOUT_SECONDS,
+            ),
+            nats_connect_timeout_seconds=_positive_float(
+                env,
+                ENV_NATS_CONNECT_TIMEOUT_SECONDS,
+                default=DEFAULT_NATS_CONNECT_TIMEOUT_SECONDS,
+            ),
+            nats_command_max_bytes=_positive_int(
+                env, ENV_COMMAND_MAX_BYTES, default=DEFAULT_COMMAND_MAX_BYTES
+            ),
+            nats_outbox_max_pending=_positive_int(
+                env, ENV_OUTBOX_MAX_PENDING, default=DEFAULT_OUTBOX_MAX_PENDING
+            ),
+            nats_publisher_enabled=_flag(env, ENV_JS_PUBLISHER_ENABLED, default=False),
         )
 
     # -- derived paths ------------------------------------------------------ #
@@ -697,6 +846,18 @@ class Settings:
     @property
     def storage_dir(self) -> Path:
         return Path(self.storage_root)
+
+    def jetstream_config(self) -> Any:
+        """Build the J3 transport contract from these settings.
+
+        Imported lazily so :mod:`stt_hub.config` keeps its "standard library
+        only, no runtime imports" property: configuration is readable without
+        pulling in a broker client, and a deployment that never enables the
+        transport never imports one.
+        """
+        from stt_hub.server.jetstream import JetStreamConfig
+
+        return JetStreamConfig.from_settings(self)
 
     @property
     def inputs_dir(self) -> Path:
@@ -732,6 +893,11 @@ class Settings:
                     None if value is None else f"sha256:{_secret_fingerprint(value)}"
                 )
             elif name in ("db_path", "storage_root"):
+                summary[name] = "configured" if getattr(self, name) else None
+            elif name == "nats_url":
+                # Presence only. A NATS URL may carry ``user:password`` and always
+                # names an internal host, so neither the value nor the host is
+                # echoed - not even into ``/metrics`` or a start-up log line.
                 summary[name] = "configured" if getattr(self, name) else None
             elif name == "source_resolver":
                 # A callable is not configuration an operator reads; report only

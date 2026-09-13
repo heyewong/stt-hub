@@ -1523,6 +1523,15 @@ def test_no_production_module_creates_a_command_outside_the_store():
     transaction-local settlement imports in ``db.py``. A future package that
     wires command creation into ``intake.py``/``app.py``/``asgi.py`` must fail
     here and take the J5 atomic-cutover path instead.
+
+    **J3 re-scope (widened, and only this)**: ``server/jetstream.py`` -- the
+    transport/publisher introduced by J3 -- is a third permitted reader of the
+    store (puback accounting, exhaustion settlement, command lookup). It is
+    permitted because it is *not* reachable from startup: the assertion below
+    requires that neither ``asgi.py`` nor the public path mentions it, and the
+    J3 switch defaults to ``false``. Nothing else was widened: the store module
+    is still unique, ``db.py``'s reference is still a function-local import, and
+    no public path may name ``accept_command`` or ``kind='command'``.
     """
     sources = {
         f"stt_hub/{path.relative_to(SRC_ROOT).as_posix()}": path.read_text(encoding="utf-8")
@@ -1532,12 +1541,26 @@ def test_no_production_module_creates_a_command_outside_the_store():
     store_modules = {name for name in sources if name.endswith("server/execution_store.py")}
     assert len(store_modules) == 1, sorted(store_modules)
 
-    # Nothing outside the store module and db.py's settlement seam imports it.
-    allowed = store_modules | {name for name in sources if name.endswith("server/db.py")}
+    # Nothing outside the store module, db.py's settlement seam and the J3
+    # transport imports it. The allowed set is exact, so a fourth reader is a
+    # deliberate decision that has to change this test, not an accident.
+    transport_modules = {name for name in sources if name.endswith("server/jetstream.py")}
+    assert len(transport_modules) == 1, sorted(transport_modules)
+    allowed = (
+        store_modules
+        | transport_modules
+        | {name for name in sources if name.endswith("server/db.py")}
+    )
     for name, text in sources.items():
         if name in allowed:
             continue
         assert "execution_store" not in text, f"{name} references the execution store"
+
+    # The J3 transport is introduced, not activated: startup and the public path
+    # must not mention it at all (J5 is the cutover that may change that).
+    for name in ("stt_hub/asgi.py", "stt_hub/server/intake.py", "stt_hub/server/app.py"):
+        for token in ("jetstream", "CommandPublisher", "NatsTaskTransport"):
+            assert token not in sources[name], f"{name} references {token}"
 
     # The settlement seam in db.py is a local import inside a helper the write
     # callbacks call; it must not be a module-level import (which would risk an

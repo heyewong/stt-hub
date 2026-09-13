@@ -1348,6 +1348,7 @@ class Database:
         error_json: str | None = None,
         upstream_status_json: str | None = None,
         expected_status: str | None = None,
+        retire_outbox: bool = True,
     ) -> dict[str, Any]:
         """Apply a state-machine-checked status change.
 
@@ -1358,6 +1359,17 @@ class Database:
         upstream result (the PRD requires late results to be discarded rather
         than overwrite `cancelled`). Keyword arguments carrying upstream data
         are only meaningful for a transition that actually happens.
+
+        ``retire_outbox`` defaults to ``True`` and preserves the legacy facade
+        rule "a Job status change supersedes that Job's pending dispatch work"
+        exactly as it was: every non-terminal write also marks the Job's
+        ``pending``/``processing`` outbox rows ``done``. J3's command publisher
+        passes ``retire_outbox=False`` for its ``queued -> submitting`` write,
+        because in the new plane that same row **is** the publish intent the
+        transition is about - retiring it there would silently discard the
+        command the publisher was about to publish. The retirement of a
+        **terminal** write is not suppressible: "a terminal Job has no pending
+        dispatch work" is an invariant, not a caller preference.
         """
         if new_status not in FACADE_STATES:
             raise InvalidInputError(f"unknown facade status: {new_status!r}")
@@ -1412,11 +1424,12 @@ class Database:
 
             values.append(job_id)
             connection.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id=?", values)
-            connection.execute(
-                "UPDATE outbox SET status=?, sent_at=COALESCE(sent_at, ?), last_error=NULL"
-                " WHERE job_id=? AND status IN (?, ?)",
-                (OUTBOX_DONE, utc_now_iso(), job_id, OUTBOX_PENDING, OUTBOX_PROCESSING),
-            )
+            if retire_outbox or new_status in TERMINAL_STATES:
+                connection.execute(
+                    "UPDATE outbox SET status=?, sent_at=COALESCE(sent_at, ?), last_error=NULL"
+                    " WHERE job_id=? AND status IN (?, ?)",
+                    (OUTBOX_DONE, utc_now_iso(), job_id, OUTBOX_PENDING, OUTBOX_PROCESSING),
+                )
             if new_status in TERMINAL_STATES:
                 # Same transaction as the Job terminal write (see the helper).
                 _settle_command_for_terminal_write(
@@ -1524,24 +1537,47 @@ class Database:
 
     # -- outbox ------------------------------------------------------------ #
 
-    def claim_due_outbox(self, now: float | None = None, limit: int = 10) -> list[dict[str, Any]]:
+    def claim_due_outbox(
+        self,
+        now: float | None = None,
+        limit: int = 10,
+        kind: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Atomically claim up to ``limit`` due pending outbox items.
 
         Selects ``status='pending' AND (next_attempt_at IS NULL OR
         next_attempt_at <= now)`` ordered by ``(next_attempt_at, created_at,
         id)`` and flips the claimed rows to ``processing`` in the *same*
         transaction, so two concurrent callers can never claim the same item.
+
+        ``kind`` is an optional **exclusive** filter added by J3 for the single
+        publisher constraint (H1): the legacy facade dispatcher claims every
+        kind (``kind=None``, the default - its behaviour is unchanged), while the
+        JetStream command publisher passes ``kind='command'`` so it can never
+        claim - and therefore never retire - a legacy ``kind='submit'`` row, and
+        vice versa. Filtering inside the claim transaction (rather than after
+        it) is what makes "a publisher only ever touches its own kind" true
+        instead of merely intended: a claimed row is ``processing`` and would
+        otherwise be stranded by a caller that decided to skip it.
         """
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise InvalidInputError("limit must be a positive integer")
+        if kind is not None:
+            self._require_text(kind, "kind")
         moment = utc_now().timestamp() if now is None else self._require_epoch(now, "now")
 
         def work(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = connection.execute(
+            query = (
                 "SELECT * FROM outbox WHERE status=? AND (next_attempt_at IS NULL OR"
-                " next_attempt_at <= ?) ORDER BY next_attempt_at, created_at, id LIMIT ?",
-                (OUTBOX_PENDING, moment, limit),
-            ).fetchall()
+                " next_attempt_at <= ?)"
+            )
+            args: list[Any] = [OUTBOX_PENDING, moment]
+            if kind is not None:
+                query += " AND kind=?"
+                args.append(kind)
+            query += " ORDER BY next_attempt_at, created_at, id LIMIT ?"
+            args.append(limit)
+            rows = connection.execute(query, args).fetchall()
             claimed: list[dict[str, Any]] = []
             for row in rows:
                 cursor = connection.execute(
@@ -1677,6 +1713,40 @@ class Database:
                     "SELECT * FROM outbox WHERE job_id=? ORDER BY created_at, id", (job_id,)
                 ).fetchall()
             return [dict(row) for row in rows]
+
+        return self._read(work)
+
+    def count_outbox(
+        self, *, status: str | None = None, kind: str | None = None
+    ) -> int:
+        """Count outbox rows, optionally filtered by ``status`` and/or ``kind``.
+
+        Added by J3 for the bounded-backlog observation PRD section 8 requires
+        ("配置明确 ... outbox 上限"): the command publisher reads
+        ``count_outbox(status='pending', kind='command')`` to report how far the
+        publish backlog is from ``STT_HUB_OUTBOX_MAX_PENDING``. It is a pure
+        read - it never retires, claims or rewrites a row - and it deliberately
+        cannot be used to *drain* anything, so it cannot become a second
+        scheduling path.
+        """
+        if status is not None:
+            self._require_text(status, "status")
+            if status not in OUTBOX_STATUSES:
+                raise InvalidInputError(f"unknown outbox status: {status!r}")
+        if kind is not None:
+            self._require_text(kind, "kind")
+
+        def work(connection: sqlite3.Connection) -> int:
+            query = "SELECT COUNT(*) AS n FROM outbox WHERE 1=1"
+            args: list[Any] = []
+            if status is not None:
+                query += " AND status=?"
+                args.append(status)
+            if kind is not None:
+                query += " AND kind=?"
+                args.append(kind)
+            row = connection.execute(query, args).fetchone()
+            return int(row["n"]) if row is not None else 0
 
         return self._read(work)
 

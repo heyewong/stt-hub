@@ -442,7 +442,7 @@ protocol-v1 §2 的 command 状态集与 §4 的 skip 谓词（"command ∈
 | 崩溃点（protocol-v1 §8） | 库内可见状态 | 文件系统 | 恢复 |
 | --- | --- | --- | --- |
 | rename 前 | Job `processing`，attempt `active`，无 committed artifact | 临时文件 | 重投 → 新 attempt（supersede）→ 重执行；临时文件由 retention 清理 |
-| rename 后、DB commit 前 | 同上（DB 未变），可能有一行 `staged` | 孤儿文件/孤儿 staged 行 | 重投重执行 **rename 覆盖同一 job 派生 locator**；孤儿按 retention 回收（§3.5） |
+| rename 后、DB commit 前 | 同上（DB 未变），可能有一行 `staged` | 孤儿文件/孤儿 staged 行 | 重投产生**新 attempt**，结果提交为该 attempt 生成**新的 `artifact_id`/locator**（**不覆盖**旧文件，与 protocol-v1 §8 一致）；孤儿按 retention 回收（§3.5） |
 | DB commit 后、200/ACK 前 | Job `completed`，artifact `committed`，command `satisfied` | 已提交文件存在 | 重投 → begin 得 `skip`，或 `complete` 得 `already_accepted` → ACK，**不再调用 backend** |
 | artifact 部分写入 | 无行、无 rename | 临时文件（不可见） | 清理临时文件；不产生"completed 但无 artifact" |
 
