@@ -117,6 +117,10 @@ SECRET_VARIABLES: tuple[str, ...] = (
     "STT_HUB_GARAGE_SESSION_TOKEN",
     "STT_HUB_WORKER_TOKEN",
     "STT_HUB_SOURCE_GRANT_SECRET",
+    # J6: the Hugging Face token pyannote needs to build the diarization
+    # pipeline. It is a credential like any other; the Worker adapter reads it
+    # through this contract and never logs it.
+    "STT_HUB_WHISPERX_HF_TOKEN",
 )
 
 #: Credential names ``LoadCredential=`` may use, and the variable each fills.
@@ -218,6 +222,25 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_WORKER_MODELS",
         "STT_HUB_WORKER_MAX_DELIVER",
         "STT_HUB_WORKER_INCARNATION",
+        # J6 WhisperX backend (read by the GPU Worker process, not the Server).
+        # Declaring them activates nothing; the pinned stack is installed only on
+        # the GPU host. ``STT_HUB_WHISPERX_HF_TOKEN`` is a secret (see above).
+        "STT_HUB_WHISPERX_ASR_MODEL",
+        "STT_HUB_WHISPERX_SERVED_MODELS",
+        "STT_HUB_WHISPERX_LANGUAGE",
+        "STT_HUB_WHISPERX_DEVICE",
+        "STT_HUB_WHISPERX_COMPUTE_TYPE",
+        "STT_HUB_WHISPERX_BATCH_SIZE",
+        "STT_HUB_WHISPERX_BEAM_SIZE",
+        "STT_HUB_WHISPERX_VAD_METHOD",
+        "STT_HUB_WHISPERX_ALIGNMENT_ENABLED",
+        "STT_HUB_WHISPERX_ALIGNMENT_MODELS",
+        "STT_HUB_WHISPERX_DIARIZATION_ENABLED",
+        "STT_HUB_WHISPERX_DIARIZATION_MODEL",
+        "STT_HUB_WHISPERX_CACHE_DIR",
+        "STT_HUB_WHISPERX_TASK_CACHE_DIR",
+        "STT_HUB_WHISPERX_LOCAL_FILES_ONLY",
+        "STT_HUB_WHISPERX_HF_TOKEN",
         # ``_FILE`` indirections for the secret variables.
         "STT_HUB_CLIENT_TOKEN_FILE",
         "STT_HUB_NYRALEI_TOKEN_FILE",
@@ -226,6 +249,7 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_GARAGE_SESSION_TOKEN_FILE",
         "STT_HUB_WORKER_TOKEN_FILE",
         "STT_HUB_SOURCE_GRANT_SECRET_FILE",
+        "STT_HUB_WHISPERX_HF_TOKEN_FILE",
     }
 )
 

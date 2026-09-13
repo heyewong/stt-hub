@@ -1,0 +1,751 @@
+"""J6 unit layer: the WhisperX backend adapter (no GPU, no model weights).
+
+The adapter is exercised through its two injection seams - ``loader`` (the model
+set) and ``gpu_probe`` (the VRAM observation) - so every decision the local gate
+claims to have proven is actually executed here: canonical mapping, capability
+honesty, unsupported-option refusal, failure classification, observation fields,
+and model reuse/reload semantics.
+
+**No test in this module loads real WhisperX weights or touches a GPU.** A stub
+pipeline stands in for whisper large-v3 / wav2vec2 / pyannote, so a PASS here is
+a statement about the *adapter contract*, never about model quality, CER/DER or
+a real 4070 run (that is B10, pending, J8).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+
+import pytest
+
+from stt_hub import contracts as c
+from stt_hub.worker import harness
+from stt_hub.worker.backends import (
+    BackendCancelled,
+    BackendError,
+    BackendRequest,
+)
+from stt_hub.worker.whisperx_backend import (
+    DEFAULT_ASR_MODEL,
+    DEFAULT_PUBLIC_MODEL_ALIAS,
+    FAILURE_CLASS_TABLE,
+    STAGE_ERROR,
+    STAGE_READY,
+    STAGE_TRANSCRIBING,
+    STAGE_UNLOADED,
+    WHISPERX_BACKEND_NAME,
+    WHISPERX_PIN,
+    PipelineOutput,
+    WhisperXBackend,
+    WhisperXConfig,
+    WhisperXConfigError,
+    classify_exception,
+    installed_versions,
+    verify_pinned_versions,
+)
+
+
+# --------------------------------------------------------------------------- #
+# Stubs / helpers
+# --------------------------------------------------------------------------- #
+
+
+def segments(*, with_timing: bool = True, speaker: str | None = None) -> tuple[dict, ...]:
+    entries = []
+    for index in range(2):
+        entry: dict = {"text": f"segment {index + 1}"}
+        if with_timing:
+            entry["start"] = float(index)
+            entry["end"] = float(index) + 0.5
+        else:
+            entry["start"] = None
+            entry["end"] = None
+        if speaker is not None:
+            entry["speaker"] = speaker
+        entries.append(entry)
+    return tuple(entries)
+
+
+class StubPipeline:
+    """A pipeline shape the adapter cannot distinguish from the real one."""
+
+    def __init__(
+        self,
+        *,
+        word_alignment: bool = True,
+        diarization: bool = True,
+        output: PipelineOutput | None = None,
+        error: BaseException | None = None,
+        gpu: dict | None = None,
+    ) -> None:
+        self._word_alignment = word_alignment
+        self._diarization = diarization
+        self._output = output or PipelineOutput(
+            text="hello world",
+            language="zh",
+            segments=segments(speaker="SPEAKER_00"),
+            alignment="word",
+        )
+        self._error = error
+        self._gpu = gpu if gpu is not None else {"vram_free_bytes": 1024, "vram_total_bytes": 2048}
+        self.runs: list[dict] = []
+        self.closed = 0
+        self.aborted = 0
+        self.audio_paths: list[str] = []
+        self.existed_during_run: list[bool] = []
+
+    @property
+    def word_alignment(self) -> bool:
+        return self._word_alignment
+
+    @property
+    def diarization(self) -> bool:
+        return self._diarization
+
+    def run(self, audio_path, *, language, diarize, word_timestamps, on_stage, on_progress, cancel):
+        self.audio_paths.append(audio_path)
+        self.existed_during_run.append(os.path.exists(audio_path))
+        self.runs.append(
+            {
+                "language": language,
+                "diarize": diarize,
+                "word_timestamps": word_timestamps,
+            }
+        )
+        if cancel():
+            raise BackendCancelled()
+        on_stage(STAGE_TRANSCRIBING)
+        if self._error is not None:
+            raise self._error
+        return self._output
+
+    def gpu_observation(self) -> dict:
+        return dict(self._gpu)
+
+    def abort(self) -> None:
+        self.aborted += 1
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class StubLoader:
+    """Counts loads and can be scripted to fail."""
+
+    def __init__(self, pipeline: StubPipeline | None = None, *, error: BaseException | None = None):
+        self.pipeline = pipeline or StubPipeline()
+        self.error = error
+        self.calls = 0
+
+    def __call__(self, config):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.pipeline
+
+
+def config(**overrides) -> WhisperXConfig:
+    values: dict = {"asr_model": DEFAULT_ASR_MODEL, "language": "zh"}
+    values.update(overrides)
+    return WhisperXConfig(**values)
+
+
+def backend(
+    *, pipeline: StubPipeline | None = None, loader: StubLoader | None = None, cfg=None, **kwargs
+) -> tuple[WhisperXBackend, StubLoader]:
+    loader = loader or StubLoader(pipeline)
+    return (
+        WhisperXBackend(
+            cfg or config(),
+            loader=loader,
+            gpu_probe=kwargs.pop(
+                "gpu_probe", lambda: {"vram_free_bytes": 10, "vram_total_bytes": 20}
+            ),
+            **kwargs,
+        ),
+        loader,
+    )
+
+
+def request(**overrides) -> BackendRequest:
+    values: dict = {
+        "job_id": "tr_" + "a" * 32,
+        "command_id": "cmd_" + "b" * 32,
+        "attempt_id": "att_" + "c" * 32,
+        "model": DEFAULT_PUBLIC_MODEL_ALIAS,
+        "language": "zh",
+        "source": {"identity": {"sha256": "d" * 64, "size_bytes": 16}},
+        "media": b"not-real-audio-bytes",
+        "required_capabilities": ("diarization", "word_timestamps"),
+        "diarize": True,
+        "word_timestamps": True,
+    }
+    values.update(overrides)
+    return BackendRequest(**values)  # type: ignore[arg-type]
+
+
+def run(instance: WhisperXBackend, req: BackendRequest | None = None) -> tuple[dict, list[float]]:
+    progress: list[float] = []
+    document = instance.transcribe(req or request(), cancel=lambda: False, progress=progress.append)
+    return dict(document), progress
+
+
+# --------------------------------------------------------------------------- #
+# 1. Capability honesty
+# --------------------------------------------------------------------------- #
+
+
+def test_capabilities_claim_nothing_before_the_model_set_is_loaded() -> None:
+    instance, loader = backend()
+    capabilities = instance.capabilities
+    assert capabilities.word_timestamps is False
+    assert capabilities.diarization is False
+    assert loader.calls == 0
+    # The model names it *intends* to serve are visible, but no capability is.
+    assert capabilities.models == (DEFAULT_PUBLIC_MODEL_ALIAS, DEFAULT_ASR_MODEL)
+
+
+def test_capabilities_after_load_are_exactly_what_the_pipeline_loaded() -> None:
+    instance, _ = backend(pipeline=StubPipeline(word_alignment=True, diarization=True))
+    instance.load()
+    assert instance.capabilities.word_timestamps is True
+    assert instance.capabilities.diarization is True
+    assert instance.capabilities.supported_names() == ("word_timestamps", "diarization")
+
+
+def test_a_pipeline_without_alignment_never_claims_word_timestamps() -> None:
+    instance, _ = backend(pipeline=StubPipeline(word_alignment=False, diarization=True))
+    instance.load()
+    capabilities = instance.capabilities
+    assert capabilities.word_timestamps is False
+    assert capabilities.supported_names() == ("diarization",)
+
+
+def test_the_capability_wire_shape_matches_the_internal_status_field() -> None:
+    instance, _ = backend()
+    instance.load()
+    mapping = instance.capabilities.as_mapping()
+    assert set(mapping) == {"word_timestamps", "diarization", "models"}
+    assert all(isinstance(item, str) for item in mapping["models"])
+
+
+def test_a_reported_capability_outside_the_vocabulary_is_refused() -> None:
+    instance, _ = backend()
+    instance.load()
+    with pytest.raises(BackendError) as caught:
+        run(instance, request(required_capabilities=("char",)))
+    assert caught.value.error_class == "capability_unsupported"
+    assert caught.value.retryable is False
+    # The pipeline is never entered for a request that cannot be honoured.
+    assert instance._pipeline.runs == []  # type: ignore[union-attr]
+
+
+# --------------------------------------------------------------------------- #
+# 2. Unsupported options are refused, never silently degraded
+# --------------------------------------------------------------------------- #
+
+
+def test_word_timestamps_is_refused_when_alignment_is_not_loaded() -> None:
+    instance, _ = backend(pipeline=StubPipeline(word_alignment=False))
+    instance.load()
+    with pytest.raises(BackendError) as caught:
+        run(instance, request(required_capabilities=("word_timestamps",), word_timestamps=True))
+    assert caught.value.error_class == "capability_unsupported"
+    assert caught.value.retryable is False
+
+
+def test_diarization_is_refused_when_no_diarization_pipeline_is_loaded() -> None:
+    instance, _ = backend(pipeline=StubPipeline(diarization=False))
+    instance.load()
+    with pytest.raises(BackendError) as caught:
+        run(instance, request(required_capabilities=("diarization",), diarize=True))
+    assert caught.value.error_class == "capability_unsupported"
+    assert caught.value.retryable is False
+
+
+def test_an_unknown_model_is_a_permanent_unsupported_option() -> None:
+    instance, _ = backend()
+    instance.load()
+    with pytest.raises(BackendError) as caught:
+        run(instance, request(model="some-other-model"))
+    assert caught.value.error_class == "unsupported_option"
+    assert caught.value.retryable is False
+
+
+def test_the_facade_default_model_alias_is_served_not_refused() -> None:
+    instance, _ = backend(cfg=config(served_models=(DEFAULT_PUBLIC_MODEL_ALIAS,)))
+    instance.load()
+    document, _ = run(instance, request(model=DEFAULT_PUBLIC_MODEL_ALIAS))
+    # The canonical result carries the Job's model; the concrete WhisperX
+    # checkpoint is pinned in configuration and recorded in the pin document.
+    assert document["model"] == DEFAULT_PUBLIC_MODEL_ALIAS
+    assert instance.resolved_model == DEFAULT_ASR_MODEL
+
+
+def test_no_media_is_a_transient_source_failure() -> None:
+    instance, _ = backend()
+    instance.load()
+    with pytest.raises(BackendError) as caught:
+        run(instance, request(media=None))
+    assert caught.value.error_class == "upstream_unavailable"
+    assert caught.value.retryable is True
+
+
+# --------------------------------------------------------------------------- #
+# 3. Canonical mapping and timing honesty
+# --------------------------------------------------------------------------- #
+
+
+def test_the_document_passes_the_frozen_canonical_validator() -> None:
+    instance, _ = backend()
+    instance.load()
+    document, _ = run(instance)
+    normalized = c.validate_canonical_result(document)
+    assert normalized["backend"] == WHISPERX_BACKEND_NAME
+    assert normalized["schema_version"] == c.SCHEMA_VERSION
+    assert normalized["language"] == "zh"
+    assert normalized["alignment_precision"] == "word"
+    assert normalized["segments"][0]["text"] == "segment 1"
+    assert normalized["segments"][0]["speaker"] == "SPEAKER_00"
+
+
+def test_missing_timing_stays_unknown_and_is_never_coerced_to_zero() -> None:
+    output = PipelineOutput(
+        text="a", language="zh", segments=segments(with_timing=False), alignment="segment"
+    )
+    instance, _ = backend(pipeline=StubPipeline(output=output))
+    instance.load()
+    document, _ = run(instance)
+    assert document["alignment_precision"] == "none"
+    for segment in document["segments"]:
+        assert "start" not in segment and "end" not in segment
+
+
+def test_word_precision_requires_word_alignment_to_have_run() -> None:
+    # The stub claims word alignment, but the request did not ask for it and no
+    # word stage ran: the adapter must not over-claim.
+    output = PipelineOutput(
+        text="a", language="zh", segments=segments(with_timing=True), alignment="word"
+    )
+    instance, _ = backend(pipeline=StubPipeline(output=output))
+    instance.load()
+    document, _ = run(
+        instance, request(required_capabilities=("diarization",), word_timestamps=False)
+    )
+    assert document["alignment_precision"] == "segment"
+
+
+def test_a_lying_pipeline_cannot_put_word_precision_on_the_wire() -> None:
+    # Claims word alignment but produced no timing at all: downgrade, do not trust.
+    output = PipelineOutput(
+        text="a", language="zh", segments=segments(with_timing=False), alignment="word"
+    )
+    instance, _ = backend(pipeline=StubPipeline(output=output))
+    instance.load()
+    document, _ = run(instance)
+    assert document["alignment_precision"] == "none"
+
+
+def test_a_non_numeric_timing_is_a_permanent_invalid_input() -> None:
+    bad = ({"text": "a", "start": "0.0", "end": 1.0},)
+    output = PipelineOutput(text="a", language="zh", segments=bad, alignment="segment")
+    instance, _ = backend(pipeline=StubPipeline(output=output))
+    instance.load()
+    with pytest.raises(BackendError) as caught:
+        run(instance)
+    assert caught.value.error_class == "invalid_input"
+    assert caught.value.retryable is False
+
+
+def test_speaker_is_dropped_when_diarization_was_not_requested() -> None:
+    output = PipelineOutput(
+        text="a", language="zh", segments=segments(speaker="SPEAKER_07"), alignment="segment"
+    )
+    instance, _ = backend(pipeline=StubPipeline(output=output))
+    instance.load()
+    document, _ = run(
+        instance,
+        request(required_capabilities=(), diarize=False, word_timestamps=False),
+    )
+    assert all(segment["speaker"] is None for segment in document["segments"])
+
+
+def test_progress_is_only_forwarded_when_the_pipeline_reports_it() -> None:
+    instance, _ = backend()
+    instance.load()
+    _, progress = run(instance)
+    # The adapter itself invents nothing; a pipeline that reports no fraction
+    # yields no progress observation.
+    assert progress == []
+
+
+def test_cancellation_raises_the_typed_error_and_marks_the_error_stage() -> None:
+    instance, _ = backend()
+    instance.load()
+    with pytest.raises(BackendCancelled):
+        instance.transcribe(request(), cancel=lambda: True, progress=lambda value: None)
+    assert instance.stage == STAGE_ERROR
+
+
+# --------------------------------------------------------------------------- #
+# 4. Failure classification
+# --------------------------------------------------------------------------- #
+
+
+def test_the_failure_class_table_matches_the_protocol_classification() -> None:
+    for error_class, expected in FAILURE_CLASS_TABLE.items():
+        assert harness.classify_failure(error_class) == expected, error_class
+
+
+def test_every_permanent_class_is_settled_durably_by_the_server() -> None:
+    """The adapter's table and the Server's settle set must agree.
+
+    A class the adapter calls permanent but the Server treats as transient would
+    be retried forever; one the Server calls permanent but the adapter reports as
+    transient would never settle. This is the cross-module pin.
+    """
+    from stt_hub.server import internal_api as api
+
+    for error_class, protocol_class in FAILURE_CLASS_TABLE.items():
+        if protocol_class == "permanent":
+            assert error_class in api._PERMANENT_FAILURE_CLASSES, error_class
+            assert error_class in api._PUBLIC_CODE_FOR_FAILURE, error_class
+        else:
+            assert error_class not in api._PERMANENT_FAILURE_CLASSES, error_class
+
+
+def test_a_capability_refusal_lands_on_the_public_unsupported_option_code() -> None:
+    from stt_hub.server import internal_api as api
+
+    assert api._PUBLIC_CODE_FOR_FAILURE["capability_unsupported"] == "unsupported_option"
+    assert api._PUBLIC_CODE_FOR_FAILURE["unsupported_option"] == "unsupported_option"
+
+
+@pytest.mark.parametrize(
+    "exc,expected,retryable",
+    [
+        (RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"), "gpu_oom", True),
+        (MemoryError(), "gpu_oom", True),
+        (ModuleNotFoundError("No module named 'whisperx'"), "model_load_failed", False),
+        (FileNotFoundError("/models/large-v3/model.bin"), "model_load_failed", False),
+        (RuntimeError("Could not decode audio; ffmpeg failed"), "invalid_input", False),
+        (RuntimeError("CUDA error: device-side assert triggered"), "inference_error", True),
+        (ValueError("something nobody predicted"), "inference_error", True),
+    ],
+)
+def test_exception_classification_is_explicit_and_testable(exc, expected, retryable) -> None:
+    classified = classify_exception(exc)
+    assert classified.error_class == expected
+    assert classified.retryable is retryable
+
+
+def test_an_already_classified_error_passes_through_unchanged() -> None:
+    original = BackendError("capability_unsupported", "nope", retryable=False)
+    assert classify_exception(original) is original
+
+
+def test_a_classified_backend_error_keeps_no_path_or_message_detail() -> None:
+    classified = classify_exception(FileNotFoundError("/private/models/secret/model.bin"))
+    assert "/private" not in str(classified)
+    assert "model.bin" not in str(classified)
+
+
+def test_an_out_of_memory_load_failure_is_transient_and_retryable() -> None:
+    loader = StubLoader(error=RuntimeError("CUDA out of memory"))
+    instance = WhisperXBackend(config(), loader=loader, gpu_probe=lambda: {})
+    with pytest.raises(BackendError) as caught:
+        instance.load()
+    assert caught.value.error_class == "gpu_oom"
+    assert caught.value.retryable is True
+    assert instance.stage == STAGE_ERROR
+    assert instance.loaded is False
+    # A transient load failure is not cached as success: a retry really retries.
+    with pytest.raises(BackendError):
+        instance.load()
+    assert loader.calls == 2
+
+
+def test_a_missing_dependency_is_a_permanent_model_load_failure() -> None:
+    loader = StubLoader(error=ModuleNotFoundError("No module named 'whisperx'"))
+    instance = WhisperXBackend(config(), loader=loader, gpu_probe=lambda: {})
+    with pytest.raises(BackendError) as caught:
+        instance.load()
+    assert caught.value.error_class == "model_load_failed"
+    assert caught.value.retryable is False
+
+
+# --------------------------------------------------------------------------- #
+# 5. Pin enforcement
+# --------------------------------------------------------------------------- #
+
+
+def test_the_pinned_set_is_accepted() -> None:
+    verify_pinned_versions(dict(WHISPERX_PIN))
+
+
+def test_a_version_mismatch_refuses_to_load_without_echoing_values() -> None:
+    installed = dict(WHISPERX_PIN)
+    installed["whisperx"] = "0.0.0-unpinned"
+    with pytest.raises(BackendError) as caught:
+        verify_pinned_versions(installed)
+    assert caught.value.error_class == "model_load_failed"
+    assert caught.value.retryable is False
+    assert "whisperx" in str(caught.value)
+
+
+def test_a_missing_distribution_is_reported_as_missing() -> None:
+    installed = dict(WHISPERX_PIN)
+    installed["torch"] = None
+    with pytest.raises(BackendError) as caught:
+        verify_pinned_versions(installed)
+    assert "torch=missing" in str(caught.value)
+
+
+def test_installed_versions_reports_absence_instead_of_raising() -> None:
+    found = installed_versions({"definitely-not-a-real-distribution-xyz": "1.0"})
+    assert found == {"definitely-not-a-real-distribution-xyz": None}
+
+
+def test_a_backend_with_a_version_probe_refuses_a_mismatched_stack() -> None:
+    instance = WhisperXBackend(
+        config(),
+        loader=StubLoader(),
+        gpu_probe=lambda: {},
+        version_probe=lambda: {name: "mismatch" for name in WHISPERX_PIN},
+    )
+    with pytest.raises(BackendError) as caught:
+        instance.load()
+    assert caught.value.error_class == "model_load_failed"
+    assert instance.loaded is False
+
+
+def test_a_backend_with_a_matching_version_probe_loads() -> None:
+    instance = WhisperXBackend(
+        config(),
+        loader=StubLoader(),
+        gpu_probe=lambda: {},
+        version_probe=lambda: dict(WHISPERX_PIN),
+    )
+    instance.load()
+    assert instance.loaded is True
+
+
+# --------------------------------------------------------------------------- #
+# 6. Resident-model reuse and reload semantics
+# --------------------------------------------------------------------------- #
+
+
+def test_the_model_is_loaded_once_and_reused_across_jobs() -> None:
+    instance, loader = backend()
+    instance.load()
+    instance.load()
+    run(instance)
+    run(instance)
+    assert loader.calls == 1
+    assert instance.transcribe_calls == 2
+    assert instance.loaded is True
+
+
+def test_transcribe_loads_lazily_when_start_did_not() -> None:
+    instance, loader = backend()
+    run(instance)
+    assert loader.calls == 1
+
+
+def test_a_restart_reloads_from_the_cache_with_a_fresh_instance() -> None:
+    loader = StubLoader()
+    first = WhisperXBackend(config(), loader=loader, gpu_probe=lambda: {})
+    first.load()
+    second = WhisperXBackend(config(), loader=loader, gpu_probe=lambda: {})
+    second.load()
+    assert loader.calls == 2
+    assert first is not second
+
+
+def test_close_releases_the_model_and_a_later_load_reloads_it() -> None:
+    instance, loader = backend()
+    instance.load()
+    pipeline = instance._pipeline
+    instance.close()
+    assert instance.loaded is False
+    assert instance.stage == STAGE_UNLOADED
+    assert pipeline.closed == 1  # type: ignore[union-attr]
+    instance.load()
+    assert loader.calls == 2
+
+
+def test_terminate_is_best_effort_and_keeps_the_resident_model() -> None:
+    instance, loader = backend()
+    instance.load()
+    instance.terminate()
+    # `abort` (not `close`) is the stall response: it must not drop the model,
+    # because the redelivery has to find it still loaded.
+    assert instance._pipeline.aborted == 1  # type: ignore[union-attr]
+    assert instance._pipeline.closed == 0  # type: ignore[union-attr]
+    assert instance.loaded is True
+    run(instance)
+    assert loader.calls == 1
+
+
+# --------------------------------------------------------------------------- #
+# 7. Stage / GPU observation
+# --------------------------------------------------------------------------- #
+
+
+def test_observation_reports_the_frozen_gpu_shape_and_a_local_stage() -> None:
+    instance, _ = backend(gpu_probe=lambda: {"vram_free_bytes": 5, "vram_total_bytes": 9})
+    observation = instance.observation()
+    assert observation["gpu"] == {"vram_free_bytes": 5, "vram_total_bytes": 9}
+    assert set(observation["gpu"]) == {"vram_free_bytes", "vram_total_bytes"}
+    assert observation["stage"] == STAGE_UNLOADED
+    assert observation["resolved_model"] == DEFAULT_ASR_MODEL
+
+
+def test_an_unreadable_gpu_is_unknown_not_zero() -> None:
+    instance, _ = backend(
+        gpu_probe=lambda: {"vram_free_bytes": None, "vram_total_bytes": None}
+    )
+    assert instance.observation()["gpu"] == {
+        "vram_free_bytes": None,
+        "vram_total_bytes": None,
+    }
+
+
+def test_the_default_probe_never_invents_a_number() -> None:
+    from stt_hub.worker.whisperx_backend import _gpu_observation_or_unknown
+
+    observed = _gpu_observation_or_unknown()
+    assert set(observed) == {"vram_free_bytes", "vram_total_bytes"}
+    for value in observed.values():
+        assert value is None or (isinstance(value, int) and value >= 0)
+    if importlib.util.find_spec("torch") is None:
+        assert observed == {"vram_free_bytes": None, "vram_total_bytes": None}
+
+
+def test_the_stage_advances_to_ready_after_a_successful_run() -> None:
+    instance, _ = backend()
+    instance.load()
+    assert instance.stage == STAGE_READY
+    run(instance)
+    assert instance.stage == STAGE_READY
+
+
+# --------------------------------------------------------------------------- #
+# 8. Media handling (isolated task cache, never a caller path)
+# --------------------------------------------------------------------------- #
+
+
+def test_media_is_written_to_an_isolated_file_and_removed_afterwards(tmp_path) -> None:
+    instance, _ = backend(cfg=config(task_cache_dir=str(tmp_path)))
+    instance.load()
+    run(instance)
+    pipeline = instance._pipeline
+    assert len(pipeline.audio_paths) == 1  # type: ignore[union-attr]
+    path = pipeline.audio_paths[0]  # type: ignore[union-attr]
+    assert os.path.dirname(path) == str(tmp_path)
+    assert pipeline.existed_during_run == [True]  # type: ignore[union-attr]
+    assert not os.path.exists(path)
+
+
+def test_a_scratch_write_failure_is_classified_not_raised_raw() -> None:
+    def broken_writer(media, cfg):
+        raise OSError("no space left on device")
+
+    instance = WhisperXBackend(
+        config(),
+        loader=StubLoader(),
+        gpu_probe=lambda: {},
+        media_writer=broken_writer,
+    )
+    instance.load()
+    with pytest.raises(BackendError) as caught:
+        run(instance)
+    assert caught.value.error_class == "inference_error"
+    assert caught.value.retryable is True
+
+
+# --------------------------------------------------------------------------- #
+# 9. Configuration
+# --------------------------------------------------------------------------- #
+
+
+def test_configuration_defaults_are_the_pinned_models() -> None:
+    cfg = WhisperXConfig()
+    assert cfg.asr_model == DEFAULT_ASR_MODEL
+    assert cfg.diarization_model.startswith("pyannote/")
+    assert DEFAULT_PUBLIC_MODEL_ALIAS in cfg.advertised_models
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"batch_size": 0},
+        {"beam_size": 0},
+        {"asr_model": "  "},
+        {"device": ""},
+        {"min_speakers": 0},
+        {"max_speakers": 0},
+    ],
+)
+def test_an_invalid_configuration_is_refused(overrides) -> None:
+    with pytest.raises(WhisperXConfigError):
+        WhisperXConfig(**overrides)
+
+
+def test_configuration_from_env_reads_the_documented_variables(tmp_path) -> None:
+    secret = tmp_path / "hf.secret"
+    secret.write_text("hf-placeholder-token\n", encoding="utf-8")
+    cfg = WhisperXConfig.from_env(
+        {
+            "STT_HUB_WHISPERX_ASR_MODEL": "large-v2",
+            "STT_HUB_WHISPERX_SERVED_MODELS": "whisperx-large-v3,large-v2",
+            "STT_HUB_WHISPERX_LANGUAGE": "zh",
+            "STT_HUB_WHISPERX_BATCH_SIZE": "4",
+            "STT_HUB_WHISPERX_ALIGNMENT_MODELS": '{"zh": "align-zh"}',
+            "STT_HUB_WHISPERX_CACHE_DIR": str(tmp_path / "models"),
+            "STT_HUB_WHISPERX_LOCAL_FILES_ONLY": "false",
+            "STT_HUB_WHISPERX_HF_TOKEN_FILE": str(secret),
+        }
+    )
+    assert cfg.asr_model == "large-v2"
+    assert cfg.batch_size == 4
+    assert cfg.alignment_model_for("zh") == "align-zh"
+    assert cfg.preload_language() == "zh"
+    assert cfg.local_files_only is False
+    assert cfg.hf_token == "hf-placeholder-token"
+    assert cfg.model_cache_dir == str(tmp_path / "models")
+
+
+def test_configuration_from_env_accepts_lang_equals_model_pairs() -> None:
+    cfg = WhisperXConfig.from_env({"STT_HUB_WHISPERX_ALIGNMENT_MODELS": "en=wav2vec-en,zh=align-zh"})
+    assert cfg.alignment_model_for("zh") == "align-zh"
+    assert cfg.alignment_model_for("en") == "wav2vec-en"
+
+
+def test_a_malformed_alignment_map_is_refused() -> None:
+    with pytest.raises(WhisperXConfigError):
+        WhisperXConfig.from_env({"STT_HUB_WHISPERX_ALIGNMENT_MODELS": "zh"})
+    with pytest.raises(WhisperXConfigError):
+        WhisperXConfig.from_env({"STT_HUB_WHISPERX_ALIGNMENT_MODELS": "[1,2]"})
+    with pytest.raises(WhisperXConfigError):
+        WhisperXConfig.from_env({"STT_HUB_WHISPERX_LOCAL_FILES_ONLY": "maybe"})
+
+
+def test_a_redacted_configuration_carries_no_token_and_no_path() -> None:
+    cfg = WhisperXConfig(
+        hf_token="hf-super-secret-value",
+        model_cache_dir="/private/gpu/models",
+        task_cache_dir="/private/gpu/tasks",
+    )
+    summary = cfg.redacted()
+    assert summary["hf_token"] == "configured"
+    assert summary["model_cache_dir"] == "configured"
+    rendered = repr(cfg)
+    assert "hf-super-secret-value" not in rendered
+    assert "/private/gpu" not in rendered
+
+
+def test_served_models_come_from_the_worker_model_list_when_not_set_directly() -> None:
+    cfg = WhisperXConfig.from_env({"STT_HUB_WORKER_MODELS": "whisperx-large-v3"})
+    assert cfg.served_models == ("whisperx-large-v3",)

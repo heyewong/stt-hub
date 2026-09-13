@@ -1,0 +1,29 @@
+# Pinned GPU Worker stack for the stt-hub WhisperX backend (J6).
+#
+# Install this file into the GPU host's own virtual environment, never into the
+# NAS Server environment: the Server deliberately has no torch/whisperx
+# dependency (ADR-0002 keeps the GPU stack off the NAS).
+#
+#   python -m venv /opt/stt-hub-worker/venv
+#   /opt/stt-hub-worker/venv/bin/pip install -r deploy/worker/requirements-whisperx.txt
+#
+# CUDA toolkit 12.8 is a host prerequisite (WhisperX install guide). ffmpeg is
+# needed by torchcodec for audio decoding. Neither is a Python pin.
+#
+# Exact versions are checked at Worker startup by
+# `stt_hub.worker.whisperx_backend.verify_pinned_versions`; a mismatch is a
+# permanent `model_load_failed`, not a warning. The same numbers live in
+# WHISPERX_PIN in that module, and a test asserts the two agree.
+#
+# Transitive packages the resolver adds (torchcodec, lightning, opentelemetry,
+# transformers, huggingface-hub, numpy, ...) are intentionally NOT pinned here:
+# they are not part of the declared, checked pin. J8 captures the fully resolved
+# lock (`pip freeze`) on the target host as part of the deployment artifact.
+whisperx==3.8.6
+pyannote-audio==4.0.0
+torch==2.8.0
+torchaudio==2.8.0
+torchvision==0.23.0
+faster-whisper==1.2.0
+ctranslate2==4.5.0
+nltk==3.9.1

@@ -1,0 +1,1282 @@
+"""WhisperX backend adapter: the real GPU execution seam (J6 / R2).
+
+This module is the concrete :class:`~stt_hub.worker.backends.Backend` a single
+4070 Worker uses. It is **provider-neutral at the protocol boundary**: the
+harness hands it a :class:`~stt_hub.worker.backends.BackendRequest` and receives
+the frozen canonical result document (``contracts.validate_canonical_result``),
+never a WhisperX-shaped object. Everything WhisperX-specific - model names, the
+loader, the alignment/diarization stages, the pinned versions - stays inside.
+
+Honesty rules the adapter is built around (PRD section 6, contracts C04/C06):
+
+* **Capabilities come from the loaded pipeline, not from configuration intent.**
+  Before :meth:`WhisperXBackend.load` succeeds the adapter claims nothing
+  (``word_timestamps=False``, ``diarization=False``); afterwards it claims
+  exactly what the loaded pipeline reported (an alignment model that really
+  loaded, a diarization pipeline that really constructed). A capability the
+  pipeline did not load is never advertised, so the Server's capability
+  negotiation (protocol-v1 section 11) can fail a Job it could not honour instead
+  of the backend silently dropping an option.
+* **Timing is never fabricated.** Segment ``start``/``end`` are the values the
+  pipeline produced, or ``None`` (unknown). ``alignment_precision`` is
+  ``"word"`` only when word alignment actually ran *and* numeric timing exists;
+  a lying/partial pipeline is downgraded rather than trusted.
+* **Unsupported means refused, not degraded.** A request that needs word
+  alignment or diarization this Worker does not have, an unknown model, or an
+  unknown capability name raises a permanent ``BackendError`` (protocol-v1
+  sections 6/9/11). Nothing is dropped quietly.
+* **Failures are classified.** :func:`classify_exception` maps the real
+  exception families onto the protocol's permanent/transient vocabulary
+  (:data:`FAILURE_CLASS_TABLE`); an unknown failure defaults to **transient** so
+  a guess can never turn a retryable pipeline into a durable Job failure.
+
+Dependency policy (J6): the GPU stack is pinned by exact version in
+``deploy/worker/requirements-whisperx.txt`` and in :data:`WHISPERX_PIN`;
+:meth:`WhisperXBackend.load` refuses to run a stack other than the pinned one.
+Rationale, the model/cache configuration and the reused PoC findings (including
+the NLTK ``punkt_tab`` compatibility issue) are recorded in
+``docs/program/whisperx-pin.md``. Nothing here copies a credential, a proxy or a
+private path from the old PoC scripts: the Hugging Face token is a secret
+variable, the cache directory is configuration, and log/observation output is
+redacted.
+
+**Real-GPU boundary**: no assertion in this module's test suite loads real
+weights. The isolated unit tests inject a stub pipeline through the ``loader``
+seam; the adapter's structure, capability honesty, refusal paths, failure
+classification, observation fields and model-reuse semantics are what the local
+gate proves. Real whisper large-v3 / wav2vec2 / pyannote execution on the single
+4070 is B10 and stays **pending** until it is authorized (J8).
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import os
+import tempfile
+from dataclasses import dataclass, field
+from importlib import metadata as importlib_metadata
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+
+from stt_hub import contracts as c
+from stt_hub import secrets as secrets_module
+from stt_hub.worker.backends import (
+    BackendCancelled,
+    BackendCapabilities,
+    BackendError,
+    BackendRequest,
+)
+
+__all__ = [
+    "WHISPERX_BACKEND_NAME",
+    "WHISPERX_PIN",
+    "DEFAULT_ASR_MODEL",
+    "DEFAULT_DIARIZATION_MODEL",
+    "DEFAULT_PUBLIC_MODEL_ALIAS",
+    "WHISPERX_STAGES",
+    "STAGE_UNLOADED",
+    "STAGE_LOADING",
+    "STAGE_READY",
+    "STAGE_TRANSCRIBING",
+    "STAGE_ALIGNING",
+    "STAGE_DIARIZING",
+    "STAGE_ERROR",
+    "FAILURE_CLASS_TABLE",
+    "SUPPORTED_REQUEST_CAPABILITIES",
+    "classify_exception",
+    "installed_versions",
+    "verify_pinned_versions",
+    "PipelineOutput",
+    "WhisperXPipeline",
+    "WhisperXConfig",
+    "WhisperXConfigError",
+    "WhisperXBackend",
+    "new_whisperx_backend",
+]
+
+logger = logging.getLogger("stt_hub.worker.whisperx")
+
+#: ``backend`` value written into the canonical result provenance.
+WHISPERX_BACKEND_NAME = "whisperx"
+
+#: The pinned GPU stack (J6). Exact versions, checked at load time by
+#: :func:`verify_pinned_versions`; the distribution names are the PyPI names
+#: (``pyannote-audio``, not the import path ``pyannote.audio``). The pin is kept
+#: in code *and* in ``deploy/worker/requirements-whisperx.txt`` so the two can be
+#: cross-checked by a test and neither can drift silently.
+#:
+#: Lineage: ``whisperx==3.8.6`` requires ``pyannote-audio>=4.0.0``,
+#: ``faster-whisper>=1.2.0``, ``ctranslate2>=4.5.0``, ``nltk>=3.9.1`` and
+#: ``torch~=2.8.0``/``torchaudio~=2.8.0``; ``pyannote-audio==4.0.0`` requires
+#: ``torch>=2.8.0``/``torchaudio>=2.8.0``. The deltas between these numbers and
+#: the manifests are recorded in ``docs/program/whisperx-pin.md``. Transitive
+#: packages the solver adds (torchcodec, lightning, opentelemetry, ...) are not
+#: listed here: they are not part of the declared, checked pin, and J8 captures
+#: the resolved lock on the target host.
+WHISPERX_PIN: Mapping[str, str] = {
+    "whisperx": "3.8.6",
+    "pyannote-audio": "4.0.0",
+    "torch": "2.8.0",
+    "torchaudio": "2.8.0",
+    "torchvision": "0.23.0",
+    "faster-whisper": "1.2.0",
+    "ctranslate2": "4.5.0",
+    "nltk": "3.9.1",
+}
+
+#: The WhisperX ASR checkpoint actually loaded. ``large-v3`` is a WhisperX model
+#: name (the facade's own default model string is different; see
+#: :data:`DEFAULT_PUBLIC_MODEL_ALIAS`).
+DEFAULT_ASR_MODEL = "large-v3"
+
+#: The diarization pipeline released with pyannote.audio 4.x.
+DEFAULT_DIARIZATION_MODEL = "pyannote/speaker-diarization-community-1"
+
+#: The facade's public default model (``stt_hub.config.DEFAULT_MODEL_NAME``).
+#: It is accepted as an alias for :data:`DEFAULT_ASR_MODEL` so a client that
+#: omits ``model`` (and therefore receives the facade default in its command
+#: payload) is served rather than refused. The mapping is configuration, not a
+#: hidden rewrite: the concrete model is recorded in the pin document.
+DEFAULT_PUBLIC_MODEL_ALIAS = "whisperx-large-v3"
+
+#: Local (pre-wire) pipeline stages. protocol-v1 section 3.1's frozen phase
+#: vocabulary is ``loading``/``idle``/``working``/``error`` and its body has no
+#: ``stage`` field, so these finer stages are a **local observation** (harness
+#: attribute + log line); the wire-visible coarse stage is ``phase``. Adding a
+#: wire field would be an unversioned internal-protocol extension (C06).
+STAGE_UNLOADED = "unloaded"
+STAGE_LOADING = "loading"
+STAGE_READY = "ready"
+STAGE_TRANSCRIBING = "transcribing"
+STAGE_ALIGNING = "aligning"
+STAGE_DIARIZING = "diarizing"
+STAGE_ERROR = "error"
+WHISPERX_STAGES = frozenset(
+    {
+        STAGE_UNLOADED,
+        STAGE_LOADING,
+        STAGE_READY,
+        STAGE_TRANSCRIBING,
+        STAGE_ALIGNING,
+        STAGE_DIARIZING,
+        STAGE_ERROR,
+    }
+)
+
+#: Error classes this adapter can report, mapped to the protocol-v1 section 9
+#: classification and to the concrete condition that produces them. The table is
+#: the specification the tests assert against: every class here must classify
+#: exactly as declared, and the Server settles the permanent ones durably before
+#: allowing an ACK.
+#:
+#: * ``model_load_failed`` - the pinned stack is absent/mismatched, weights are
+#:   missing, the pipeline cannot be constructed. **Permanent**: retrying this
+#:   Worker cannot fix a broken deployment; an operator must.
+#: * ``gpu_oom`` - CUDA/host memory exhausted while loading or inferring.
+#:   **Transient**: another process may release VRAM, and the broker's
+#:   ``MaxDeliver`` bounds the retries; the operator remedy (smaller batch,
+#:   lighter compute type) is a configuration change.
+#: * ``inference_error`` - any other failure raised from inside the pipeline
+#:   (CUDA runtime, cudnn, a library bug). **Transient** by default.
+#: * ``invalid_input`` - the media could not be decoded / carries no usable
+#:   audio, or the pipeline produced a non-canonical document. **Permanent**.
+#: * ``capability_unsupported`` - the request needs a capability this Worker did
+#:   not load. **Permanent** (protocol-v1 section 11).
+#: * ``unsupported_option`` - an option value (an unknown model name) this
+#:   Worker does not serve. **Permanent**.
+#: * ``upstream_unavailable`` - the attempt reached the backend with no media
+#:   bytes (a source fetch that failed transiently). **Transient**.
+#: * ``pipeline_stalled`` - the harness cancelled the pipeline. **Transient**.
+FAILURE_CLASS_TABLE: Mapping[str, str] = {
+    "model_load_failed": "permanent",
+    "gpu_oom": "transient",
+    "inference_error": "transient",
+    "invalid_input": "permanent",
+    "capability_unsupported": "permanent",
+    "unsupported_option": "permanent",
+    "upstream_unavailable": "transient",
+    "pipeline_stalled": "transient",
+}
+
+#: The capability vocabulary a request may require. It is protocol-v1 section
+#: 11's closed set; anything else is refused rather than ignored.
+SUPPORTED_REQUEST_CAPABILITIES = frozenset({"word_timestamps", "diarization"})
+
+#: Environment variable names (read by :meth:`WhisperXConfig.from_env`). They are
+#: constants so a test can prove every one is registered in the strict env-file
+#: grammar (``stt_hub.secrets``) and documented in the templates.
+ENV_ASR_MODEL = "STT_HUB_WHISPERX_ASR_MODEL"
+ENV_SERVED_MODELS = "STT_HUB_WHISPERX_SERVED_MODELS"
+ENV_ALIGNMENT_MODELS = "STT_HUB_WHISPERX_ALIGNMENT_MODELS"
+ENV_ALIGNMENT_ENABLED = "STT_HUB_WHISPERX_ALIGNMENT_ENABLED"
+ENV_DIARIZATION_ENABLED = "STT_HUB_WHISPERX_DIARIZATION_ENABLED"
+ENV_DIARIZATION_MODEL = "STT_HUB_WHISPERX_DIARIZATION_MODEL"
+ENV_LANGUAGE = "STT_HUB_WHISPERX_LANGUAGE"
+ENV_DEVICE = "STT_HUB_WHISPERX_DEVICE"
+ENV_COMPUTE_TYPE = "STT_HUB_WHISPERX_COMPUTE_TYPE"
+ENV_BATCH_SIZE = "STT_HUB_WHISPERX_BATCH_SIZE"
+ENV_BEAM_SIZE = "STT_HUB_WHISPERX_BEAM_SIZE"
+ENV_VAD_METHOD = "STT_HUB_WHISPERX_VAD_METHOD"
+ENV_CACHE_DIR = "STT_HUB_WHISPERX_CACHE_DIR"
+ENV_TASK_CACHE_DIR = "STT_HUB_WHISPERX_TASK_CACHE_DIR"
+ENV_LOCAL_FILES_ONLY = "STT_HUB_WHISPERX_LOCAL_FILES_ONLY"
+ENV_HF_TOKEN = "STT_HUB_WHISPERX_HF_TOKEN"
+
+#: Every environment name this module reads, for the grammar/documentation
+#: consistency test.
+WHISPERX_ENV_NAMES: tuple[str, ...] = (
+    ENV_ASR_MODEL,
+    ENV_SERVED_MODELS,
+    ENV_ALIGNMENT_MODELS,
+    ENV_ALIGNMENT_ENABLED,
+    ENV_DIARIZATION_ENABLED,
+    ENV_DIARIZATION_MODEL,
+    ENV_LANGUAGE,
+    ENV_DEVICE,
+    ENV_COMPUTE_TYPE,
+    ENV_BATCH_SIZE,
+    ENV_BEAM_SIZE,
+    ENV_VAD_METHOD,
+    ENV_CACHE_DIR,
+    ENV_TASK_CACHE_DIR,
+    ENV_LOCAL_FILES_ONLY,
+    ENV_HF_TOKEN,
+)
+
+
+class WhisperXConfigError(ValueError):
+    """The WhisperX worker configuration is incomplete or malformed.
+
+    The message names the variable and the rule, never a value: a start-up
+    traceback must not leak the Hugging Face token or a private cache path.
+    """
+
+
+# --------------------------------------------------------------------------- #
+# Pin / version verification
+# --------------------------------------------------------------------------- #
+
+
+def installed_versions(distributions: Mapping[str, str] | None = None) -> dict[str, str | None]:
+    """The installed version of every pinned distribution (``None`` if absent).
+
+    Reads package metadata only - it never imports WhisperX or torch, so it is
+    safe to call from a unit test in an environment that has neither.
+    """
+    names = WHISPERX_PIN if distributions is None else distributions
+    found: dict[str, str | None] = {}
+    for name in names:
+        try:
+            found[name] = importlib_metadata.version(name)
+        except importlib_metadata.PackageNotFoundError:
+            found[name] = None
+        except Exception:  # pragma: no cover - defensive metadata failure
+            found[name] = None
+    return found
+
+
+def verify_pinned_versions(installed: Mapping[str, str | None] | None = None) -> None:
+    """Refuse to run a GPU stack that is not exactly the pinned one.
+
+    ``installed`` is injectable so the check is testable without installing a
+    multi-gigabyte stack; the default probes real package metadata. Raises a
+    **permanent** :class:`BackendError` (``model_load_failed``) naming the
+    packages that differ - never a path, a token or a value.
+    """
+    versions = installed_versions() if installed is None else dict(installed)
+    mismatched = [
+        name for name, pinned in WHISPERX_PIN.items() if versions.get(name) != pinned
+    ]
+    if not mismatched:
+        return
+    summary = ", ".join(f"{name}={versions.get(name) or 'missing'}" for name in sorted(mismatched))
+    raise BackendError(
+        "model_load_failed",
+        f"installed worker stack does not match the pinned versions ({summary})",
+        retryable=False,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Failure classification
+# --------------------------------------------------------------------------- #
+
+#: Exception type names that mean "the GPU/host allocator is exhausted".
+_OOM_TYPE_NAMES = frozenset(
+    {"OutOfMemoryError", "CudaOutOfMemoryError", "CUDAOutOfMemoryError", "MemoryError"}
+)
+
+#: Messages that mean the media could not be decoded. A decode failure is a
+#: property of the input, so retrying it on this Worker cannot help.
+_DECODE_MARKERS = (
+    "could not decode",
+    "failed to decode",
+    "failed to open",
+    "invalid data found",
+    "no audio",
+    "audio stream",
+    "ffmpeg",
+    "torchcodec",
+)
+
+#: Messages that mean the GPU runtime failed (as opposed to a decode problem).
+_GPU_MARKERS = ("cuda", "cudnn", "cublas", "cufft", "device-side", "nvml")
+
+
+def classify_exception(exc: BaseException) -> BackendError:
+    """Map a real pipeline exception onto the protocol's failure vocabulary.
+
+    The mapping is intentionally explicit and tested; the fallback is
+    **transient** ``inference_error`` because an unrecognised failure must never
+    be guessed into a durable Job failure (harness ``classify_failure`` treats
+    unknown classes as transient for the same reason).
+    """
+    if isinstance(exc, BackendError):
+        return exc
+    name = type(exc).__name__
+    text = str(exc).lower()
+
+    if name in _OOM_TYPE_NAMES or "out of memory" in text or "cuda oom" in text:
+        return BackendError("gpu_oom", "gpu memory exhausted", retryable=True)
+    if isinstance(exc, (ImportError, ModuleNotFoundError)):
+        return BackendError(
+            "model_load_failed", "a required backend dependency is missing", retryable=False
+        )
+    if isinstance(exc, (FileNotFoundError, IsADirectoryError)):
+        return BackendError(
+            "model_load_failed", "a required model or media file is missing", retryable=False
+        )
+    if any(marker in text for marker in _DECODE_MARKERS):
+        return BackendError(
+            "invalid_input", "the media could not be decoded", retryable=False
+        )
+    if any(marker in text for marker in _GPU_MARKERS):
+        return BackendError("inference_error", "the gpu runtime failed", retryable=True)
+    return BackendError("inference_error", "backend inference failed", retryable=True)
+
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+
+
+def _text(env: Mapping[str, str], name: str, *, required: bool = False) -> str | None:
+    raw = env.get(name)
+    if raw is None or not str(raw).strip():
+        if required:
+            raise WhisperXConfigError(f"{name} must be set and non-empty")
+        return None
+    return str(raw).strip()
+
+
+def _positive_int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = _text(env, name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw, 10)
+    except ValueError as exc:
+        raise WhisperXConfigError(f"{name} must be an integer") from exc
+    if value < 1:
+        raise WhisperXConfigError(f"{name} must be >= 1")
+    return value
+
+
+def _boolean(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = _text(env, name)
+    if raw is None:
+        return default
+    token = raw.lower()
+    if token in {"true", "1", "on", "yes"}:
+        return True
+    if token in {"false", "0", "off", "no"}:
+        return False
+    raise WhisperXConfigError(f"{name} must be true or false")
+
+
+def _name_list(env: Mapping[str, str], name: str) -> tuple[str, ...]:
+    raw = _text(env, name)
+    if raw is None:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _language_model_map(env: Mapping[str, str], name: str) -> tuple[tuple[str, str], ...]:
+    """Parse a per-language alignment-model map.
+
+    Two shapes are accepted because both are natural in a secret-free env file:
+    a JSON object (``{"zh": "path-or-name"}``) and a comma list of
+    ``lang=model`` pairs. An invalid shape is a configuration refusal, not a
+    silent empty map - a typo here would otherwise look like "alignment is
+    configured" while advertising nothing.
+    """
+    raw = _text(env, name)
+    if raw is None:
+        return ()
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError as exc:
+            raise WhisperXConfigError(f"{name} must be valid JSON") from exc
+        if not isinstance(parsed, Mapping):
+            raise WhisperXConfigError(f"{name} must be a JSON object")
+        items = []
+        for key, value in parsed.items():
+            if not isinstance(key, str) or not isinstance(value, str) or not value.strip():
+                raise WhisperXConfigError(f"{name} must map language codes to model names")
+            items.append((key.strip(), value.strip()))
+        return tuple(sorted(items))
+    items = []
+    for part in stripped.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        language, separator, model = token.partition("=")
+        if not separator or not language.strip() or not model.strip():
+            raise WhisperXConfigError(f"{name} entries must be lang=model")
+        items.append((language.strip(), model.strip()))
+    return tuple(sorted(items))
+
+
+@dataclass(frozen=True)
+class WhisperXConfig:
+    """Everything the GPU Worker needs to load and run WhisperX.
+
+    ``hf_token`` is a secret: it is ``repr=False`` and never appears in a
+    redacted summary. ``model_cache_dir``/``task_cache_dir`` are paths, so they
+    are reported as "configured"/"default" rather than echoed.
+    """
+
+    asr_model: str = DEFAULT_ASR_MODEL
+    #: Extra public model names this Worker serves, all resolved to
+    #: :attr:`asr_model`. ``DEFAULT_PUBLIC_MODEL_ALIAS`` is always included so the
+    #: facade's default model string is not refused.
+    served_models: tuple[str, ...] = ()
+    device: str = "cuda"
+    compute_type: str = "float16"
+    batch_size: int = 8
+    beam_size: int = 5
+    language: str | None = None
+    vad_method: str = "pyannote"
+    alignment_enabled: bool = True
+    #: Explicit ``(language_code, model_name_or_path)`` pairs. When set, the
+    #: language named by :attr:`language` (or the single entry) is preloaded so
+    #: the adapter can honestly advertise word alignment.
+    alignment_models: tuple[tuple[str, str], ...] = ()
+    diarization_enabled: bool = True
+    diarization_model: str = DEFAULT_DIARIZATION_MODEL
+    min_speakers: int | None = None
+    max_speakers: int | None = None
+    hf_token: str | None = field(default=None, repr=False)
+    model_cache_dir: str | None = None
+    task_cache_dir: str | None = None
+    local_files_only: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.asr_model, str) or not self.asr_model.strip():
+            raise WhisperXConfigError("the ASR model must be a non-empty name")
+        if not isinstance(self.device, str) or not self.device.strip():
+            raise WhisperXConfigError("the device must be a non-empty name")
+        if self.batch_size < 1:
+            raise WhisperXConfigError("the batch size must be >= 1")
+        if self.beam_size < 1:
+            raise WhisperXConfigError("the beam size must be >= 1")
+        if self.alignment_enabled and not self.alignment_models and not self.language:
+            # Honest capability requires a resolvable alignment language; without
+            # one the adapter cannot preload a model and therefore must not claim
+            # word alignment. This is a warning-grade configuration, not a
+            # refusal: transcribe-only serving is a legitimate deployment.
+            logger.warning("whisperx.alignment_configured_without_language")
+        if self.diarization_enabled and not self.hf_token:
+            # pyannote needs a Hugging Face token. Without one the pipeline
+            # cannot be constructed, so the capability will honestly be false.
+            logger.warning("whisperx.diarization_configured_without_token")
+        if self.min_speakers is not None and self.min_speakers < 1:
+            raise WhisperXConfigError("min_speakers must be >= 1")
+        if self.max_speakers is not None and self.max_speakers < 1:
+            raise WhisperXConfigError("max_speakers must be >= 1")
+
+    # -- derived facts ------------------------------------------------------ #
+
+    @property
+    def alias_map(self) -> dict[str, str]:
+        """Public model name -> the concrete WhisperX checkpoint."""
+        mapping = {name: self.asr_model for name in self.served_models if name}
+        mapping[DEFAULT_PUBLIC_MODEL_ALIAS] = self.asr_model
+        mapping[self.asr_model] = self.asr_model
+        return mapping
+
+    @property
+    def advertised_models(self) -> tuple[str, ...]:
+        """The served model names, in a stable order."""
+        return tuple(self.alias_map)
+
+    def preload_language(self) -> str | None:
+        """The language whose alignment model is loaded at start-up, if any."""
+        if not self.alignment_enabled:
+            return None
+        if self.language:
+            return self.language
+        if len(self.alignment_models) == 1:
+            return self.alignment_models[0][0]
+        return None
+
+    def alignment_model_for(self, language: str) -> str | None:
+        for code, model in self.alignment_models:
+            if code == language:
+                return model
+        return None
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "WhisperXConfig":
+        """Build the configuration from the strict environment grammar.
+
+        The mapping is run through :func:`stt_hub.secrets.load_environ`, so the
+        ``_FILE``/``$CREDENTIALS_DIRECTORY`` indirection works for the Hugging
+        Face token exactly as it does for every other credential. Values are
+        never echoed in a refusal.
+        """
+        merged = secrets_module.load_environ(os.environ if environ is None else environ)
+        served = _name_list(merged, ENV_SERVED_MODELS) or _name_list(merged, "STT_HUB_WORKER_MODELS")
+        hf_token = secrets_module.load_secret(ENV_HF_TOKEN, merged, required=False)
+        return cls(
+            asr_model=_text(merged, ENV_ASR_MODEL) or DEFAULT_ASR_MODEL,
+            served_models=served,
+            device=_text(merged, ENV_DEVICE) or "cuda",
+            compute_type=_text(merged, ENV_COMPUTE_TYPE) or "float16",
+            batch_size=_positive_int(merged, ENV_BATCH_SIZE, 8),
+            beam_size=_positive_int(merged, ENV_BEAM_SIZE, 5),
+            language=_text(merged, ENV_LANGUAGE),
+            vad_method=_text(merged, ENV_VAD_METHOD) or "pyannote",
+            alignment_enabled=_boolean(merged, ENV_ALIGNMENT_ENABLED, True),
+            alignment_models=_language_model_map(merged, ENV_ALIGNMENT_MODELS),
+            diarization_enabled=_boolean(merged, ENV_DIARIZATION_ENABLED, True),
+            diarization_model=_text(merged, ENV_DIARIZATION_MODEL) or DEFAULT_DIARIZATION_MODEL,
+            hf_token=hf_token,
+            model_cache_dir=_text(merged, ENV_CACHE_DIR),
+            task_cache_dir=_text(merged, ENV_TASK_CACHE_DIR),
+            local_files_only=_boolean(merged, ENV_LOCAL_FILES_ONLY, True),
+        )
+
+    def redacted(self) -> dict[str, Any]:
+        """A log/evidence-safe summary: no token, no path."""
+        return {
+            "asr_model": self.asr_model,
+            "served_models": list(self.advertised_models),
+            "device": self.device,
+            "compute_type": self.compute_type,
+            "batch_size": self.batch_size,
+            "beam_size": self.beam_size,
+            "language": self.language,
+            "vad_method": self.vad_method,
+            "alignment_enabled": self.alignment_enabled,
+            "alignment_languages": [code for code, _ in self.alignment_models],
+            "diarization_enabled": self.diarization_enabled,
+            "diarization_model": self.diarization_model,
+            "model_cache_dir": "configured" if self.model_cache_dir else "default",
+            "task_cache_dir": "configured" if self.task_cache_dir else "default",
+            "local_files_only": self.local_files_only,
+            "hf_token": "configured" if self.hf_token else "unset",
+        }
+
+    def __repr__(self) -> str:  # pragma: no cover - exercised through tests
+        return f"WhisperXConfig({self.redacted()!r})"
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline seam
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class PipelineOutput:
+    """The provider-neutral facts one pipeline run produced.
+
+    ``alignment`` is the pipeline's own claim (``"none"``/``"segment"``/
+    ``"word"``). The adapter re-checks it against the timings that actually came
+    back before it reaches the canonical document.
+    """
+
+    text: str
+    language: str
+    segments: tuple[Mapping[str, Any], ...]
+    alignment: str
+
+
+@runtime_checkable
+class WhisperXPipeline(Protocol):
+    """The loaded model set, behind one injectable seam.
+
+    A test substitutes a stub so every adapter decision (capability honesty,
+    refusal, canonical mapping, failure classification, reuse) is exercised
+    without CUDA or model weights. The production implementation is
+    :class:`_PinnedWhisperXPipeline`.
+    """
+
+    @property
+    def word_alignment(self) -> bool: ...
+
+    @property
+    def diarization(self) -> bool: ...
+
+    def run(
+        self,
+        audio_path: str,
+        *,
+        language: str | None,
+        diarize: bool,
+        word_timestamps: bool,
+        on_stage: Callable[[str], None],
+        on_progress: Callable[[float], None],
+        cancel: Callable[[], bool],
+    ) -> PipelineOutput: ...
+
+    def gpu_observation(self) -> Mapping[str, int | None]: ...
+
+    def abort(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+def _gpu_observation_or_unknown() -> dict[str, int | None]:
+    """Real VRAM probe. **Unknown stays ``None``, never ``0``.**
+
+    The probe is deliberately lazy: importing torch is only attempted when a
+    status heartbeat actually asks for an observation, and any failure (no
+    torch, no driver, no CUDA) degrades to "unknown" rather than a fabricated
+    number (protocol-v1 sections 3.1/12).
+    """
+    unknown: dict[str, int | None] = {"vram_free_bytes": None, "vram_total_bytes": None}
+    try:  # pragma: no cover - requires torch + a GPU
+        import torch
+    except Exception:
+        return unknown
+    try:  # pragma: no cover - requires torch + a GPU
+        if not torch.cuda.is_available():
+            return unknown
+        free, total = torch.cuda.mem_get_info()
+        return {"vram_free_bytes": int(free), "vram_total_bytes": int(total)}
+    except Exception:
+        return unknown
+
+
+def _cache_keyword(func: Callable[..., Any], candidates: tuple[str, ...]) -> str | None:
+    """The cache-directory keyword this WhisperX build actually accepts.
+
+    WhisperX renamed this argument across releases (``model_dir`` ->
+    ``download_root`` on some calls). Probing the signature and passing the
+    supported name keeps the pin's cache configuration effective instead of
+    silently passing an argument the callee would reject or drop.
+    """
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):  # pragma: no cover - builtins/C callables
+        return candidates[0]
+    if any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
+        return candidates[0]
+    for candidate in candidates:
+        if candidate in parameters:
+            return candidate
+    return None
+
+
+class _PinnedWhisperXPipeline:
+    """The production pipeline: WhisperX ASR + optional align + optional pyannote.
+
+    Loaded once by :meth:`WhisperXBackend.load` and reused for every Job
+    (PRD section 6: the model is resident in the Worker). Each ``run`` performs
+    only the stages the request asked for, checks cancellation between stages,
+    and reports its stage on the local observation channel. It never invents a
+    progress percentage: ``on_progress`` is only called with values WhisperX
+    really produced, and today that means it is not called at all.
+    """
+
+    def __init__(
+        self,
+        config: WhisperXConfig,
+        *,
+        whisperx: Any,
+        asr: Any,
+        align: Any = None,
+        align_metadata: Any = None,
+        diarize: Any = None,
+    ) -> None:
+        self._config = config
+        self._whisperx = whisperx
+        self._asr = asr
+        self._align = align
+        self._align_metadata = align_metadata
+        self._diarize = diarize
+
+    @property
+    def word_alignment(self) -> bool:
+        return self._align is not None
+
+    @property
+    def diarization(self) -> bool:
+        return self._diarize is not None
+
+    def gpu_observation(self) -> Mapping[str, int | None]:
+        return _gpu_observation_or_unknown()
+
+    def abort(self) -> None:
+        """Best-effort stall response: free cached allocator blocks only.
+
+        Crucially this does **not** drop the resident model set: a stall is a
+        transient failure and the broker redelivers, so the retry must find the
+        model still loaded. Hard interruption of an in-flight CUDA kernel is not
+        promised (protocol-v1 section 10).
+        """
+        try:  # pragma: no cover - requires torch
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            return
+
+    def close(self) -> None:
+        """Release the resident model set. No claim about hard CUDA interruption."""
+        self._asr = None
+        self._align = None
+        self._diarize = None
+        try:  # pragma: no cover - requires torch
+            import torch
+
+            torch.cuda.empty_cache()
+        except Exception:
+            return
+
+    def _align_model_for(self, language: str) -> tuple[Any, Any]:
+        if self._align is not None:
+            return self._align, self._align_metadata
+        model_name = self._config.alignment_model_for(language)
+        kwargs: dict[str, Any] = {}
+        cache_key = _cache_keyword(self._whisperx.load_align_model, ("model_dir", "download_root"))
+        if self._config.model_cache_dir and cache_key:
+            kwargs[cache_key] = self._config.model_cache_dir
+        if self._config.local_files_only:
+            kwargs["model_cache_only"] = True
+        model, metadata = self._whisperx.load_align_model(
+            language_code=language,
+            device=self._config.device,
+            model_name=model_name,
+            **kwargs,
+        )
+        self._align = model
+        self._align_metadata = metadata
+        return model, metadata
+
+    def run(
+        self,
+        audio_path: str,
+        *,
+        language: str | None,
+        diarize: bool,
+        word_timestamps: bool,
+        on_stage: Callable[[str], None],
+        on_progress: Callable[[float], None],
+        cancel: Callable[[], bool],
+    ) -> PipelineOutput:
+        if cancel():
+            raise BackendCancelled()
+        on_stage(STAGE_TRANSCRIBING)
+        audio = self._whisperx.load_audio(audio_path)
+        result = self._asr.transcribe(
+            audio,
+            batch_size=self._config.batch_size,
+            language=language or self._config.language,
+        )
+        if cancel():
+            raise BackendCancelled()
+        detected = result.get("language") or language or self._config.language or "und"
+        segments = [dict(segment) for segment in result.get("segments") or []]
+        alignment = "segment" if _has_timing(segments) else "none"
+
+        if word_timestamps:
+            on_stage(STAGE_ALIGNING)
+            model, metadata = self._align_model_for(str(detected))
+            aligned = self._whisperx.align(
+                segments,
+                model,
+                metadata,
+                audio,
+                self._config.device,
+                return_char_alignments=False,
+            )
+            segments = [dict(segment) for segment in aligned.get("segments") or []]
+            alignment = "word" if _has_timing(segments) else "none"
+            if cancel():
+                raise BackendCancelled()
+
+        if diarize:
+            on_stage(STAGE_DIARIZING)
+            speaker_turns = self._diarize(
+                audio,
+                min_speakers=self._config.min_speakers,
+                max_speakers=self._config.max_speakers,
+            )
+            labelled = self._whisperx.assign_word_speakers(
+                speaker_turns, {"segments": segments, "language": detected}
+            )
+            segments = [dict(segment) for segment in labelled.get("segments") or []]
+
+        text = " ".join(
+            str(segment.get("text", "")).strip() for segment in segments if segment.get("text")
+        )
+        return PipelineOutput(
+            text=text, language=str(detected), segments=tuple(segments), alignment=alignment
+        )
+
+
+def _has_timing(segments: Any) -> bool:
+    """True when at least one segment carries a finite numeric ``start``/``end``."""
+    if not isinstance(segments, (list, tuple)):
+        return False
+    for segment in segments:
+        if not isinstance(segment, Mapping):
+            continue
+        start = segment.get("start")
+        end = segment.get("end")
+        if _is_number(start) and _is_number(end):
+            return True
+    return False
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _load_pinned_pipeline(config: WhisperXConfig) -> _PinnedWhisperXPipeline:
+    """The production loader: import WhisperX, load the resident model set.
+
+    This is the only place that imports WhisperX, and it is never reached by the
+    local (no-GPU) tests - they inject their own loader. The real call is part of
+    the B10 gate that stays pending until a single 4070 run is authorized.
+    """
+    verify_pinned_versions()
+    try:
+        import whisperx  # noqa: F401 - imported for the attribute seam below
+    except ImportError as exc:
+        raise BackendError(
+            "model_load_failed",
+            "whisperx is not installed in this worker environment",
+            retryable=False,
+        ) from exc
+
+    cache_kwargs: dict[str, Any] = {}
+    cache_key = _cache_keyword(whisperx.load_model, ("download_root", "model_dir"))
+    if config.model_cache_dir and cache_key:
+        cache_kwargs[cache_key] = config.model_cache_dir
+    if config.local_files_only:
+        cache_kwargs["local_files_only"] = True
+    asr = whisperx.load_model(
+        config.asr_model,
+        config.device,
+        compute_type=config.compute_type,
+        **cache_kwargs,
+    )
+
+    align = None
+    align_metadata = None
+    preload_language = config.preload_language()
+    if preload_language:
+        align_kwargs: dict[str, Any] = {}
+        align_cache_key = _cache_keyword(
+            whisperx.load_align_model, ("model_dir", "download_root")
+        )
+        if config.model_cache_dir and align_cache_key:
+            align_kwargs[align_cache_key] = config.model_cache_dir
+        if config.local_files_only:
+            align_kwargs["model_cache_only"] = True
+        align, align_metadata = whisperx.load_align_model(
+            language_code=preload_language,
+            device=config.device,
+            model_name=config.alignment_model_for(preload_language),
+            **align_kwargs,
+        )
+
+    diarize = None
+    if config.diarization_enabled and config.hf_token:
+        try:
+            from whisperx.diarize import DiarizationPipeline
+        except ImportError:  # pragma: no cover - older WhisperX layout
+            from whisperx import DiarizationPipeline  # type: ignore[attr-defined]
+
+        diarize = DiarizationPipeline(
+            model_name=config.diarization_model,
+            token=config.hf_token,
+            device=config.device,
+        )
+
+    return _PinnedWhisperXPipeline(
+        config,
+        whisperx=whisperx,
+        asr=asr,
+        align=align,
+        align_metadata=align_metadata,
+        diarize=diarize,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# The backend
+# --------------------------------------------------------------------------- #
+
+
+class WhisperXBackend:
+    """The provider-neutral backend the harness drives on the GPU Worker.
+
+    The model set is loaded **once** (:meth:`load`) and reused for every Job;
+    ``load`` is idempotent, so a restart reloads from the configured cache while
+    a running process never reloads. ``terminate`` is best-effort only - the
+    protocol does not promise CUDA interruption (protocol-v1 section 10).
+    """
+
+    name = WHISPERX_BACKEND_NAME
+
+    def __init__(
+        self,
+        config: WhisperXConfig | None = None,
+        *,
+        loader: Callable[[WhisperXConfig], WhisperXPipeline] | None = None,
+        gpu_probe: Callable[[], Mapping[str, int | None]] | None = None,
+        version_probe: Callable[[], Mapping[str, str | None]] | None = None,
+        media_writer: Callable[[bytes, WhisperXConfig], str] | None = None,
+    ) -> None:
+        self._config = config or WhisperXConfig()
+        self._loader = loader or _load_pinned_pipeline
+        #: The version check runs inside the default loader; an injected loader
+        #: may still supply a probe so the pin gate is testable on its own.
+        self._version_probe = version_probe
+        self._gpu_probe = gpu_probe or _gpu_observation_or_unknown
+        self._media_writer = media_writer or _write_media_to_task_cache
+        self._pipeline: WhisperXPipeline | None = None
+        self._load_error: BackendError | None = None
+        self._closed = False
+        self._stage = STAGE_UNLOADED
+        #: Observation counters (asserted by tests; safe to log).
+        self.load_calls = 0
+        self.transcribe_calls = 0
+
+    # -- observation -------------------------------------------------------- #
+
+    @property
+    def stage(self) -> str:
+        """The current local pipeline stage (never a wire field; see module doc)."""
+        return self._stage
+
+    @property
+    def resolved_model(self) -> str:
+        """The concrete WhisperX checkpoint this Worker serves (local, not wire)."""
+        return self._config.asr_model
+
+    def observation(self) -> Mapping[str, Any]:
+        """Stage + GPU observation for the harness heartbeat.
+
+        The ``gpu`` sub-mapping is exactly protocol-v1 section 3.1's
+        ``gpu.vram_free_bytes``/``gpu.vram_total_bytes`` shape, so the harness can
+        forward it unchanged; unknown stays ``None``.
+        """
+        return {"stage": self._stage, "gpu": dict(self._gpu_probe()), "resolved_model": self.resolved_model}
+
+    # -- capabilities ------------------------------------------------------- #
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        """What the backend can really do *right now*.
+
+        Before a successful :meth:`load` this claims nothing beyond the model
+        names it intends to serve. A capability is advertised only after the
+        corresponding model set actually loaded: claiming word alignment or
+        diarization from configuration alone is exactly the lie protocol-v1
+        section 11 has no way to correct.
+        """
+        pipeline = self._pipeline
+        return BackendCapabilities(
+            word_timestamps=bool(pipeline is not None and pipeline.word_alignment),
+            diarization=bool(pipeline is not None and pipeline.diarization),
+            models=self._config.advertised_models,
+        )
+
+    @property
+    def requires_source(self) -> bool:
+        """WhisperX needs the media bytes; the Worker fetches them per attempt."""
+        return True
+
+    @property
+    def config(self) -> WhisperXConfig:
+        return self._config
+
+    @property
+    def loaded(self) -> bool:
+        return self._pipeline is not None
+
+    # -- lifecycle ---------------------------------------------------------- #
+
+    def load(self) -> None:
+        """Load the resident model set once; idempotent after success.
+
+        Raises a classified :class:`BackendError`: a broken pin/dependency/weight
+        set is a **permanent** ``model_load_failed``; an out-of-memory failure is
+        a **transient** ``gpu_oom``. A failed load is *not* cached as success, so
+        a retry after the operator frees VRAM tries again.
+        """
+        if self._pipeline is not None:
+            return
+        self._stage = STAGE_LOADING
+        self.load_calls += 1
+        if self._version_probe is not None:
+            try:
+                verify_pinned_versions(self._version_probe())
+            except BackendError as exc:
+                self._stage = STAGE_ERROR
+                self._load_error = exc
+                raise
+        try:
+            self._pipeline = self._loader(self._config)
+        except BackendError as exc:
+            self._stage = STAGE_ERROR
+            self._load_error = exc
+            raise
+        except BaseException as exc:  # noqa: BLE001 - every loader failure is classified
+            classified = classify_exception(exc)
+            self._stage = STAGE_ERROR
+            self._load_error = classified
+            raise classified from exc
+        self._load_error = None
+        self._closed = False
+        self._stage = STAGE_READY
+        logger.info("whisperx.loaded", extra=self._config.redacted())
+
+    def close(self) -> None:
+        """Release the pipeline (best effort) so a later ``load`` reloads it."""
+        pipeline, self._pipeline = self._pipeline, None
+        self._closed = True
+        self._stage = STAGE_UNLOADED
+        if pipeline is not None:
+            try:
+                pipeline.close()
+            except Exception as exc:  # pragma: no cover - best effort by contract
+                logger.warning("whisperx.close_failed", extra={"error_type": type(exc).__name__})
+
+    def terminate(self) -> None:
+        """Best-effort local termination hook; no CUDA-interruption claim.
+
+        A stall is transient: this frees cached allocator blocks so a redelivery
+        has a chance, and deliberately keeps the resident model set loaded so the
+        retry does not pay (or fail) a reload.
+        """
+        pipeline = self._pipeline
+        if pipeline is None:
+            return
+        abort = getattr(pipeline, "abort", None)
+        if not callable(abort):  # pragma: no cover - protocol-complete pipelines have it
+            return
+        try:
+            abort()
+        except Exception as exc:  # pragma: no cover - best effort by contract
+            logger.warning("whisperx.terminate_failed", extra={"error_type": type(exc).__name__})
+
+    # -- execution ---------------------------------------------------------- #
+
+    def transcribe(
+        self,
+        request: BackendRequest,
+        *,
+        cancel: Callable[[], bool],
+        progress: Callable[[float], None],
+    ) -> Mapping[str, Any]:
+        if self._pipeline is None:
+            self.load()
+        pipeline = self._pipeline
+        assert pipeline is not None  # load() either sets it or raises
+        self.transcribe_calls += 1
+        self._refuse_unsupported(request)
+        if request.media is None:
+            # The harness deliberately does not fail the Job when a media fetch
+            # blips; reaching the backend with no bytes is therefore a
+            # *transient* source problem, not a permanent one.
+            raise BackendError(
+                "upstream_unavailable", "no media bytes were supplied for this attempt", retryable=True
+            )
+
+        try:
+            audio_path = self._media_writer(bytes(request.media), self._config)
+        except BaseException as exc:  # noqa: BLE001 - the scratch write is classified too
+            self._stage = STAGE_ERROR
+            raise classify_exception(exc) from exc
+        try:
+            output = pipeline.run(
+                audio_path,
+                language=request.language,
+                diarize=bool(request.diarize or "diarization" in request.required_capabilities),
+                word_timestamps=bool(
+                    request.word_timestamps or "word_timestamps" in request.required_capabilities
+                ),
+                on_stage=self._note_stage,
+                on_progress=progress,
+                cancel=cancel,
+            )
+        except BackendError:
+            self._stage = STAGE_ERROR
+            raise
+        except BaseException as exc:  # noqa: BLE001 - classified, never re-raised raw
+            self._stage = STAGE_ERROR
+            raise classify_exception(exc) from exc
+        finally:
+            _remove_quietly(audio_path)
+        self._stage = STAGE_READY
+        return self._canonical(output, request)
+
+    def _note_stage(self, stage: str) -> None:
+        if stage in WHISPERX_STAGES:
+            self._stage = stage
+            logger.debug("whisperx.stage", extra={"stage": stage})
+
+    def _refuse_unsupported(self, request: BackendRequest) -> None:
+        """Refuse anything this loaded model set cannot honour, loudly.
+
+        Nothing here degrades an option: a request that needs word alignment or
+        diarization this Worker did not load, names an unknown model, or asks for
+        a capability outside protocol-v1 section 11's vocabulary is a permanent
+        failure the Server settles durably - never a silently thinner result.
+        """
+        capabilities = self.capabilities
+        required = set(request.required_capabilities)
+        unknown = sorted(required - SUPPORTED_REQUEST_CAPABILITIES)
+        if unknown:
+            raise BackendError(
+                "capability_unsupported",
+                f"request requires an unknown capability ({', '.join(unknown)})",
+                retryable=False,
+            )
+        if (request.diarize or "diarization" in required) and not capabilities.diarization:
+            raise BackendError(
+                "capability_unsupported",
+                "diarization was requested but no diarization pipeline is loaded",
+                retryable=False,
+            )
+        wants_words = bool(request.word_timestamps or "word_timestamps" in required)
+        if wants_words and not capabilities.word_timestamps:
+            raise BackendError(
+                "capability_unsupported",
+                "word alignment was requested but no alignment model is loaded",
+                retryable=False,
+            )
+        model = request.model
+        if isinstance(model, str) and model and model not in self._config.alias_map:
+            raise BackendError(
+                "unsupported_option",
+                "the requested model is not served by this worker",
+                retryable=False,
+            )
+
+    def _canonical(self, output: PipelineOutput, request: BackendRequest) -> Mapping[str, Any]:
+        """Map a pipeline result onto the frozen canonical document.
+
+        The honesty gates live here, so a partial or lying pipeline cannot put a
+        false claim on the wire:
+
+        * a non-string segment text is dropped (never coerced);
+        * ``start``/``end`` are passed through only when they are finite numbers -
+          ``None``/missing stays unknown, never ``0``;
+        * ``alignment_precision`` is ``"word"`` only when word alignment was
+          actually requested *and* real timing came back, otherwise it is at
+          most ``"segment"``/``"none"``;
+        * ``speaker`` is kept only when diarization was requested.
+        """
+        diarize = bool(request.diarize or "diarization" in request.required_capabilities)
+        word_requested = bool(
+            request.word_timestamps or "word_timestamps" in request.required_capabilities
+        )
+        segments: list[dict[str, Any]] = []
+        for segment in output.segments:
+            if not isinstance(segment, Mapping):
+                continue
+            text = segment.get("text")
+            if not isinstance(text, str):
+                continue
+            entry: dict[str, Any] = {"text": text}
+            for field_name in ("start", "end"):
+                value = segment.get(field_name)
+                if value is None:
+                    continue
+                if not _is_number(value):
+                    raise BackendError(
+                        "invalid_input",
+                        f"pipeline produced a non-numeric segment {field_name}",
+                        retryable=False,
+                    )
+                entry[field_name] = float(value)
+            speaker = segment.get("speaker")
+            entry["speaker"] = speaker if diarize and isinstance(speaker, str) else None
+            segments.append(entry)
+
+        alignment = output.alignment if output.alignment in {"none", "segment", "word"} else "none"
+        if alignment == "word" and (not word_requested or not _has_timing(segments)):
+            alignment = "segment" if _has_timing(segments) else "none"
+        if alignment == "segment" and not _has_timing(segments):
+            alignment = "none"
+
+        document = {
+            "text": output.text,
+            "language": output.language or "und",
+            "segments": segments,
+            "alignment_precision": alignment,
+            "backend": WHISPERX_BACKEND_NAME,
+            # The canonical result carries the Job's model (the same rule the
+            # synthetic backend and the legacy normalizer follow); the concrete
+            # WhisperX checkpoint is pinned in configuration and recorded in
+            # docs/program/whisperx-pin.md.
+            "model": request.model or self._config.asr_model,
+            "schema_version": c.SCHEMA_VERSION,
+        }
+        try:
+            return c.validate_canonical_result(document)
+        except ValueError as exc:
+            raise BackendError(
+                "invalid_input", "the pipeline produced a non-canonical document", retryable=False
+            ) from exc
+
+
+# --------------------------------------------------------------------------- #
+# Media handling
+# --------------------------------------------------------------------------- #
+
+
+def _write_media_to_task_cache(media: bytes, config: WhisperXConfig) -> str:
+    """Write the attempt's bytes into an isolated task-cache file.
+
+    The Worker never accepts a caller-supplied local path (protocol-v1 section
+    7): the media arrives as bytes and is written to a fresh file inside the
+    configured task cache (or the platform temp directory). The file is mode
+    0600 by construction and removed after the run.
+    """
+    directory = config.task_cache_dir
+    handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed explicitly below
+        mode="wb", prefix="stt-hub-attempt-", suffix=".media", dir=directory, delete=False
+    )
+    try:
+        handle.write(media)
+        handle.flush()
+        os.fsync(handle.fileno())
+    finally:
+        handle.close()
+    return handle.name
+
+
+def _remove_quietly(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:  # pragma: no cover - already gone
+        return
+
+
+def new_whisperx_backend(config: WhisperXConfig | None = None) -> WhisperXBackend:
+    """Convenience constructor used by the Worker entrypoint."""
+    return WhisperXBackend(config)

@@ -100,6 +100,14 @@ TRANSIENT_ERROR_CLASSES = frozenset(
         "upstream_unavailable",
         "internal_error",
         "pipeline_error",
+        # J6 WhisperX backend classes. ``gpu_oom`` is transient on purpose: a
+        # retry after another process releases VRAM (or the operator lowers the
+        # batch size) can succeed, and the broker's MaxDeliver bounds the
+        # attempts; ``inference_error`` is the explicit bucket for every other
+        # failure raised inside the pipeline, so an unrecognised failure never
+        # becomes durable canonical state by accident.
+        "gpu_oom",
+        "inference_error",
     }
 )
 
@@ -228,6 +236,12 @@ class WorkerHarness:
         self.source_refreshes = 0
         self.local_permanent_failures: dict[str, int] = {}
         self.stale_refusals = 0
+        #: The backend's own coarse stage, when it reports one (J6). This is a
+        #: **local** observation: protocol-v1 section 3.1's status body has no
+        #: ``stage`` field and its phase vocabulary is the frozen
+        #: ``loading``/``idle``/``working``/``error`` set, so the wire-visible
+        #: stage stays ``phase`` and this finer value is only logged/asserted.
+        self.backend_stage: str | None = None
 
     # -- lifecycle ---------------------------------------------------------- #
 
@@ -236,11 +250,39 @@ class WorkerHarness:
         return self._config
 
     async def start(self) -> None:
-        """Connect the consumer and report the ``loading`` phase."""
+        """Connect the consumer, load the backend, report ``idle``.
+
+        A backend that exposes a ``load`` hook (the J6 WhisperX adapter) has its
+        resident model set loaded here, inside the reported ``loading`` phase, so
+        the first delivery never pays the load cost while holding the broker
+        window. A load failure is reported as the ``error`` phase with its
+        classified ``error_class`` and then raised: the Worker stops rather than
+        spinning on a broken GPU deployment (the same choice ``run_forever``
+        makes for a bad credential). Backends without a hook - the synthetic one
+        - are unaffected.
+        """
         await self._consumer.start()
         self._started = True
         await self._report_status("loading")
+        await self._load_backend()
         await self._report_status("idle")
+
+    async def _load_backend(self) -> None:
+        loader = getattr(self._backend, "load", None)
+        if not callable(loader):
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(None, loader)
+        except BackendError as exc:
+            await self._report_status("error", error_class=exc.error_class)
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            classified = BackendError(
+                "model_load_failed", "the backend failed to load", retryable=False
+            )
+            await self._report_status("error", error_class=classified.error_class)
+            raise classified from exc
 
     async def stop(self) -> None:
         """Stop the consumer; leave the last reported observation as it is.
@@ -821,9 +863,24 @@ class WorkerHarness:
     # -- observation -------------------------------------------------------- #
 
     async def _report_status(self, phase: str, **extra: Any) -> None:
-        """Worker heartbeat. Observation only - never an authorization lever."""
+        """Worker heartbeat. Observation only - never an authorization lever.
+
+        When the backend exposes an ``observation`` hook (the J6 WhisperX
+        adapter), its GPU facts are merged into the body under the frozen
+        protocol-v1 section 3.1 ``gpu`` shape and its finer stage is recorded
+        locally. Unknown stays unknown: a probe that cannot read VRAM reports
+        ``None``, and the harness never substitutes ``0``.
+        """
         if phase not in WORKER_PHASES:  # pragma: no cover - internal callers only
             phase = "error"
+        observation = self._backend_observation()
+        if observation is not None:
+            stage = observation.get("stage")
+            if isinstance(stage, str) and stage:
+                self.backend_stage = stage
+            gpu = observation.get("gpu")
+            if isinstance(gpu, Mapping) and "gpu" not in extra:
+                extra["gpu"] = dict(gpu)
         try:
             await self._internal.status(
                 phase=phase,
@@ -834,6 +891,24 @@ class WorkerHarness:
         except InternalTransportError:
             # A status heartbeat that cannot be delivered is not a Job failure.
             logger.warning("worker.status_unreachable", extra={"phase": phase})
+
+    def _backend_observation(self) -> Mapping[str, Any] | None:
+        """The backend's observation mapping, or ``None`` when it has none.
+
+        A broken probe must not break the heartbeat: it is observation, and the
+        protocol says a status report never decides a Job's fate.
+        """
+        hook = getattr(self._backend, "observation", None)
+        if not callable(hook):
+            return None
+        try:
+            value = hook()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "worker.backend_observation_failed", extra={"error_type": type(exc).__name__}
+            )
+            return None
+        return value if isinstance(value, Mapping) else None
 
     async def _report_progress(self, attempt_id: str, value: float) -> None:
         try:
