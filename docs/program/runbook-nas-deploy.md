@@ -194,7 +194,8 @@ What to expect:
   token. `/v1/transcriptions` is `401` with the operator token. `/internal/v1`
   needs all three of `X-Worker-Id`, the worker bearer token and
   `X-Protocol-Version: 1`.
-* `/metrics` answers `200` (~168 lines).
+* `/metrics` answers `200`; the line count grows with the set of label values
+  observed (168 at first check, ~290 after a few hundred Jobs).
 
 ### Transport end-to-end, without a GPU
 

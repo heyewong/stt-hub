@@ -721,7 +721,9 @@ cmd_harness() {
       nas_sudo "$DOCKER logs --tail 60 stt-hub-worker-harness"
       ;;
     ps)
-      nas_sudo "$DOCKER ps -a --filter name=stt-hub-worker-harness --format '{{.Names}} {{.Status}}'"
+      # `|| true`: the honest answer to "is the harness running" is one line or
+      # nothing at all, not a non-zero exit that reads like a driver failure.
+      nas_sudo "$DOCKER ps -a --filter name=stt-hub-worker-harness --format '{{.Names}} {{.Status}}'" || true
       ;;
     *)
       die "usage: harness start|stop|logs|ps"
