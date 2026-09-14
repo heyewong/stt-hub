@@ -126,7 +126,6 @@ _JOB_ID_RE = re.compile(r"^tr_[0-9a-f]{32}$")
 #: *local* hint only - the Server is the gate. If the estimate is wrong the
 #: harness falls back to the artifact path on the Server's 413.
 _INLINE_RESULT_MAX_BYTES = 1048576
-_MIN_FETCH_TIMEOUT_SECONDS = 0.001
 _MAX_QUIET_POLL_SLEEP_SECONDS = 0.25
 
 #: Internal refusal code -> the local ``error_class`` the Server's ``fail`` route
@@ -334,6 +333,13 @@ class WorkerHarness:
         while not stop_event.is_set():
             await self._maybe_report_status_heartbeat()
             poll_timeout = self._fetch_timeout_until_heartbeat(fetch_timeout)
+            if poll_timeout == 0.0:
+                # The heartbeat deadline was consumed by the preceding
+                # await, so there is no positive fetch window left. Do not
+                # pass timeout=0 to nats-py; yield and let the next iteration
+                # either report the heartbeat or obtain a fresh window.
+                await self._sleep(0.0)
+                continue
             outcome = await self.run_once(fetch_timeout=poll_timeout)
             if outcome.action == STOPPED:
                 # A configuration error (bad credential / unsupported version):
@@ -348,24 +354,27 @@ class WorkerHarness:
 
     def _fetch_timeout_until_heartbeat(self, fetch_timeout: float | None) -> float | None:
         """Bound a quiet pull so the next status heartbeat cannot be starved."""
+        requested = None if fetch_timeout is None else float(fetch_timeout)
+        # ``0.0`` is an internal sentinel meaning "skip fetch". It is never
+        # passed to the broker, whose nats-py contract requires a positive
+        # timeout. A caller-supplied non-positive timeout is treated the same
+        # way rather than being forwarded.
+        if requested is not None and requested <= 0.0:
+            return 0.0
         if not self._started or self._last_status_at is None:
-            if fetch_timeout is None:
-                return None
-            return max(_MIN_FETCH_TIMEOUT_SECONDS, float(fetch_timeout))
-        remaining = max(
-            0.0,
+            return requested
+        remaining = (
             float(self._config.status_interval_seconds)
-            - (self._clock() - self._last_status_at),
+            - (self._clock() - self._last_status_at)
         )
         # A status report itself can take the cadence interval (or the clock
-        # can advance between the report and this calculation). nats-py rejects
-        # timeout=0, so never pass a non-positive value to fetch. A tiny bounded
-        # poll gives the loop another chance to report/receive without allowing
-        # a long pull to hide the heartbeat.
-        remaining = max(_MIN_FETCH_TIMEOUT_SECONDS, remaining)
+        # can advance between the report and this calculation). There is then
+        # no positive fetch window; skip the fetch and yield to the next loop.
+        if remaining <= 0.0:
+            return 0.0
         if fetch_timeout is None:
             return remaining
-        return max(_MIN_FETCH_TIMEOUT_SECONDS, min(float(fetch_timeout), remaining))
+        return min(requested, remaining)
 
     def _quiet_poll_sleep(self) -> float:
         """Yield until the next heartbeat without exceeding its cadence."""
@@ -375,9 +384,11 @@ class WorkerHarness:
             float(self._config.status_interval_seconds)
             - (self._clock() - self._last_status_at)
         )
+        if remaining <= 0.0:
+            return 0.0
         return min(
             _MAX_QUIET_POLL_SLEEP_SECONDS,
-            max(_MIN_FETCH_TIMEOUT_SECONDS, remaining),
+            remaining,
         )
 
     async def _maybe_report_status_heartbeat(self) -> None:

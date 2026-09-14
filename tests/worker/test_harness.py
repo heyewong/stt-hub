@@ -665,7 +665,7 @@ def test_run_forever_repeats_the_last_phase_as_an_idle_heartbeat() -> None:
 
     async def drive() -> None:
         await harness.start()
-        await harness.run_forever(stop_event=stop, fetch_timeout=0.0)
+        await harness.run_forever(stop_event=stop, fetch_timeout=5.0)
         await harness.stop()
 
     run(drive())
@@ -674,7 +674,7 @@ def test_run_forever_repeats_the_last_phase_as_an_idle_heartbeat() -> None:
     assert [entry["phase"] for entry in internal.statuses] == ["loading", "idle", "idle"]
 
 
-def test_run_forever_never_passes_a_non_positive_timeout_to_the_consumer() -> None:
+def test_run_forever_passes_only_positive_timeouts_to_the_consumer() -> None:
     consumer = StrictTimeoutConsumer()
     internal = FakeInternal()
     harness = WorkerHarness(
@@ -699,7 +699,7 @@ def test_run_forever_never_passes_a_non_positive_timeout_to_the_consumer() -> No
 
     async def drive() -> None:
         await harness.start()
-        await harness.run_forever(stop_event=stop, fetch_timeout=0.0)
+        await harness.run_forever(stop_event=stop, fetch_timeout=5.0)
 
     run(drive())
 
@@ -707,8 +707,18 @@ def test_run_forever_never_passes_a_non_positive_timeout_to_the_consumer() -> No
     assert all(timeout is not None and timeout > 0.0 for timeout in consumer.fetch_timeouts)
 
 
+def test_an_expired_fetch_window_uses_a_skip_sentinel_instead_of_zero_timeout() -> None:
+    harness, _, _, _ = build(deliveries=[], status_interval_seconds=0.5)
+    harness._started = True
+    harness._last_status_at = 10.0
+    harness._clock = lambda: 11.0
+
+    assert harness._fetch_timeout_until_heartbeat(5.0) == 0.0
+    assert harness._fetch_timeout_until_heartbeat(0.0) == 0.0
+
+
 def test_quiet_poll_sleep_does_not_exceed_a_short_configured_cadence() -> None:
-    interval = 0.1
+    interval = 0.0005
     harness, consumer, internal, _ = build(
         deliveries=[],
         status_interval_seconds=interval,
@@ -723,7 +733,7 @@ def test_quiet_poll_sleep_does_not_exceed_a_short_configured_cadence() -> None:
     async def sleep(seconds: float) -> None:
         sleeps.append(seconds)
         moment[0] += seconds
-        if moment[0] >= 0.35:
+        if moment[0] >= 0.0025:
             stop.set()
 
     harness._clock = clock
@@ -759,7 +769,7 @@ def test_status_heartbeat_preserves_an_error_observation_until_transition() -> N
     async def drive() -> None:
         await harness.start()
         await harness._report_status("error", error_class="pipeline_stalled")
-        await harness.run_forever(stop_event=stop, fetch_timeout=0.0)
+        await harness.run_forever(stop_event=stop, fetch_timeout=5.0)
 
     run(drive())
 
