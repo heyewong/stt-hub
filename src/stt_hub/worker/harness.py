@@ -126,6 +126,8 @@ _JOB_ID_RE = re.compile(r"^tr_[0-9a-f]{32}$")
 #: *local* hint only - the Server is the gate. If the estimate is wrong the
 #: harness falls back to the artifact path on the Server's 413.
 _INLINE_RESULT_MAX_BYTES = 1048576
+_MIN_FETCH_TIMEOUT_SECONDS = 0.001
+_MAX_QUIET_POLL_SLEEP_SECONDS = 0.25
 
 #: Internal refusal code -> the local ``error_class`` the Server's ``fail`` route
 #: durably settles (J4-R1-L2). Only codes the protocol maps to a *permanent*
@@ -342,20 +344,41 @@ class WorkerHarness:
                 )
                 return
             if outcome.action == NOOP:
-                await self._sleep(0.25)
+                await self._sleep(self._quiet_poll_sleep())
 
     def _fetch_timeout_until_heartbeat(self, fetch_timeout: float | None) -> float | None:
         """Bound a quiet pull so the next status heartbeat cannot be starved."""
         if not self._started or self._last_status_at is None:
-            return fetch_timeout
+            if fetch_timeout is None:
+                return None
+            return max(_MIN_FETCH_TIMEOUT_SECONDS, float(fetch_timeout))
         remaining = max(
             0.0,
             float(self._config.status_interval_seconds)
             - (self._clock() - self._last_status_at),
         )
+        # A status report itself can take the cadence interval (or the clock
+        # can advance between the report and this calculation). nats-py rejects
+        # timeout=0, so never pass a non-positive value to fetch. A tiny bounded
+        # poll gives the loop another chance to report/receive without allowing
+        # a long pull to hide the heartbeat.
+        remaining = max(_MIN_FETCH_TIMEOUT_SECONDS, remaining)
         if fetch_timeout is None:
             return remaining
-        return min(float(fetch_timeout), remaining)
+        return max(_MIN_FETCH_TIMEOUT_SECONDS, min(float(fetch_timeout), remaining))
+
+    def _quiet_poll_sleep(self) -> float:
+        """Yield until the next heartbeat without exceeding its cadence."""
+        if not self._started or self._last_status_at is None:
+            return _MAX_QUIET_POLL_SLEEP_SECONDS
+        remaining = (
+            float(self._config.status_interval_seconds)
+            - (self._clock() - self._last_status_at)
+        )
+        return min(
+            _MAX_QUIET_POLL_SLEEP_SECONDS,
+            max(_MIN_FETCH_TIMEOUT_SECONDS, remaining),
+        )
 
     async def _maybe_report_status_heartbeat(self) -> None:
         """Repeat the last phase when the observation cadence has elapsed."""

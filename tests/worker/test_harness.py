@@ -21,7 +21,12 @@ from typing import Any
 import pytest
 
 from stt_hub import contracts as c
-from stt_hub.worker.backends import BackendError, BackendRequest, SyntheticBackend
+from stt_hub.worker.backends import (
+    BackendCapabilities,
+    BackendError,
+    BackendRequest,
+    SyntheticBackend,
+)
 from stt_hub.worker.client import InternalResponse
 from stt_hub.worker.config import WorkerConfig
 from stt_hub.worker.harness import (
@@ -48,6 +53,36 @@ from .fakes import (
 COMMAND_ID = "cmd_" + "a" * 32
 JOB_ID = "tr_" + "b" * 32
 INCARNATION = "inc_" + "c" * 32
+
+
+class StrictTimeoutConsumer(FakeConsumer):
+    """A broker fake that enforces nats-py's positive timeout contract."""
+
+    def __init__(self, deliveries: list[FakeDelivery] | None = None) -> None:
+        super().__init__(deliveries)
+        self.fetch_timeouts: list[float | None] = []
+
+    async def fetch(self, *, batch: int = 1, timeout: float | None = None) -> list[FakeDelivery]:
+        self.fetch_timeouts.append(timeout)
+        if timeout is not None:
+            assert timeout > 0.0
+        return await super().fetch(batch=batch, timeout=timeout)
+
+
+class ObservationBackend:
+    """Minimal backend seam for asserting per-heartbeat GPU observations."""
+
+    name = "observation-test"
+    capabilities = BackendCapabilities(False, False, ())
+
+    def __init__(self, gpu_observations: list[dict[str, int | None]]) -> None:
+        self._gpu_observations = list(gpu_observations)
+        self._last_gpu = self._gpu_observations[-1]
+
+    def observation(self) -> dict[str, object]:
+        if self._gpu_observations:
+            self._last_gpu = self._gpu_observations.pop(0)
+        return {"stage": "idle", "gpu": dict(self._last_gpu)}
 
 
 def command_payload(command_id: str = COMMAND_ID, job_id: str = JOB_ID, **extra: Any) -> bytes:
@@ -639,6 +674,72 @@ def test_run_forever_repeats_the_last_phase_as_an_idle_heartbeat() -> None:
     assert [entry["phase"] for entry in internal.statuses] == ["loading", "idle", "idle"]
 
 
+def test_run_forever_never_passes_a_non_positive_timeout_to_the_consumer() -> None:
+    consumer = StrictTimeoutConsumer()
+    internal = FakeInternal()
+    harness = WorkerHarness(
+        config=config(status_interval_seconds=1.0),
+        consumer=consumer,
+        internal=internal,
+        backend=RecordingBackend(),
+    )
+    moment = [0.0]
+    stop = asyncio.Event()
+
+    def clock() -> float:
+        return moment[0]
+
+    async def sleep(seconds: float) -> None:
+        moment[0] += seconds
+        if moment[0] >= 1.25:
+            stop.set()
+
+    harness._clock = clock
+    harness._sleep = sleep
+
+    async def drive() -> None:
+        await harness.start()
+        await harness.run_forever(stop_event=stop, fetch_timeout=0.0)
+
+    run(drive())
+
+    assert consumer.fetch_timeouts
+    assert all(timeout is not None and timeout > 0.0 for timeout in consumer.fetch_timeouts)
+
+
+def test_quiet_poll_sleep_does_not_exceed_a_short_configured_cadence() -> None:
+    interval = 0.1
+    harness, consumer, internal, _ = build(
+        deliveries=[],
+        status_interval_seconds=interval,
+    )
+    moment = [0.0]
+    sleeps: list[float] = []
+    stop = asyncio.Event()
+
+    def clock() -> float:
+        return moment[0]
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        moment[0] += seconds
+        if moment[0] >= 0.35:
+            stop.set()
+
+    harness._clock = clock
+    harness._sleep = sleep
+
+    async def drive() -> None:
+        await harness.start()
+        await harness.run_forever(stop_event=stop, fetch_timeout=5.0)
+
+    run(drive())
+
+    assert sleeps
+    assert max(sleeps) <= interval
+    assert len(internal.statuses) >= 4
+
+
 def test_status_heartbeat_preserves_an_error_observation_until_transition() -> None:
     harness, _, internal, _ = build(deliveries=[], status_interval_seconds=1.0)
     moment = [0.0]
@@ -664,6 +765,74 @@ def test_status_heartbeat_preserves_an_error_observation_until_transition() -> N
 
     assert internal.statuses[-1]["phase"] == "error"
     assert internal.statuses[-1]["error_class"] == "pipeline_stalled"
+
+
+def test_status_heartbeat_stops_repeating_error_after_a_lifecycle_transition() -> None:
+    harness, _, internal, _ = build(deliveries=[], status_interval_seconds=1.0)
+    moment = [0.0]
+
+    def clock() -> float:
+        return moment[0]
+
+    harness._clock = clock
+
+    async def drive() -> None:
+        await harness.start()
+        await harness._report_status("error", error_class="pipeline_stalled")
+        moment[0] = 1.0
+        await harness._maybe_report_status_heartbeat()
+        await harness._report_status("working", current_command_id=COMMAND_ID)
+        moment[0] = 2.0
+        await harness._maybe_report_status_heartbeat()
+
+    run(drive())
+
+    assert [entry["phase"] for entry in internal.statuses] == [
+        "loading",
+        "idle",
+        "error",
+        "error",
+        "working",
+        "working",
+    ]
+    assert "error_class" not in internal.statuses[-1]
+
+
+def test_status_heartbeat_refreshes_gpu_observations() -> None:
+    backend = ObservationBackend(
+        [
+            {"vram_free_bytes": 100, "vram_total_bytes": 1000},
+            {"vram_free_bytes": 90, "vram_total_bytes": 1000},
+            {"vram_free_bytes": 80, "vram_total_bytes": 1000},
+        ]
+    )
+    harness, _, internal, _ = build(
+        backend=backend,
+        deliveries=[],
+        status_interval_seconds=1.0,
+    )
+    moment = [0.0]
+
+    def clock() -> float:
+        return moment[0]
+
+    harness._clock = clock
+
+    async def drive() -> None:
+        await harness.start()
+        moment[0] = 1.0
+        await harness._maybe_report_status_heartbeat()
+
+    run(drive())
+
+    assert internal.statuses[-2]["gpu"] == {
+        "vram_free_bytes": 90,
+        "vram_total_bytes": 1000,
+    }
+    assert internal.statuses[-1]["gpu"] == {
+        "vram_free_bytes": 80,
+        "vram_total_bytes": 1000,
+    }
 
 
 def test_run_forever_stops_on_a_configuration_refusal() -> None:
