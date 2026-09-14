@@ -305,7 +305,7 @@ STT_HUB_JS_PUBLISHER_ENABLED=false   # 显式只读/回退姿态：不发布任�
 | `/operator` 返回 401 | 服务端是否设置了 `STT_HUB_OPERATOR_TOKEN`；`/readyz` 的 `operator_panel` | 未配置（设计如此）；或空值启动拒绝 |
 | `/operator` 返回 403 | 你用的是 client/Worker 凭据 | 三 principal 不通用；换 operator 凭据 |
 | broker 段长期 `unknown` | `STT_HUB_NATS_URL`、publisher 是否启用、`STT_HUB_OPERATOR_BROKER_SAMPLE_SECONDS` | 未配 broker / 采样被设为 0 / broker 不可达（看 `error_class`） |
-| Worker 显示 `offline` 但有 phase | `last_seen_at` 与 `STT_HUB_OPERATOR_STALE_SECONDS` | 心跳过期；`last_seen_at` 只表示报活，不代表 pipeline 健康 |
+| Worker 显示 `offline` 但有 phase | `last_seen_at` 与 `STT_HUB_OPERATOR_STALE_SECONDS`，再核对 Worker 进程/日志 | 正常运行的 Worker 应按 `status_interval_seconds` 周期报活；若仍过期，先按进程托管/网络故障处理；`last_seen_at` 只表示报活，不代表 pipeline 健康 |
 | `progress` 是 unknown | 该 Job 是否真的上报过 `reported_progress` | 未上报就是未知；只有 attempt 上报真实值才显示百分比 |
 | `legacy non-terminal` 不为 0 | `planes` 与 `rollback-preflight` | 旧面残留；按 §3 显式新 key 重提，不要原地改状态 |
 | `restore` 退出非 0 | `verify` 的 `problems[]` | 备份损坏/清单被改/行数不符 |

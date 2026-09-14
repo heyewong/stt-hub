@@ -608,6 +608,64 @@ def test_start_reports_loading_then_idle_and_stop_closes_the_consumer() -> None:
     assert consumer.stopped is True
 
 
+def test_run_forever_repeats_the_last_phase_as_an_idle_heartbeat() -> None:
+    """A quiet Worker must remain live instead of becoming stale/offline."""
+    harness, consumer, internal, _ = build(
+        deliveries=[],
+        status_interval_seconds=1.0,
+    )
+    moment = [0.0]
+    stop = asyncio.Event()
+
+    def clock() -> float:
+        return moment[0]
+
+    async def sleep(seconds: float) -> None:
+        moment[0] += seconds
+        if moment[0] >= 1.25:
+            stop.set()
+
+    harness._clock = clock
+    harness._sleep = sleep
+
+    async def drive() -> None:
+        await harness.start()
+        await harness.run_forever(stop_event=stop, fetch_timeout=0.0)
+        await harness.stop()
+
+    run(drive())
+
+    assert consumer.started is True and consumer.stopped is True
+    assert [entry["phase"] for entry in internal.statuses] == ["loading", "idle", "idle"]
+
+
+def test_status_heartbeat_preserves_an_error_observation_until_transition() -> None:
+    harness, _, internal, _ = build(deliveries=[], status_interval_seconds=1.0)
+    moment = [0.0]
+    stop = asyncio.Event()
+
+    def clock() -> float:
+        return moment[0]
+
+    async def sleep(seconds: float) -> None:
+        moment[0] += seconds
+        if moment[0] >= 1.25:
+            stop.set()
+
+    harness._clock = clock
+    harness._sleep = sleep
+
+    async def drive() -> None:
+        await harness.start()
+        await harness._report_status("error", error_class="pipeline_stalled")
+        await harness.run_forever(stop_event=stop, fetch_timeout=0.0)
+
+    run(drive())
+
+    assert internal.statuses[-1]["phase"] == "error"
+    assert internal.statuses[-1]["error_class"] == "pipeline_stalled"
+
+
 def test_run_forever_stops_on_a_configuration_refusal() -> None:
     internal = FakeInternal()
     internal.program("begin", InternalResponse(401, {"error": {"code": "unauthorized"}}))

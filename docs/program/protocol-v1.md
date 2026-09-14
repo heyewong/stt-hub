@@ -175,6 +175,10 @@ Base path：`/internal/v1`。**不属于 public v1**，不出现在 public OpenA
 语义：
 - 写入 `worker_observations`（schema-design §3.4）；`last_seen_at` 在每次被接受的 status
   重置。`phase` 取值与 schema CHECK 一致：`loading`/`idle`/`working`/`error`。
+- Worker 在正常运行的 pull loop 中按 `status_interval_seconds` 周期发送最近阶段的 status，
+  包括 broker 暂无消息时的 `idle`；该 cadence 只维持进程观测，不授予授权、不续 broker
+  in-progress，也不把 `error` 改写成 `idle`。一次较长的 pull wait 不能让下一次 status
+  超过 cadence 才发送。
 - **职责分离**：该路由是**观测**入口。它不授予、也不延续 attempt 授权，**不**续 broker
   in-progress，**不**改变任何 Job/command/attempt 的 canonical 状态，也不影响 broker
   ACK/NAK 处置（status 失败不是 ACK/NAK 的理由）。

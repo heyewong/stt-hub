@@ -243,6 +243,13 @@ class WorkerHarness:
         #: (protocol-v1 section 9) instead of another execution attempt.
         self._max_deliver = max_deliver if max_deliver is not None else config.max_deliver
         self._started = False
+        #: The last wire-visible phase and its semantic fields. Idle heartbeats
+        #: must not erase a durable ``error`` observation merely because the
+        #: broker is quiet; repeating the last reported phase keeps liveness
+        #: separate from the execution/result state (protocol-v1 section 3.1).
+        self._reported_phase: str | None = None
+        self._reported_status_fields: dict[str, Any] = {}
+        self._last_status_at: float | None = None
 
         # -- observation counters (asserted by tests; safe to log) ---------- #
         self.backend_calls = 0
@@ -313,9 +320,19 @@ class WorkerHarness:
             await aclose()
 
     async def run_forever(self, *, stop_event: asyncio.Event, fetch_timeout: float = 5.0) -> None:
-        """Loop ``run_once`` until ``stop_event`` is set."""
+        """Loop ``run_once`` until ``stop_event`` is set.
+
+        A pull fetch must not be allowed to hide the Worker's liveness report:
+        when the queue is quiet, cap the fetch wait at the next status cadence
+        and repeat the last reported phase. In particular, an idle Worker sends
+        periodic ``idle`` observations instead of becoming falsely
+        ``offline/stale``; an ``error`` phase remains an error observation until
+        a subsequent lifecycle transition changes it.
+        """
         while not stop_event.is_set():
-            outcome = await self.run_once(fetch_timeout=fetch_timeout)
+            await self._maybe_report_status_heartbeat()
+            poll_timeout = self._fetch_timeout_until_heartbeat(fetch_timeout)
+            outcome = await self.run_once(fetch_timeout=poll_timeout)
             if outcome.action == STOPPED:
                 # A configuration error (bad credential / unsupported version):
                 # spinning would only repeat it. Stop and let the operator fix it.
@@ -326,6 +343,28 @@ class WorkerHarness:
                 return
             if outcome.action == NOOP:
                 await self._sleep(0.25)
+
+    def _fetch_timeout_until_heartbeat(self, fetch_timeout: float | None) -> float | None:
+        """Bound a quiet pull so the next status heartbeat cannot be starved."""
+        if not self._started or self._last_status_at is None:
+            return fetch_timeout
+        remaining = max(
+            0.0,
+            float(self._config.status_interval_seconds)
+            - (self._clock() - self._last_status_at),
+        )
+        if fetch_timeout is None:
+            return remaining
+        return min(float(fetch_timeout), remaining)
+
+    async def _maybe_report_status_heartbeat(self) -> None:
+        """Repeat the last phase when the observation cadence has elapsed."""
+        if not self._started or self._last_status_at is None:
+            return
+        if self._clock() - self._last_status_at < float(self._config.status_interval_seconds):
+            return
+        phase = self._reported_phase or "idle"
+        await self._report_status(phase, **self._reported_status_fields)
 
     # -- one delivery ------------------------------------------------------- #
 
@@ -909,6 +948,10 @@ class WorkerHarness:
         """
         if phase not in WORKER_PHASES:  # pragma: no cover - internal callers only
             phase = "error"
+        # Preserve only semantic status fields here. GPU facts are sampled by
+        # each report, so an idle heartbeat must not replay an old VRAM reading.
+        self._reported_phase = phase
+        self._reported_status_fields = dict(extra)
         observation = self._backend_observation()
         if observation is not None:
             stage = observation.get("stage")
@@ -927,6 +970,11 @@ class WorkerHarness:
         except InternalTransportError:
             # A status heartbeat that cannot be delivered is not a Job failure.
             logger.warning("worker.status_unreachable", extra={"phase": phase})
+        finally:
+            # This is the local cadence clock, not an authorization or broker
+            # lease. A failed report still gets retried at the next interval,
+            # rather than being retried in a tight loop while the Server is down.
+            self._last_status_at = self._clock()
 
     def _backend_observation(self) -> Mapping[str, Any] | None:
         """The backend's observation mapping, or ``None`` when it has none.
