@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import uuid
+from collections import deque
 from typing import Any
 
 import pytest
@@ -748,6 +750,61 @@ def test_quiet_poll_sleep_does_not_exceed_a_short_configured_cadence() -> None:
     assert sleeps
     assert max(sleeps) <= interval
     assert len(internal.statuses) >= 4
+
+
+def test_execution_heartbeat_does_not_use_a_tick_larger_than_status_cadence() -> None:
+    interval = 0.0005
+    harness, _, internal, _ = build(
+        deliveries=[],
+        status_interval_seconds=interval,
+        stall_timeout_seconds=0.3,
+    )
+    moment = [0.0]
+    status_times: list[tuple[str, float]] = []
+
+    class ControlledPipeline:
+        def __init__(self) -> None:
+            self.ticks = 0
+
+        def done(self) -> bool:
+            return self.ticks >= 3
+
+    pipeline = ControlledPipeline()
+
+    def clock() -> float:
+        return moment[0]
+
+    async def sleep(seconds: float) -> None:
+        moment[0] += seconds
+        pipeline.ticks += 1
+
+    original_status = internal.status
+
+    async def timed_status(**kwargs: Any) -> InternalResponse:
+        status_times.append((str(kwargs["phase"]), moment[0]))
+        return await original_status(**kwargs)
+
+    internal.status = timed_status  # type: ignore[method-assign]
+    harness._clock = clock
+    harness._sleep = sleep
+
+    async def drive() -> None:
+        await harness._pump(
+            pipeline,
+            delivery=FakeDelivery(command_id=COMMAND_ID, payload=command_payload()),
+            attempt_id="att_" + "1" * 32,
+            command_id=COMMAND_ID,
+            activity={"at": 0.0},
+            cancel_event=threading.Event(),
+            progress_queue=deque(),
+            progress_lock=threading.Lock(),
+        )
+
+    run(drive())
+
+    working_times = [at for phase, at in status_times if phase == "working"]
+    assert working_times
+    assert working_times[0] <= interval
 
 
 def test_status_heartbeat_preserves_an_error_observation_until_transition() -> None:

@@ -633,9 +633,13 @@ class WorkerHarness:
         decided from the last *activity* only.
         """
         stall_timeout = float(self._config.stall_timeout_seconds)
-        tick = max(0.01, min(0.1, stall_timeout / 20.0))
+        status_interval = float(self._config.status_interval_seconds)
+        # Keep the execution observation loop responsive to the configured
+        # status cadence. The stall and renewal clocks remain independent; a
+        # small cadence must not be rounded up to a fixed 10ms tick.
+        tick = min(0.1, stall_timeout / 20.0, status_interval)
         now = self._clock()
-        next_status = now + float(self._config.status_interval_seconds)
+        next_status = now + status_interval
         next_renew = now + max(1.0, float(self._config.ack_wait_seconds) / 2.0)
         while not pipeline.done():
             now = self._clock()
@@ -648,7 +652,7 @@ class WorkerHarness:
                 await self._report_progress(attempt_id, value)
             if now >= next_status:
                 await self._report_status("working", current_command_id=command_id)
-                next_status = now + float(self._config.status_interval_seconds)
+                next_status = now + status_interval
             if now >= next_renew:
                 await self._renew(delivery)
                 next_renew = now + max(1.0, float(self._config.ack_wait_seconds) / 2.0)
