@@ -8,14 +8,15 @@
 
 ## 状态与入口
 
-2026-09-13 用户批准新架构；现有代码仍是旧 Nyralei facade，尚未完成迁移或 NAS 发布。
-旧 RC1 仍 HOLD；旧 PoC 的成功与 Garage fencing 失败均保留，不代表新链路验收。
+当前版本：`v0.1.0-alpha.1`，面向内部 Homelab 日常使用的 NAS JS Alpha。
+新架构已在真实 NAS + 4070 上完成发布验收；旧 RC1、旧 PoC 和 Garage fencing 记录只作历史/边界参考。
 
 - [权威开发入口](docs/program/README.md)
 - [架构决定 ADR-0002](docs/decisions/0002-nas-jetstream-server-worker.md)
 - [PRD](docs/program/prd.md)、[冻结契约](docs/program/contracts.md)
 - [唯一下一工作包与状态](docs/program/status.md)、[执行计划](docs/program/execution-plan.md)
 - [里程碑](docs/roadmap.md)、[运维边界](docs/operations.md)
+- [版本冻结与 Agent 协作规范](docs/agents/release-governance.md)
 - [Technical lead 协议](docs/agents/README.md)
 - [历史快照](docs/archive/nyralei-facade-2026-09-13/INDEX.md)
 

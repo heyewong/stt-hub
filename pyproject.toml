@@ -4,20 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stt-hub"
-version = "0.1.0"
-description = "Thin northbound facade over the Nyralei transcription execution plane"
+version = "0.1.0a1"
+description = "NAS Server and GPU Worker for asynchronous speech transcription"
 license = "GPL-3.0-only"
 requires-python = ">=3.11"
-# Runtime dependencies are limited to what the M1 facade itself needs. The
-# execution plane (Nyralei API + Kafka + GPU Worker) is external: no queue,
-# broker, cache or S3 client dependency belongs here.
+# Runtime dependencies cover the NAS Server's public API, durable outbox and
+# JetStream transport. WhisperX/pyannote/ffmpeg remain Worker-side integration
+# dependencies and are pinned by the Worker deployment evidence.
 #
 # ``httpx`` is a *runtime* dependency as of WP3 part 1, not only a test extra:
 # the URL source channel needs an HTTP client it controls - explicit connect and
 # overall timeouts, ``follow_redirects=False`` so every redirect hop can be
 # re-validated against the SSRF rules, and a streamed body so a multi-gigabyte
 # source is never buffered in memory. ``urllib.request`` offers none of those
-# three in a form this facade can enforce: it follows redirects inside the
+# three in a form the Server can enforce: it follows redirects inside the
 # opener and its timeout does not bound the whole transfer. The change and its
 # rationale are recorded in ``docs/evidence/m1/wp3.md``.
 #
