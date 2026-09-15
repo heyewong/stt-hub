@@ -1,5 +1,6 @@
 """Create-intake routes: ``POST /v1/transcriptions``,
-``POST /v1/transcriptions/from-url`` and ``POST /v1/audio/transcriptions``
+``POST /v1/transcriptions/from-url``, ``POST /v1/audio/transcriptions`` and
+the J10 MiniMax-style ``POST /v1/speech_to_text``
 (PRD sections 4.1, 4.2, 4.4 and 5; A04/A05/A06/A07).
 
 The two *upload* entry points share **one** intake implementation. A second,
@@ -57,6 +58,7 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from stt_hub import openai_compat, source_adapters
+from stt_hub import speech_compat
 from stt_hub.idempotency import (
     IDEMPOTENCY_KEY_MAX_CHARS,
     request_fingerprint,
@@ -73,6 +75,7 @@ __all__ = [
     "FROM_OBJECT_PATH",
     "FROM_URL_PATH",
     "OPENAI_CREATE_PATH",
+    "SPEECH_TO_TEXT_PATH",
     "router",
 ]
 
@@ -91,6 +94,11 @@ FROM_OBJECT_PATH = "/v1/transcriptions/from-object"
 
 #: OpenAI-compatible **asynchronous** entry point (PRD section 4.4).
 OPENAI_CREATE_PATH = "/v1/audio/transcriptions"
+
+# J10 MiniMax-style synchronous compatibility profile.  It is a bounded wait
+# and response mapping over the same canonical async intake, not a second
+# execution surface.
+SPEECH_TO_TEXT_PATH = speech_compat.SPEECH_TO_TEXT_PATH
 
 #: Header carrying the idempotency key. Case-insensitive on the wire (HTTP), so
 #: it is read through Starlette's header mapping.
@@ -467,7 +475,8 @@ def _intake(
     job_namespace: str,
     require_model: bool = False,
     openai: bool = False,
-) -> JSONResponse:
+    return_row: bool = False,
+) -> JSONResponse | dict[str, Any]:
     """Shared create path for both upload entry points.
 
     Returns the ``202`` response with the canonical Job document. See the module
@@ -555,6 +564,8 @@ def _intake(
             existing, request=request, upload=upload, options=options, deps=deps
         ):
             _discard_upload(upload)
+            if return_row:
+                return existing
             return _created(request, existing, deps=deps)
 
     job_id = job_namespace + _new_job_suffix()
@@ -621,6 +632,8 @@ def _intake(
         # job. Our own input file belongs to no job: remove it, leaving exactly
         # one input for exactly one job (A06).
         _remove_stored_input(deps, stored)
+    if return_row:
+        return row
     return _created(request, row, deps=deps)
 
 
@@ -1194,6 +1207,51 @@ def create_openai_transcription(
         job_namespace="tr_",
         openai=True,
     )
+
+
+@router.post(SPEECH_TO_TEXT_PATH)
+def create_speech_to_text(
+    request: Request,
+    file: UploadFile = File(...),  # noqa: A002 - the public wire field name
+    model: str | None = Form(None),
+    language: str | None = Form(None),
+    response_format: str | None = Form(None),
+    timestamp_level: str | None = Form(None),
+    stream: str | None = Form(None),
+    diarize: str | None = Form(None),
+    min_speakers: str | None = Form(None),
+    max_speakers: str | None = Form(None),
+    metadata: str | None = Form(None),
+    client: dict[str, Any] = Depends(auth_module.require_client),
+) -> JSONResponse:
+    """J10 MiniMax-style synchronous ``verbose_json`` compatibility profile.
+
+    The request is first accepted by the canonical async intake.  This route
+    then waits for a bounded period and maps the durable canonical result into
+    the response shape already parsed by PlugScribe.  A timeout, disconnect or
+    unavailable execution plane never cancels or fails the accepted Job.
+    """
+
+    from stt_hub.server.app import wait_for_speech_result
+
+    deps = request.app.state.deps
+    form = request._form  # parsed by FastAPI for the declared multipart fields
+    try:
+        normalized, _profile = speech_compat.normalise_speech_form(form)
+    except speech_compat.SpeechCompatibilityError as exc:
+        raise speech_compat.unsupported_profile_error(exc) from exc
+    row = _intake(
+        request=request,
+        deps=deps,
+        upload=_form_value(normalized, "file"),
+        form=normalized,
+        job_namespace="tr_",
+        require_model=True,
+        return_row=True,
+    )
+    if not isinstance(row, dict):  # pragma: no cover - defensive typing guard
+        raise ApiError("internal_error", "synchronous intake did not return a Job")
+    return wait_for_speech_result(request, deps=deps, row=row)
 
 
 @router.post(FROM_URL_PATH)

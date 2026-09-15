@@ -15,6 +15,7 @@
 | --- | --- | --- | --- |
 | POST | `/v1/transcriptions` | canonical create（multipart upload） | client bearer |
 | POST | `/v1/audio/transcriptions` | OpenAI-compatible **async** create | client bearer |
+| POST | `/v1/speech_to_text` | J10 MiniMax-style **sync** compatibility profile | client bearer |
 | POST | `/v1/transcriptions/from-url` | canonical URL 源（facade 自行受控下载） | client bearer |
 | POST | `/v1/transcriptions/from-object` | canonical Garage 对象源 | client bearer |
 | GET | `/v1/transcriptions` | 列表，`status`/`limit`/`cursor` | client bearer |
@@ -62,6 +63,10 @@ canonical：`file`、`model`、`language`、`diarize`、`min_speakers`、`max_sp
 `metadata`。
 OpenAI async：`file`、`model`、`language`、`diarize`、`response_format`、
 `timestamp_granularities[]`。
+
+J10 speech profile：`file`、`model`、`language`、`diarize`、`min_speakers`、
+`max_speakers`、`metadata`、`response_format=verbose_json`、
+`timestamp_level=sentence`、`stream=false`；同步等待有界，终态映射不创建第二 Job。
 
 - `metadata`：可选 JSON **object**，UTF-8 编码后 ≤8192 字节；回显在每个 Job 文档中
   （客户端记账用途，非正文）。

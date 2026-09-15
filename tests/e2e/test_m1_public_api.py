@@ -82,6 +82,7 @@ EXPECTED_PATHS: dict[str, set[str]] = {
     "/v1/transcriptions/{job_id}/result": {"get"},
     "/v1/transcriptions/{job_id}/artifact/{artifact}": {"get"},
     "/v1/audio/transcriptions": {"post"},
+    "/v1/speech_to_text": {"post"},
 }
 
 #: The frozen internal Worker surface J4 mounts (protocol-v1 section 3). It is
@@ -626,7 +627,7 @@ def test_every_facade_route_is_a_sync_endpoint(app) -> None:
         assert route.dependant is not None
         assert not inspect.iscoroutinefunction(route.dependant.call), route.path
         checked += 1
-    assert checked == 9, f"expected 9 /v1 routes, saw {checked}"
+    assert checked == 10, f"expected 10 /v1 routes, saw {checked}"
 
 
 def _assert_error_envelope(

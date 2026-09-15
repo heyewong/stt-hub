@@ -40,6 +40,7 @@ def start_server(tmp_path: Path, loopback: None) -> Iterator[Any]:
         source_grant_ttl_seconds: float | None = None,
         nats_url: str | None = None,
         publish_interval_seconds: float | None = None,
+        speech_sync_wait_seconds: float | None = None,
     ) -> ServerProcess:
         process = start_server_process(
             tmp_path=tmp_path,
@@ -48,6 +49,7 @@ def start_server(tmp_path: Path, loopback: None) -> Iterator[Any]:
             source_grant_ttl_seconds=source_grant_ttl_seconds,
             nats_url=nats_url,
             publish_interval_seconds=publish_interval_seconds,
+            speech_sync_wait_seconds=speech_sync_wait_seconds,
         )
         started.append(process)
         return process

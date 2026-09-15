@@ -1,0 +1,50 @@
+{
+  "profile": "minimax-style-v1",
+  "route": "/v1/speech_to_text",
+  "method": "POST",
+  "request": {
+    "content_type": "multipart/form-data",
+    "required": ["file", "model"],
+    "optional": [
+      "language",
+      "response_format",
+      "timestamp_level",
+      "stream",
+      "diarize",
+      "min_speakers",
+      "max_speakers",
+      "metadata"
+    ],
+    "defaults": {
+      "response_format": "verbose_json",
+      "timestamp_level": "sentence",
+      "stream": false,
+      "diarize": true
+    }
+  },
+  "response": {
+    "status": 200,
+    "required": ["text", "language", "duration", "segments", "n_speakers"],
+    "segment_required": ["id", "text", "start", "end", "speaker"],
+    "segment_id_rule": "zero-based sequential integers in response order",
+    "speaker_label_rule": {
+      "opaque": true,
+      "empty_to_null": true,
+      "n_speakers": "distinct non-null labels"
+    },
+    "unknown_timing": null,
+    "unknown_speaker_count": null
+  },
+  "refusals": {
+    "stream_true": "unsupported_option",
+    "word_timestamps": "unsupported_option",
+    "char_timestamps": "unsupported_option",
+    "non_verbose_json": "unsupported_option",
+    "unknown_field": "invalid_request"
+  },
+  "execution": {
+    "job_plane": "canonical",
+    "delivery": "jetstream-at-least-once",
+    "timeout_cancels_job": false
+  }
+}

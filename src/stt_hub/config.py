@@ -55,6 +55,7 @@ __all__ = [
     "DEFAULT_PUBLISH_INTERVAL_SECONDS",
     "DEFAULT_NATS_MAX_RECONNECT_ATTEMPTS",
     "DEFAULT_NATS_RECONNECT_TIME_WAIT_SECONDS",
+    "DEFAULT_SPEECH_SYNC_WAIT_SECONDS",
 ]
 
 
@@ -243,6 +244,10 @@ ENV_SOURCE_TIMEOUT_SECONDS = "STT_HUB_SOURCE_TIMEOUT_SECONDS"
 #: in ``docs/evidence/m1/wp6.md`` (WP6).
 ENV_OPENAI_SYNC_ENABLED = "STT_OPENAI_SYNC_ENABLED"
 
+# J10 MiniMax-style synchronous profile: an upper bound for waiting on an
+# already durable canonical Job.  A timeout never cancels or fails that Job.
+ENV_SPEECH_SYNC_WAIT_SECONDS = "STT_HUB_SPEECH_SYNC_WAIT_SECONDS"
+
 #: J7: the **operator** credential. It is a third principal, deliberately
 #: separate from the client token (owner-scoped public API) and the Worker token
 #: (``/internal/v1``): the read-only operations panel is authenticated against
@@ -269,6 +274,11 @@ ENV_OPERATOR_MAX_JOBS = "STT_HUB_OPERATOR_MAX_JOBS"
 #: example in PRD section 4.1, so the documented Job shape is what an omitting
 #: client actually receives.
 DEFAULT_MODEL_NAME = "whisperx-large-v3"
+
+# J10 synchronous consumer wait budget.  This is deliberately bounded and is
+# not an execution timeout: when it expires the canonical Job remains queued or
+# processing and can be read through the native async API.
+DEFAULT_SPEECH_SYNC_WAIT_SECONDS = 30.0
 
 #: Default number of facade dispatch attempts before a provably-not-sent submit
 #: is declared failed. Five is the task-book default for WP5. The counter is
@@ -749,6 +759,9 @@ class Settings:
     #: (``400 unsupported_option``) instead of a silent async fallback. Default
     #: ``false``. See ``docs/evidence/m1/wp6.md``.
     openai_sync_enabled: bool = False
+    #: Maximum seconds the J10 consumer profile waits for a canonical Job to
+    #: reach a terminal state before returning a retryable timeout.
+    speech_sync_wait_seconds: float = DEFAULT_SPEECH_SYNC_WAIT_SECONDS
 
     # -- J3 JetStream task transport ---------------------------------------- #
     #: Broker URL. ``None`` (the default) means "no JetStream transport is
@@ -981,6 +994,9 @@ class Settings:
                 env, ENV_SOURCE_TIMEOUT_SECONDS, default=DEFAULT_SOURCE_TIMEOUT_SECONDS
             ),
             openai_sync_enabled=_flag(env, ENV_OPENAI_SYNC_ENABLED, default=False),
+            speech_sync_wait_seconds=_positive_float(
+                env, ENV_SPEECH_SYNC_WAIT_SECONDS, default=DEFAULT_SPEECH_SYNC_WAIT_SECONDS
+            ),
             # -- J3/J5 JetStream transport (the production consumer) -------- #
             # No default URL: an unconfigured deployment has no broker, and
             # inventing ``nats://localhost`` would aim traffic at whatever

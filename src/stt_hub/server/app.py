@@ -13,6 +13,7 @@ Routes implemented here:
     GET  /v1/transcriptions/{job_id}/result
     GET  /v1/transcriptions/{job_id}/artifact/{artifact}
     POST /v1/audio/transcriptions
+    POST /v1/speech_to_text
 
 The create routes are assembled in ``stt_hub.server.intake`` and included
 here, so the application object still owns exactly one route table.
@@ -43,12 +44,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterator, Sequence
 
@@ -436,6 +439,144 @@ def _not_found() -> ApiError:
     probe for the existence of another client's jobs (A03).
     """
     return ApiError("not_found")
+
+
+# --------------------------------------------------------------------------- #
+# J10 synchronous compatibility wait
+# --------------------------------------------------------------------------- #
+
+
+def _speech_publisher_available(deps: Any) -> bool:
+    """Return the current publisher fact without opening a second connection."""
+
+    if not bool(getattr(deps, "publisher_enabled", False)):
+        return False
+    if getattr(deps, "publisher_error", None):
+        return False
+    loop = getattr(deps, "publisher_loop", None)
+    return bool(loop is not None and loop.running and loop.connected)
+
+
+def _speech_worker_available(deps: Any) -> bool:
+    """Check the latest single-worker observation, treating stale as offline."""
+
+    def read(connection: Any) -> dict[str, Any] | None:
+        row = connection.execute(
+            "SELECT * FROM worker_observations"
+            " ORDER BY COALESCE(last_seen_at, updated_at) DESC, worker_id LIMIT 1"
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    try:
+        row = deps.database._read(read)
+    except Exception:
+        return False
+    if not isinstance(row, dict):
+        return False
+    raw_seen = row.get("last_seen_at")
+    if not isinstance(raw_seen, str) or not raw_seen:
+        return False
+    try:
+        value = raw_seen[:-1] + "+00:00" if raw_seen.endswith("Z") else raw_seen
+        seen = datetime.fromisoformat(value)
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - seen).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return age <= float(deps.settings.worker_stale_seconds)
+
+
+def _speech_result_document(deps: Any, row: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the already-committed canonical result with the normal safety gates."""
+
+    relative = _artifact_relative_path(dict(row), "json")
+    if not relative:
+        raise ApiError("internal_error", "result locator is missing")
+    try:
+        path = _resolve_artifact_path(deps.settings.storage_dir, relative)
+    except _LocatorRejected:
+        raise ApiError("internal_error", "result locator is not usable") from None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise ApiError("internal_error", "result artifact is missing") from None
+    expected = row.get("result_sha256")
+    if (
+        not isinstance(expected, str)
+        or not expected
+        or hashlib.sha256(data).hexdigest() != expected
+    ):
+        raise ApiError("internal_error", "result artifact failed its integrity check")
+    try:
+        document = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ApiError("internal_error", "result artifact is not valid JSON") from None
+    if not isinstance(document, dict):
+        raise ApiError("internal_error", "result artifact is not a JSON object")
+    return document
+
+
+def _speech_terminal_response(request: Request, deps: Any, row: Mapping[str, Any]) -> JSONResponse:
+    """Render one terminal Job or its translated result."""
+
+    status = row.get("status")
+    if status == "completed":
+        from stt_hub import speech_compat
+
+        document = _speech_result_document(deps, row)
+        try:
+            body = speech_compat.speech_response_from_canonical(document)
+        except ValueError:
+            raise ApiError("internal_error", "result artifact is not a canonical result") from None
+        return JSONResponse(status_code=200, content=body)
+    if status == "failed":
+        raise ApiError("upstream_failed", "transcription failed")
+    if status == "cancelled":
+        raise ApiError("invalid_state", "transcription was cancelled")
+    raise ApiError("internal_error", "unknown terminal job state")
+
+
+def wait_for_speech_result(
+    request: Request, *, deps: Any, row: Mapping[str, Any]
+) -> JSONResponse:
+    """Wait for a durable Job terminal state, then map its canonical result.
+
+    Every read is a short SQLite transaction and the sleep is outside the
+    store.  A known unavailable publisher/Worker returns a retryable public
+    error while leaving the accepted Job queued; an ordinary deadline returns
+    ``upstream_timeout``.  Neither path writes or cancels the Job.
+    """
+
+    client_id = auth_module.client_id_of(request)
+    job_id = row.get("id")
+    if not isinstance(job_id, str) or not job_id:
+        raise ApiError("internal_error", "synchronous intake returned an invalid Job")
+    timeout = max(0.0, float(deps.settings.speech_sync_wait_seconds))
+    deadline = time.monotonic() + timeout
+    current: Mapping[str, Any] = row
+    while True:
+        status = current.get("status")
+        if status in c.TERMINAL_STATES:
+            return _speech_terminal_response(request, deps, current)
+        if status in {"queued", "submitting"}:
+            if not _speech_publisher_available(deps) or not _speech_worker_available(deps):
+                raise ApiError(
+                    "upstream_unavailable",
+                    "transcription execution is currently unavailable",
+                    headers={"X-STT-Job-ID": job_id},
+                )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ApiError(
+                "upstream_timeout",
+                "transcription did not complete before the synchronous wait limit",
+                headers={"X-STT-Job-ID": job_id},
+            )
+        time.sleep(min(0.1, remaining))
+        current = deps.database.get_job_for_client(job_id, client_id)
+        if current is None:
+            raise _not_found()
 
 
 # --------------------------------------------------------------------------- #

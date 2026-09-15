@@ -184,6 +184,7 @@ _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "STT_HUB_DEFAULT_MODEL",
         "STT_HUB_SINGLE_PROCESS",
         "STT_OPENAI_SYNC_ENABLED",
+        "STT_HUB_SPEECH_SYNC_WAIT_SECONDS",
         "STT_OPENAI_SYNC_TIMEOUT_SECONDS",
         # J3/J5 JetStream task transport. Declared here so the env-file grammar
         # accepts them; J5 made the publisher the production consumer (default

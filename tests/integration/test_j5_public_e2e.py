@@ -231,6 +231,49 @@ def create_upload(
     )
 
 
+def create_speech_upload(
+    server: ServerProcess,
+    *,
+    key: str | None = None,
+    data: dict[str, str] | None = None,
+    payload: bytes = AUDIO,
+    filename: str = "sample.wav",
+) -> httpx.Response:
+    """J10 sync profile request, kept beside the canonical upload helper."""
+    headers = dict(auth())
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    return httpx.post(
+        f"{server.base_url}/v1/speech_to_text",
+        headers=headers,
+        files={"file": (filename, payload, "audio/wav")},
+        data={"model": "synthetic-v1", **(data or {})},
+        timeout=30.0,
+        trust_env=False,
+    )
+
+
+async def create_speech_upload_async(
+    server: ServerProcess,
+    *,
+    key: str | None = None,
+    data: dict[str, str] | None = None,
+    payload: bytes = AUDIO,
+    filename: str = "sample.wav",
+) -> httpx.Response:
+    """Async variant so the loopback hatch remains on the test thread."""
+    headers = dict(auth())
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+        return await client.post(
+            f"{server.base_url}/v1/speech_to_text",
+            headers=headers,
+            files={"file": (filename, payload, "audio/wav")},
+            data={"model": "synthetic-v1", **(data or {})},
+        )
+
+
 def get_job(server: ServerProcess, job_id: str) -> httpx.Response:
     return httpx.get(
         f"{server.base_url}/v1/transcriptions/{job_id}",
@@ -371,6 +414,83 @@ def test_public_create_reaches_public_result_through_the_new_plane(
     assert after.status_code == 200
     assert after.content == result.content
     assert get_artifact(server, job_id, "json").content == result.content
+
+
+def test_j10_sync_profile_reaches_minimax_response_through_real_worker(
+    nats_broker: NatsBroker, start_server: Any, local_db: Database, tmp_path: Path
+) -> None:
+    """The J10 response is produced by the same real JetStream/Worker chain."""
+    config = server_settings(tmp_path, nats_broker).jetstream_config()
+    server = start_server(
+        nats_url=nats_broker.url,
+        publish_interval_seconds=0.1,
+        speech_sync_wait_seconds=8.0,
+    )
+    key = "j10-real-sync"
+    backend = SourceReadingBackend()
+
+    async def scenario() -> tuple[httpx.Response, Any]:
+        async with WorkerSession(
+            config=worker_config(server, nats_broker), stream=config, backend=backend
+        ) as session:
+            request_task = asyncio.create_task(
+                create_speech_upload_async(server, key=key)
+            )
+            outcome = await session.handle(attempts=80, timeout=0.5)
+            response = await request_task
+            return response, outcome
+
+    response, outcome = asyncio.run(scenario())
+    assert outcome.action == ACKED, outcome
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"text", "language", "duration", "segments", "n_speakers"}
+    assert body["language"] == "und"
+    assert body["duration"] is None
+    assert body["n_speakers"] == 2
+    assert len(body["segments"]) == 2
+    assert all(
+        segment["start"] is None and segment["end"] is None for segment in body["segments"]
+    )
+    assert body["segments"][0]["speaker"] == "SYNTHETIC_SPEAKER_00"
+    assert body["segments"][1]["speaker"] == "SYNTHETIC_SPEAKER_01"
+    assert backend.fetches == [AUDIO]
+
+    row = local_db.find_job_by_idempotency_key(CLIENT_ID, key)
+    assert row is not None and row["status"] == "completed"
+    canonical = get_result(server, row["id"])
+    assert canonical.status_code == 200
+    assert canonical.json()["backend"] == "synthetic"
+    outbox = local_db.list_outbox(row["id"])
+    assert [item["kind"] for item in outbox] == ["command"]
+    assert len(local_db.list_jobs(CLIENT_ID)[0]) == 1
+
+
+def test_j10_timeout_does_not_cancel_real_canonical_job(
+    nats_broker: NatsBroker, start_server: Any, local_db: Database, tmp_path: Path
+) -> None:
+    """A bounded synchronous timeout leaves the queued/submitting Job durable."""
+    config = server_settings(tmp_path, nats_broker).jetstream_config()
+    server = start_server(
+        nats_url=nats_broker.url,
+        publish_interval_seconds=0.1,
+        speech_sync_wait_seconds=0.25,
+    )
+
+    async def scenario() -> httpx.Response:
+        async with WorkerSession(
+            config=worker_config(server, nats_broker), stream=config, backend=SyntheticBackend()
+        ):
+            return await create_speech_upload_async(server, key="j10-real-timeout")
+
+    response = asyncio.run(scenario())
+    assert response.status_code == 504, response.text
+    assert response.json()["error"]["code"] == "upstream_timeout"
+    job_id = response.headers["X-STT-Job-ID"]
+    row = local_db.get_job(job_id)
+    assert row is not None
+    assert row["status"] in {"queued", "submitting"}
+    assert row["status"] != "cancelled"
 
 
 def test_cutover_writes_one_kind_command_and_never_publishes_legacy_submit(

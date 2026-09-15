@@ -150,6 +150,7 @@ def server_env(
     source_grant_ttl_seconds: float | None = None,
     nats_url: str | None = None,
     publish_interval_seconds: float | None = None,
+    speech_sync_wait_seconds: float | None = None,
 ) -> dict[str, str]:
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -187,6 +188,8 @@ def server_env(
         env["STT_HUB_JS_PUBLISHER_ENABLED"] = "false"
     if publish_interval_seconds is not None:
         env["STT_HUB_PUBLISH_INTERVAL_SECONDS"] = str(publish_interval_seconds)
+    if speech_sync_wait_seconds is not None:
+        env["STT_HUB_SPEECH_SYNC_WAIT_SECONDS"] = str(speech_sync_wait_seconds)
     return env
 
 
@@ -198,6 +201,7 @@ def start_server_process(
     source_grant_ttl_seconds: float | None = None,
     nats_url: str | None = None,
     publish_interval_seconds: float | None = None,
+    speech_sync_wait_seconds: float | None = None,
 ) -> ServerProcess:
     """Start one Server subprocess; the caller owns its lifetime."""
     resolved_db = db_path or (tmp_path / "server.sqlite3")
@@ -211,6 +215,7 @@ def start_server_process(
         source_grant_ttl_seconds=source_grant_ttl_seconds,
         nats_url=nats_url,
         publish_interval_seconds=publish_interval_seconds,
+        speech_sync_wait_seconds=speech_sync_wait_seconds,
     )
     process = ServerProcess(
         process=_spawn(env),

@@ -16,13 +16,22 @@ POST /v1/transcriptions/{job_id}/cancel
 GET  /v1/transcriptions/{job_id}/result
 GET  /v1/transcriptions/{job_id}/artifact/{json|txt|srt}
 POST /v1/audio/transcriptions                 OpenAI-compatible async subset
+POST /v1/speech_to_text                       MiniMax-style sync compatibility profile (J10)
 ```
 
 Bearer client auth；owner scope；Idempotency-Key相同fingerprint返回同一Job，否则409。
 创建202不等GPU，input在202前durable；无key允许新Job但无重试去重保证。
 options：model/language/diarize/min_speakers/max_speakers/metadata；
-OpenAI async通过X-STT-Async或response_format=job，支持segment/word与json/verbose_json/text/srt
-子集，char返回400 unsupported_option。标准同步wire是后续能力，不默认启用。
+OpenAI-shaped async 入口始终返回 `202` canonical Job；它接受
+`json/verbose_json/text/srt` artifact preference 与 segment/word alignment 请求，char 返回
+`400 unsupported_option`。这不是 OpenAI SDK 的同步 drop-in：`response_format` 不改变当前
+HTTP 响应为 transcript。canonical result v1 只有 segments；即使
+`alignment_precision=word`，也没有 public words 数组，因此不能对消费者声称 word timestamps。
+
+ADR-0004 把首个真实 consumer profile 排入 J10：MiniMax 风格同步
+`POST /v1/speech_to_text`，优先服务 PlugScribe 的 `verbose_json + timestamp_level=sentence +
+stream=false` 请求。本轮实现作为冻结 Alpha 之后的 J10 增量候选交付；它不回填或修改冻结
+Alpha 的历史验收结论。
 
 状态queued/submitting/processing/completed/failed/cancelled；终态不可逆。
 再次执行必须新key/newJob，不新增原Job retry API。
@@ -32,3 +41,38 @@ error envelope：error.code/message/retryable/request_id，message为安全摘�
 
 internal Worker/operator API是独立权限域，非客户端契约；J1固定protocol-v1。
 面板只读，operator权限受控；客户端不得访问SQLite、NATS、Worker本地路径或内部取源授权。
+
+`segments[].speaker` 是 diarization label，不代表已验证的真实人物身份；speaker identification
+与声纹 enrolment 不在 public v1。
+
+## J10 MiniMax-style 同步 profile
+
+`POST /v1/speech_to_text` 是 PlugScribe 当前请求的受控兼容入口，不是完整的 OpenAI 或
+MiniMax drop-in。它接受 multipart `file`、`model`、可选 `language`、`diarize`、
+`min_speakers`、`max_speakers`、`metadata`，以及兼容字段
+`response_format=verbose_json`、`timestamp_level=sentence`、`stream=false`。
+省略 `diarize` 时 profile 默认请求匿名 diarization；显式 `false` 可关闭 speaker label。
+
+成功时在同步等待上限内返回 `200`，响应至少包含 `text`、`language`、`duration`、
+`segments[{id,text,start,end,speaker}]` 与 `n_speakers`。缺失 timing 与 speaker 使用 `null`；
+没有可用 segment 结束时间时 `duration` 为 `null`，不会猜测音频长度。speaker 是匿名
+diarization label，不是真实身份；`n_speakers` 只统计非空、去重后的 label。
+
+`stream=true`、`response_format` 非 `verbose_json`、`timestamp_level` 非 `sentence`（包括
+word/char）和未知字段均稳定返回 4xx，不静默降级。SRT 仍通过 canonical artifact 路径
+读取，不属于此同步 response profile。失败返回统一 facade error envelope；Worker/broker
+不可用返回可重试的 `upstream_unavailable`，等待超时返回可重试的 `upstream_timeout`，并在
+`X-STT-Job-ID` 提供已接受 Job 的安全 ID。超时或客户端断开不会取消该 Job。
+
+示例：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/speech_to_text \
+  -H 'Authorization: Bearer <client-token>' \
+  -H 'Idempotency-Key: recording-20260915-001' \
+  -F 'file=@sample.wav' -F 'model=whisperx-large-v3' \
+  -F 'response_format=verbose_json' -F 'timestamp_level=sentence' -F 'stream=false'
+```
+
+此入口与 `/v1/transcriptions` 共享同一 canonical Job/attempt/result 事实、幂等、容量、
+source 安全和 owner scope；`/v1/audio/transcriptions` 仍是返回 `202` Job 的异步子集。

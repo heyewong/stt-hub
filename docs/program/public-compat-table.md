@@ -42,6 +42,7 @@ result/artifact schema、source types、cursor/limit、以及全部请求选项�
 | --- | --- | --- | --- | --- |
 | `POST /v1/transcriptions` | multipart canonical create，client bearer | keep | C01 保留 Job ID/owner scope；PRD §2 必须项 | 路由保留，只把写路径从旧 dispatcher 换到新 store/outbox |
 | `POST /v1/audio/transcriptions` | OpenAI-compatible **async** create | keep | C01；PRD §2 必须项 | 保留；不得新增同步模式（PRD §2 后续） |
+| `POST /v1/speech_to_text` | MiniMax-style sync compatibility profile（J10） | keep-semantics-change | ADR-0004；首个真实 consumer 入口，复用 canonical async core | 新增受控 validation/translation/有界等待/response mapping；不新建 Job/队列/推理路径 |
 | `POST /v1/transcriptions/from-url` | canonical URL 源（受控下载） | keep | C01；C04 | 保留受控下载与 allowlist 语义 |
 | `POST /v1/transcriptions/from-object` | canonical Garage 对象源 | keep | C01；C04 | 保留对象身份语义，见 §9 |
 | `GET /v1/transcriptions` | 列表，`status`/`limit`/`cursor` | keep | C01 保留 cursor | 保留响应 `{"data", "next_cursor"}` |
