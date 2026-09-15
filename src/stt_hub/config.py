@@ -902,6 +902,15 @@ class Settings:
             garage_secret_key = _require_secret(env, ENV_GARAGE_SECRET_KEY)
             garage_session_token = _optional_secret(env, ENV_GARAGE_SESSION_TOKEN)
 
+        # The operator view and the Worker protocol must agree on when a
+        # heartbeat becomes stale unless the operator explicitly overrides the
+        # presentation threshold.  Parse the Worker value once so a deployment
+        # that changes only STT_HUB_WORKER_STALE_SECONDS does not leave the
+        # panel silently using the compile-time 60 second default.
+        worker_stale_seconds = _positive_float(
+            env, ENV_WORKER_STALE_SECONDS, default=DEFAULT_WORKER_STALE_SECONDS
+        )
+
         return cls(
             client_token=client_token,
             client_id=client_id,
@@ -1049,9 +1058,7 @@ class Settings:
                 ENV_MAX_RESULT_ARTIFACT_BYTES,
                 default=DEFAULT_MAX_RESULT_ARTIFACT_BYTES,
             ),
-            worker_stale_seconds=_positive_float(
-                env, ENV_WORKER_STALE_SECONDS, default=DEFAULT_WORKER_STALE_SECONDS
-            ),
+            worker_stale_seconds=worker_stale_seconds,
             source_grant_ttl_seconds=_positive_float(
                 env, ENV_SOURCE_GRANT_TTL_SECONDS, default=DEFAULT_SOURCE_GRANT_TTL_SECONDS
             ),
@@ -1063,7 +1070,7 @@ class Settings:
             # it as "no operator surface" would make a typo look like a policy.
             operator_token=_optional_secret(env, ENV_OPERATOR_TOKEN),
             operator_stale_seconds=_positive_float(
-                env, ENV_OPERATOR_STALE_SECONDS, default=DEFAULT_WORKER_STALE_SECONDS
+                env, ENV_OPERATOR_STALE_SECONDS, default=worker_stale_seconds
             ),
             operator_broker_sample_seconds=_non_negative_float(
                 env,

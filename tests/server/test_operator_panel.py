@@ -282,6 +282,30 @@ def test_blank_operator_credential_file_is_refused(tmp_path: Path) -> None:
         Settings.from_env(env)
 
 
+def test_operator_stale_threshold_follows_worker_default_and_allows_override(
+    tmp_path: Path,
+) -> None:
+    """One configured heartbeat threshold drives both views by default."""
+    env = {
+        "STT_HUB_SINGLE_PROCESS": "true",
+        "STT_HUB_CLIENT_TOKEN": CLIENT_TOKEN,
+        "STT_HUB_DB": str(tmp_path / "a.sqlite3"),
+        "STT_HUB_STORAGE": str(tmp_path / "s"),
+        "STT_HUB_NYRALEI_BASE_URL": "http://nyralei.invalid",
+        "STT_HUB_WORKER_STALE_SECONDS": "123",
+    }
+
+    inherited = Settings.from_env(env)
+    assert inherited.worker_stale_seconds == 123.0
+    assert inherited.operator_stale_seconds == 123.0
+
+    overridden = Settings.from_env(
+        {**env, "STT_HUB_OPERATOR_STALE_SECONDS": "45"}
+    )
+    assert overridden.worker_stale_seconds == 123.0
+    assert overridden.operator_stale_seconds == 45.0
+
+
 def test_operator_route_table_is_get_only(client: TestClient) -> None:
     """No mutating method exists on the operator surface (PRD section 7)."""
     allowed = {"GET", "HEAD"}
