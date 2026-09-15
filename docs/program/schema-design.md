@@ -238,13 +238,13 @@ CREATE TABLE worker_observations(
   error_at TEXT,
   gpu_vram_free_bytes INTEGER,
   gpu_vram_total_bytes INTEGER,
-  accepting_load INTEGER NOT NULL DEFAULT 1,
   updated_at TEXT NOT NULL,
+  accepting_load INTEGER NOT NULL DEFAULT 1,
   CHECK (phase IN ('loading','idle','working','error')),
   CHECK (json_valid(capabilities_json)),
   CHECK (gpu_vram_free_bytes IS NULL OR gpu_vram_free_bytes >= 0),
-  CHECK (gpu_vram_total_bytes IS NULL OR gpu_vram_total_bytes >= 0)
-  ,CHECK (accepting_load IN (0, 1))
+  CHECK (gpu_vram_total_bytes IS NULL OR gpu_vram_total_bytes >= 0),
+  CHECK (accepting_load IN (0, 1))
 );
 CREATE INDEX worker_observations_seen ON worker_observations(last_seen_at, worker_id);
 ```

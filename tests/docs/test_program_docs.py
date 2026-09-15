@@ -9,9 +9,14 @@ LIVE_DOCS = (
     "AGENTS.md", "README.md", "docs/architecture.md", "docs/api.md",
     "docs/operations.md", "docs/roadmap.md", "docs/legacy-prototype.md",
     "legacy/README.md", "docs/agents/README.md",
-    "docs/agents/evidence-contract.md", "docs/agents/development-session-prompt.md",
+    "docs/agents/evidence-contract.md",
     "docs/agents/independent-review-prompt.md",
+    "docs/agents/j10-development-prompt-20260915.md",
     "docs/decisions/0002-nas-jetstream-server-worker.md",
+    "docs/decisions/0004-api-first-product-and-worker-agent-ux.md",
+    "docs/releases/v0.1.0-alpha.1.md",
+    "docs/reviews/program/post-alpha-product-architecture-review-20260915.md",
+    "docs/archive/post-alpha-product-review-2026-09-15/README.md",
     "docs/archive/nyralei-facade-2026-09-13/INDEX.md",
 )
 
@@ -51,7 +56,8 @@ def test_execution_packages_and_initial_status_match():
     # The checked-in architecture handoff starts pending; later progress may
     # change states, but every numbered package must remain represented.
     assert re.findall(r"^\| (J\d+) \|", state, re.MULTILINE) == [
-        f"J{i}" for i in range(10)
+        *(f"J{i}" for i in range(10)),
+        "J11",
     ]
     assert "本地范围accepted" in state
 
@@ -72,6 +78,8 @@ def test_lead_and_review_protocol_cover_the_control_loop():
         "缺真机", "review_pending", "decision proposal",
     ):
         assert requirement in lead, requirement
-    prompt = (ROOT / "docs/agents/development-session-prompt.md").read_text(encoding="utf-8")
-    assert "不靠模型名称" in prompt
-    assert "不承诺GPU exactly-once" in prompt
+    prompt = (ROOT / "docs/agents/j10-development-prompt-20260915.md").read_text(
+        encoding="utf-8"
+    )
+    assert "不声称 exactly-once GPU" in prompt
+    assert "隔离 reviewer" in prompt and "review_pending" in prompt
