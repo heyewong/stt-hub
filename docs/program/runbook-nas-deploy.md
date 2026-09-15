@@ -210,6 +210,19 @@ and the result document's key names — never a token, filename or transcript.
 It proves the NAS-side link, **not** WhisperX/GPU behaviour: the harness runs
 `STT_HUB_WORKER_BACKEND=synthetic`.
 
+For a test run that must be inspected or safely cleaned up without exposing a
+credential, use the deployment driver's bounded operator helpers:
+
+```sh
+deploy/nas/build-and-deploy.sh job-snapshot
+deploy/nas/build-and-deploy.sh job-cancel tr_<32 lowercase hex chars>
+```
+
+`job-snapshot` prints only recent Job IDs, states, timing, progress and hash
+prefixes. `job-cancel` accepts one exact canonical Job ID and prints only the
+HTTP status, terminal state and fixed error code; use it only for an identified
+test Job. Neither command prints a token, result text or error message.
+
 ## 8. Resource observation
 
 ```sh

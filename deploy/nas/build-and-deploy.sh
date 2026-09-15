@@ -28,6 +28,8 @@
 #   deploy/nas/build-and-deploy.sh down             # compose down (keeps volumes)
 #   deploy/nas/build-and-deploy.sh backup LABEL     # online backup into backups/LABEL
 #   deploy/nas/build-and-deploy.sh verify LABEL     # verify a backup
+#   deploy/nas/build-and-deploy.sh job-snapshot     # safe recent Job metadata
+#   deploy/nas/build-and-deploy.sh job-cancel ID   # cancel one exact Job ID
 #
 # Environment overrides:
 #
@@ -627,6 +629,76 @@ REMOTE
   rm -f "$script"
 }
 
+cmd_job_snapshot() {
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+set -e
+$DOCKER exec stt-hub-server python -c '
+import json
+from pathlib import Path
+import httpx
+
+token = Path("/run/secrets/stt_hub_operator_token").read_text(encoding="utf-8").strip()
+body = httpx.get(
+    "http://127.0.0.1:8080/operator.json",
+    headers={"Authorization": "Bearer " + token},
+    timeout=10,
+).json()
+for job in (body.get("jobs") or [])[:10]:
+    print(json.dumps({
+        "job_id": job.get("job_id"),
+        "status": job.get("status"),
+        "created_at": job.get("created_at"),
+        "size_bytes": job.get("size_bytes"),
+        "input_sha256_prefix": str(job.get("input_sha256") or "")[:12],
+        "active_attempt_phase": job.get("active_attempt_phase"),
+        "progress": job.get("progress"),
+        "progress_source": job.get("progress_source"),
+        "attempt_count": job.get("attempt_count"),
+        "last_activity_age_seconds": job.get("last_activity_age_seconds"),
+        "error_present": job.get("error") is not None,
+    }, sort_keys=True))
+'
+REMOTE
+  say "reading safe recent Job metadata (ids, states, timing and hashes only)"
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
+cmd_job_cancel() {
+  local job_id="${1:?usage: job-cancel tr_<32 lowercase hex chars>}"
+  [[ "$job_id" =~ ^tr_[0-9a-f]{32}$ ]] || die "job id must match tr_<32 lowercase hex chars>"
+  local script
+  script="$(mktemp)"
+  cat >"$script" <<REMOTE
+set -e
+$DOCKER exec stt-hub-server python -c '
+import json
+from pathlib import Path
+import httpx
+
+job_id = "$job_id"
+token = Path("/run/secrets/stt_hub_client_token").read_text(encoding="utf-8").strip()
+response = httpx.post(
+    "http://127.0.0.1:8080/v1/transcriptions/" + job_id + "/cancel",
+    headers={"Authorization": "Bearer " + token},
+    timeout=10,
+)
+body = response.json()
+error = body.get("error") or {}
+print(json.dumps({
+    "http_status": response.status_code,
+    "job_status": body.get("status"),
+    "error_code": error.get("code"),
+}, sort_keys=True))
+'
+REMOTE
+  say "cancelling one exact Job through the public route (status only)"
+  run_remote_script "$script"
+  rm -f "$script"
+}
+
 # --------------------------------------------------------------------------- #
 # resources
 #
@@ -741,6 +813,8 @@ case "${1:-}" in
   up) shift; cmd_up "$@" ;;
   verify-endpoints) shift; cmd_verify_endpoints "$@" ;;
   smoke) shift; cmd_smoke "$@" ;;
+  job-snapshot) shift; cmd_job_snapshot "$@" ;;
+  job-cancel) shift; cmd_job_cancel "$@" ;;
   resources) shift; cmd_resources "$@" ;;
   fingerprint) shift; cmd_fingerprint "$@" ;;
   restart) shift; cmd_restart "$@" ;;
