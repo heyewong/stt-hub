@@ -6,11 +6,45 @@ import stat
 from pathlib import Path
 
 from stt_hub.worker.agent import WorkerAgent
-from stt_hub.worker.harness import WorkerHarness
+from stt_hub.worker.harness import NAKED, WorkerHarness
 
-from .fakes import FakeConsumer, FakeInternal
-from .test_harness import config
+from .fakes import FakeConsumer, FakeDelivery, FakeInternal
+from .test_harness import command_payload, config
 from .fakes import RecordingBackend
+
+
+class BlockedFetchConsumer(FakeConsumer):
+    def __init__(self, delivery: FakeDelivery) -> None:
+        super().__init__([delivery])
+        self.fetch_started = asyncio.Event()
+        self.release_fetch = asyncio.Event()
+
+    async def fetch(self, *, batch: int = 1, timeout: float | None = None):
+        self.fetch_started.set()
+        await self.release_fetch.wait()
+        return await super().fetch(batch=batch, timeout=timeout)
+
+
+def test_control_during_fetch_does_not_start_a_new_delivery() -> None:
+    async def scenario() -> None:
+        delivery = FakeDelivery(command_id="cmd_" + "a" * 32, payload=command_payload())
+        consumer = BlockedFetchConsumer(delivery)
+        backend = RecordingBackend()
+        harness = WorkerHarness(
+            config=config(), consumer=consumer, internal=FakeInternal(), backend=backend
+        )
+        task = asyncio.create_task(harness.run_once())
+        await consumer.fetch_started.wait()
+        harness.control("pause")
+        consumer.release_fetch.set()
+        outcome = await task
+        assert outcome.action == NAKED
+        assert outcome.detail == "lifecycle_paused"
+        assert backend.calls == 0
+        assert delivery.acks == 0
+        assert delivery.naks == [None]
+
+    asyncio.run(scenario())
 
 
 def test_agent_local_socket_controls_worker_without_exposing_credentials(tmp_path: Path) -> None:
@@ -48,6 +82,9 @@ def test_agent_local_socket_controls_worker_without_exposing_credentials(tmp_pat
 
             resumed = await agent._handle_request({"action": "resume"})
             assert resumed["lifecycle"]["state"] == "idle"
+            agent.control("stop")
+            rejected = await agent._handle_request({"action": "resume"})
+            assert rejected["ok"] is False
         finally:
             await agent.close()
         assert not agent.state_path.exists()

@@ -456,7 +456,13 @@ class WorkerHarness:
         if not deliveries:
             return WorkerOutcome(NOOP)
         delivery = deliveries[0]
-        self._lifecycle.mark_active()
+        if not self._lifecycle.try_begin_delivery():
+            # Pause/stop may have arrived while the broker fetch was waiting.
+            # Return the delivery to JetStream without beginning an attempt;
+            # an active delivery that was claimed before the control request is
+            # still allowed to drain normally.
+            await self._consumer.nak(delivery)
+            return WorkerOutcome(NAKED, getattr(delivery, "command_id", None), "lifecycle_paused")
         try:
             return await self._handle(delivery)
         except InternalTransportError as exc:

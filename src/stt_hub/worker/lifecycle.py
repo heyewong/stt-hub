@@ -89,6 +89,14 @@ class WorkerLifecycle:
         with self._lock:
             self._active = True
 
+    def try_begin_delivery(self) -> bool:
+        """Atomically claim a fetched delivery if new work is still allowed."""
+        with self._lock:
+            if not self._accepting_load or self._stop_requested:
+                return False
+            self._active = True
+            return True
+
     def mark_idle(self) -> None:
         with self._lock:
             self._active = False
@@ -102,7 +110,9 @@ class WorkerLifecycle:
         with self._lock:
             active = self._active or bool(current_command_id)
             accepting = self._accepting_load and not self._stop_requested
-            if not accepting:
+            if self._stop_requested:
+                state = "draining" if active else "stop_requested"
+            elif not accepting:
                 state = "draining" if active else "paused"
             else:
                 state = str(phase or "unknown")

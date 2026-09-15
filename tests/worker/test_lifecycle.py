@@ -23,6 +23,7 @@ def test_pause_resume_and_stop_are_monotonic_and_thread_safe() -> None:
     assert not lifecycle.control("resume").accepted
     lifecycle.mark_idle()
     assert lifecycle.should_exit()
+    assert lifecycle.snapshot().state == "stop_requested"
 
 
 def test_unknown_control_fails_closed() -> None:

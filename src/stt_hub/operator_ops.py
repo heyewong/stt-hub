@@ -672,7 +672,8 @@ ROLLBACK_TARGETS: dict[int, str] = {
     1: "facade core only (schema_meta/clients/jobs/outbox/webhook_deliveries)",
     2: "facade core + result_schema_version and the facade query indexes",
     3: "facade core + execution plane (commands/attempts/outbox.command_id/protocol_meta)",
-    4: "current: + worker observations and result artifacts",
+    4: "+ worker observations and result artifacts",
+    5: "current: + accepting_load observation",
 }
 
 

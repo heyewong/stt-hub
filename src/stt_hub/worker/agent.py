@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import re
 import stat
 import tempfile
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -59,8 +61,14 @@ class WorkerAgent:
         self.state_dir = Path(state_dir)
         self.state_path = self.state_dir / f"{_safe_name(harness.config.worker_id)}.json"
         if os.name == "nt":
+            # The discovery file is 0600 and contains this per-process nonce;
+            # including the current username prevents a stable, guessable pipe
+            # name. The OS named-pipe ACL remains the platform gate to verify on
+            # Windows; no broker/Worker credential is used as an IPC secret.
+            user = _safe_name(getpass.getuser())
+            nonce = uuid.uuid4().hex[:16]
             self.endpoint = AgentEndpoint(
-                "named_pipe", rf"\\.\pipe\stt-hub-{_safe_name(harness.config.worker_id)}"
+                "named_pipe", rf"\\.\pipe\stt-hub-{user}-{nonce}"
             )
         else:
             candidate = self.state_dir / f"{_safe_name(harness.config.worker_id)}.sock"
@@ -171,7 +179,8 @@ class WorkerAgent:
             return {"ok": True, "status": self.status()}
         if not isinstance(action, str):
             return {"ok": False, "error": "invalid_request", "status": self.status()}
-        return {"ok": True, **self.control(action)}
+        result = self.control(action)
+        return {"ok": bool(result.get("accepted")), **result}
 
     async def _handle_stream(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -226,12 +235,13 @@ class WorkerAgent:
                 except (OSError, EOFError):
                     break
                 try:
-                    request = connection.recv()
+                    raw = connection.recv_bytes(maxlength=_MAX_REQUEST_BYTES)
+                    request = json.loads(raw.decode("utf-8"))
                     future = asyncio.run_coroutine_threadsafe(self._handle_request(request), self._loop)
-                    connection.send(future.result(timeout=10))
+                    connection.send_bytes(json.dumps(future.result(timeout=10), sort_keys=True).encode("utf-8"))
                 except Exception:
                     try:
-                        connection.send({"ok": False, "error": "agent_unavailable"})
+                        connection.send_bytes(b'{"ok":false,"error":"agent_unavailable"}')
                     except Exception:
                         pass
                 finally:
@@ -274,8 +284,8 @@ class LocalControlClient:
             def call() -> dict[str, Any]:
                 connection = Client(endpoint.address, family="AF_PIPE", authkey=None)
                 try:
-                    connection.send({"action": action})
-                    return connection.recv()
+                    connection.send_bytes(json.dumps({"action": action}).encode("utf-8"))
+                    return json.loads(connection.recv_bytes(maxlength=_MAX_REQUEST_BYTES).decode("utf-8"))
                 finally:
                     connection.close()
 
