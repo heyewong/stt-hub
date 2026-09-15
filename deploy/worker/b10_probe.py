@@ -15,6 +15,9 @@ deliberately does not carry:
   *bytes the Worker actually received* and publishes them again under a fresh
   message id, which is exactly the redelivery the durable command rules - not the
   dedup window - have to survive.
+* **phase tracing** - the probe records fixed stage names and durations around
+  delivery, execution, the backend and result submission, so a stalled real
+  host run can be localized without reading a free-form log.
 
 Nothing here fabricates a result, a timing or a capability, and nothing here
 prints transcript text: the evidence file holds ids, counters, durations and
@@ -33,6 +36,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -117,12 +121,13 @@ class CountingBackend:
 
 
 class RecordingHarness(WorkerHarness):
-    """The shipped harness plus the two measurements the protocol omits."""
+    """The shipped harness plus safe measurements the protocol omits."""
 
     def __init__(self, *args: Any, record_dir: Path, evidence: Path, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._record_dir = record_dir
         self._evidence = evidence
+        self._evidence_lock = threading.Lock()
         self.deliveries_seen = 0
         self.seen_commands: set[str] = set()
 
@@ -131,6 +136,13 @@ class RecordingHarness(WorkerHarness):
         payload = self._parse_payload(delivery)
         if payload is not None:
             command_id = str(payload.get("command_id"))
+            self._append(
+                {
+                    "event": "delivery_received",
+                    "command_id": command_id,
+                    "delivery_count": int(getattr(delivery, "delivery_count", 1) or 1),
+                }
+            )
             # Record the *raw* payload so `republish` sends the exact bytes the
             # Worker received. It carries the seven protocol fields only.
             target = self._record_dir / f"{command_id}.json"
@@ -162,11 +174,103 @@ class RecordingHarness(WorkerHarness):
         )
         return outcome
 
+    async def _execute(
+        self,
+        delivery: Any,
+        attempt_id: str,
+        command_id: str,
+        payload: Mapping[str, Any],
+        source: Mapping[str, Any] | None,
+        options: Mapping[str, Any] | None = None,
+    ) -> Any:
+        self._append(
+            {
+                "event": "execute_started",
+                "attempt_id": attempt_id,
+                "command_id": command_id,
+                "source_present": source is not None,
+            }
+        )
+        return await super()._execute(
+            delivery,
+            attempt_id,
+            command_id,
+            payload,
+            source,
+            options,
+        )
+
+    def _call_backend(
+        self,
+        request: Any,
+        cancel: Callable[[], bool],
+        report: Callable[[float], None],
+    ) -> str:
+        started = time.monotonic()
+        self._append(
+            {
+                "event": "backend_started",
+                "attempt_id": request.attempt_id,
+                "command_id": request.command_id,
+            }
+        )
+        try:
+            result = super()._call_backend(request, cancel, report)
+        except Exception as exc:
+            self._append(
+                {
+                    "event": "backend_finished",
+                    "attempt_id": request.attempt_id,
+                    "command_id": request.command_id,
+                    "ok": False,
+                    "error_class": getattr(exc, "error_class", type(exc).__name__),
+                    "elapsed_seconds": round(time.monotonic() - started, 3),
+                }
+            )
+            raise
+        self._append(
+            {
+                "event": "backend_finished",
+                "attempt_id": request.attempt_id,
+                "command_id": request.command_id,
+                "ok": True,
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+            }
+        )
+        return result
+
+    async def _submit_result(
+        self,
+        delivery: Any,
+        attempt_id: str,
+        command_id: str,
+        canonical: str,
+    ) -> Any:
+        self._append(
+            {
+                "event": "result_submit_started",
+                "attempt_id": attempt_id,
+                "command_id": command_id,
+            }
+        )
+        outcome = await super()._submit_result(delivery, attempt_id, command_id, canonical)
+        self._append(
+            {
+                "event": "result_submit_finished",
+                "attempt_id": attempt_id,
+                "command_id": command_id,
+                "action": getattr(outcome, "action", None),
+                "detail": getattr(outcome, "detail", None),
+            }
+        )
+        return outcome
+
     def _append(self, record: dict[str, Any]) -> None:
         record["ts"] = round(time.time(), 3)
         record["worker_id"] = self._config.worker_id
-        with self._evidence.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
+        with self._evidence_lock:
+            with self._evidence.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def build_instrumented(
