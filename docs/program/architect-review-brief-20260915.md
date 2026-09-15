@@ -30,8 +30,8 @@
 
 - 版本：`v0.1.0-alpha.1`，Python package `0.1.0a1`；冻结 tag target 为
   `8759f01`。版本只面向内部 Homelab，不发布到公共包仓库、不提供外部安装器。
-- NAS Gitea 已接收正式 refs：`m1/facade-alpha` 在冻结提交 `8759f01`，`main`
-  为 `efe0ac4`，tag `v0.1.0-alpha.1` 指向 `8759f01`。
+- NAS Gitea 已接收正式 refs：冻结 tag `v0.1.0-alpha.1` 指向 `8759f01`；其后的
+  `m1/facade-alpha` 架构审核交接提交为 `1376cbe`，`main` 为 `efe0ac4`。
 - J0–J8 已在声明范围内 accepted/closed；J9 发布评审包有独立 PASS，J9 A1
   已完成并记录 RELEASED。
 - NAS 当前运行已审计的 `stt-hub-server:j8`，镜像 digest 为
