@@ -150,12 +150,13 @@ BANNED_TOKENS = (
 
 #: Files whose DDL must not contain the execution-plane prohibitions.
 MIGRATION_FILES = ("001_facade_core.sql", "002_facade_extensions.sql",
-                   "003_execution_plane_core.sql", "004_observation_and_artifacts.sql")
+                   "003_execution_plane_core.sql", "004_observation_and_artifacts.sql",
+                   "005_worker_load_control.sql")
 
 #: Versions applied by the repository's own migration chain (001+002 are the M1
 #: facade, 003/004 the J2 execution plane). Kept as one constant so a future
 #: migration bumps it in exactly one place instead of many.
-LATEST_MIGRATION_VERSIONS = [1, 2, 3, 4]
+LATEST_MIGRATION_VERSIONS = [1, 2, 3, 4, 5]
 
 
 def migration_sql(filename: str) -> str:

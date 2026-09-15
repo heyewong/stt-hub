@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
+from pathlib import Path
 from typing import Any
 
 from stt_hub.server.jetstream import JetStreamConfig, NatsTaskTransport, TaskConsumer
@@ -23,8 +25,9 @@ from stt_hub.worker.backends import SyntheticBackend
 from stt_hub.worker.client import HttpInternalClient
 from stt_hub.worker.config import WorkerConfig
 from stt_hub.worker.harness import WorkerHarness
+from stt_hub.worker.agent import WorkerAgent
 
-__all__ = ["build_backend", "build_harness", "main", "run"]
+__all__ = ["build_backend", "build_harness", "build_agent", "main", "run"]
 
 logger = logging.getLogger("stt_hub.worker.run")
 
@@ -101,9 +104,20 @@ def build_harness(config: WorkerConfig, *, transport: Any = None) -> WorkerHarne
     )
 
 
+def build_agent(config: WorkerConfig, *, transport: Any = None, state_dir: str | os.PathLike[str] | None = None) -> WorkerAgent:
+    """Build the per-user Agent that owns this Worker harness."""
+    if state_dir is None:
+        if os.name == "nt":
+            root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            state_dir = Path(root) / "stt-hub"
+        else:
+            state_dir = Path.home() / ".local" / "state" / "stt-hub"
+    return WorkerAgent(harness=build_harness(config, transport=transport), state_dir=state_dir)
+
+
 async def run(config: WorkerConfig) -> None:
     """Run the Worker until a termination signal arrives."""
-    harness = build_harness(config)
+    agent = build_agent(config)
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signal_name in ("SIGINT", "SIGTERM"):
@@ -115,18 +129,19 @@ async def run(config: WorkerConfig) -> None:
         except (NotImplementedError, RuntimeError):  # pragma: no cover - Windows
             pass
     try:
-        await harness.start()
+        await agent.start()
     except BaseException:
         # A load failure (bad pin, missing weights, out of memory) has already
         # been reported as the ``error`` phase; release the consumer before the
         # exception leaves the process rather than holding the broker window.
-        await harness.stop()
+        await agent.close()
         raise
     logger.info("worker.started", extra={"worker_id": config.worker_id})
     try:
-        await harness.run_forever(stop_event=stop_event)
+        await agent.run_forever(stop_event=stop_event)
     finally:
-        await harness.stop()
+        if agent.started:
+            await agent.close()
         logger.info("worker.stopped", extra={"worker_id": config.worker_id})
 
 

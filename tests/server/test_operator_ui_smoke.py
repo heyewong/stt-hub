@@ -363,7 +363,7 @@ def test_ui_smoke_json_mirror_carries_the_same_facts(
     assert [item["job_id"] for item in document["legacy_nonterminal"]] == ["tr_" + "c" * 32]
     assert document["worker"]["state"] == "working"
     assert document["broker"]["stream_messages"] == 4
-    assert document["versions"]["schema_versions"] == [1, 2, 3, 4]
+    assert document["versions"]["schema_versions"] == [1, 2, 3, 4, 5]
     assert set(document["versions"]["protocol"]) == {
         "internal_worker_http",
         "command",
@@ -382,4 +382,3 @@ def test_ui_smoke_html_table_shape_is_parseable(client: TestClient, app: Any, se
     links = re.findall(r"href='/operator/jobs/(tr_[0-9a-f]{32})'", table)
     assert created_job in links
     assert len(links) == 3
-

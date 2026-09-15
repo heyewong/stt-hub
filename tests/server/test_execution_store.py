@@ -738,7 +738,7 @@ def test_003_and_004_change_no_existing_row_and_create_no_command_for_legacy_job
 
     upgraded = Database(path, migrations_dir=MIGRATIONS_DIR)
     try:
-        assert upgraded.applied_versions() == [1, 2, 3, 4]
+        assert upgraded.applied_versions() == [1, 2, 3, 4, 5]
         for table, (columns, rows) in before.items():
             projection = ", ".join(columns)
             after = [
@@ -1689,9 +1689,11 @@ def test_worker_observations_are_upserted_and_keep_unknown_as_null(tmp_path):
             capabilities={"diarization": True},
             gpu_vram_free_bytes=0,
             gpu_vram_total_bytes=12288,
+            accepting_load=False,
         )
         assert second["incarnation"] == "inc_" + "1" * 32
         assert second["gpu_vram_free_bytes"] == 0
+        assert second["accepting_load"] == 0
         rows = database.connection.execute(
             "SELECT count(*) FROM worker_observations WHERE worker_id=?", (WORKER_ID,)
         ).fetchone()[0]
@@ -1714,6 +1716,14 @@ def test_worker_observation_domains_are_enforced_by_the_schema(tmp_path):
                 incarnation=INCARNATION,
                 phase="idle",
                 gpu_vram_free_bytes=-1,
+            )
+        with pytest.raises(dbmod.InvalidInputError):
+            es.record_worker_observation(
+                database,
+                worker_id=WORKER_ID,
+                incarnation=INCARNATION,
+                phase="idle",
+                accepting_load=1,
             )
         # Raw SQL is refused by the CHECK domains, not only by the helper.
         now = dbmod.utc_now_iso()

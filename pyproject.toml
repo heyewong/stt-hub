@@ -39,6 +39,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8,<9"]
+tray = ["pystray>=0.19,<1", "Pillow>=10,<13"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -49,7 +50,7 @@ where = ["src"]
 # raises `MigrationError: migrations directory not found` when the directory is
 # absent), so a wheel built without this block produces an image that cannot
 # start - which is exactly what the first J8 NAS deployment hit. Adding the
-# declaration ships `001`-`004` alongside the package without changing the
+# declaration ships `001`-`005` alongside the package without changing the
 # migration files themselves or how a source checkout finds them.
 [tool.setuptools.package-data]
 "stt_hub.server" = ["migrations/*.sql"]

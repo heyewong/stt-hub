@@ -238,11 +238,13 @@ CREATE TABLE worker_observations(
   error_at TEXT,
   gpu_vram_free_bytes INTEGER,
   gpu_vram_total_bytes INTEGER,
+  accepting_load INTEGER NOT NULL DEFAULT 1,
   updated_at TEXT NOT NULL,
   CHECK (phase IN ('loading','idle','working','error')),
   CHECK (json_valid(capabilities_json)),
   CHECK (gpu_vram_free_bytes IS NULL OR gpu_vram_free_bytes >= 0),
   CHECK (gpu_vram_total_bytes IS NULL OR gpu_vram_total_bytes >= 0)
+  ,CHECK (accepting_load IN (0, 1))
 );
 CREATE INDEX worker_observations_seen ON worker_observations(last_seen_at, worker_id);
 ```
@@ -262,6 +264,9 @@ CREATE INDEX worker_observations_seen ON worker_observations(last_seen_at, worke
 - **GPU/VRAM 观测**：`gpu_vram_free_bytes`/`gpu_vram_total_bytes` 可空列，由 status 路由的
   `gpu` 字段写入（PRD §7 面板需要）；**NULL = 未观测/unknown**，不是 `0`——面板须按 unknown
   显示，不得把缺失渲染为 0。DDL 的 CHECK 只约束非负，不强制存在。
+- **负载控制观测**：`accepting_load` 由已认证 status 上报，SQLite 以 `0/1` 持久化，旧行
+  由迁移 005 默认 `1`。它是 Agent pull loop 的本机事实，不是 attempt 授权、重试调度或
+  GPU fencing；面板据此在在线时派生 `paused`/`draining`。
 - 不含任何 secret 字段：Worker 身份与 secret 由配置（secret 文件）提供，
   `worker_id` 是身份字符串，本表不存 token/hash。单 Worker 下这是 ADR-0002
   "配置固定 Worker identity + secret"的最小落地；将来多 Worker 若要库内身份表，

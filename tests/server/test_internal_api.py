@@ -743,6 +743,41 @@ def test_worker_status_keeps_unknown_gpu_null_not_zero(client: TestClient, app: 
     assert observation["gpu_vram_total_bytes"] is None
 
 
+def test_worker_status_records_accepting_load_false(client: TestClient, app: Any) -> None:
+    response = client.post(
+        f"{BASE}/worker/status",
+        json={
+            "protocol_version": "1",
+            "worker_id": WORKER_ID,
+            "incarnation": INCARNATION,
+            "phase": "idle",
+            "accepting_load": False,
+            "capabilities": {},
+        },
+        headers=worker_headers(),
+    )
+    assert response.status_code == 200
+    assert response.json()["accepting_load"] is False
+    observation = es.get_worker_observation(app.state.database.connection, WORKER_ID)
+    assert observation["accepting_load"] == 0
+
+
+def test_worker_status_rejects_non_boolean_accepting_load(client: TestClient) -> None:
+    response = client.post(
+        f"{BASE}/worker/status",
+        json={
+            "protocol_version": "1",
+            "worker_id": WORKER_ID,
+            "incarnation": INCARNATION,
+            "phase": "idle",
+            "accepting_load": 0,
+            "capabilities": {},
+        },
+        headers=worker_headers(),
+    )
+    assert response.status_code == 400
+
+
 def test_worker_status_validates_phase_and_error_class(client: TestClient) -> None:
     base = {
         "protocol_version": "1",

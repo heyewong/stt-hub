@@ -53,6 +53,7 @@ from stt_hub.worker.backends import (
 )
 from stt_hub.worker.client import InternalClient, InternalResponse, InternalTransportError
 from stt_hub.worker.config import WorkerConfig
+from stt_hub.worker.lifecycle import WorkerLifecycle
 
 __all__ = [
     "ACKED",
@@ -227,6 +228,7 @@ class WorkerHarness:
         sleep: Callable[[float], Any] = asyncio.sleep,
         max_deliver: int | None = None,
         source_fetcher: Callable[[str, Mapping[str, Any]], Any] | None = None,
+        lifecycle: WorkerLifecycle | None = None,
     ) -> None:
         self._config = config
         self._consumer = consumer
@@ -237,6 +239,8 @@ class WorkerHarness:
         #: backend that does not need the source (the synthetic one) is unaffected,
         #: and one that does must be given a fetcher explicitly.
         self._source_fetcher = source_fetcher
+        self._lifecycle = lifecycle or WorkerLifecycle()
+        self._current_command_id: str | None = None
         self._clock = clock
         self._sleep = sleep
         #: The consumer's declared MaxDeliver, when the caller knows it. Reaching
@@ -270,6 +274,30 @@ class WorkerHarness:
     @property
     def config(self) -> WorkerConfig:
         return self._config
+
+    @property
+    def lifecycle(self) -> WorkerLifecycle:
+        return self._lifecycle
+
+    @property
+    def accepting_load(self) -> bool:
+        return self._lifecycle.accepting_load
+
+    @property
+    def current_command_id(self) -> str | None:
+        return self._current_command_id
+
+    def lifecycle_snapshot(self) -> Any:
+        """Return a safe local lifecycle snapshot for the Agent/Tray surface."""
+        phase = self._reported_phase or ("working" if self._current_command_id else "idle")
+        return self._lifecycle.snapshot(
+            phase=phase,
+            current_command_id=self._current_command_id,
+        )
+
+    def control(self, action: str) -> Any:
+        """Apply a local pause/resume/stop request without touching the broker."""
+        return self._lifecycle.control(action)
 
     async def start(self) -> None:
         """Connect the consumer, load the backend, report ``idle``.
@@ -330,8 +358,15 @@ class WorkerHarness:
         ``offline/stale``; an ``error`` phase remains an error observation until
         a subsequent lifecycle transition changes it.
         """
-        while not stop_event.is_set():
+        while True:
+            if stop_event.is_set() and not self._lifecycle.stop_requested:
+                self._lifecycle.request_stop()
             await self._maybe_report_status_heartbeat()
+            if self._lifecycle.should_exit():
+                return
+            if not self._lifecycle.can_fetch():
+                await self._sleep(self._quiet_poll_sleep())
+                continue
             poll_timeout = self._fetch_timeout_until_heartbeat(fetch_timeout)
             if poll_timeout == 0.0:
                 # The heartbeat deadline was consumed by the preceding
@@ -348,6 +383,8 @@ class WorkerHarness:
                     "worker.stopped",
                     extra={"worker_id": self._config.worker_id, "detail": outcome.detail},
                 )
+                return
+            if self._lifecycle.should_exit():
                 return
             if outcome.action == NOOP:
                 await self._sleep(self._quiet_poll_sleep())
@@ -410,6 +447,8 @@ class WorkerHarness:
         builtin) means the queue is empty right now, so the loop yields instead of
         failing.
         """
+        if not self._lifecycle.can_fetch():
+            return WorkerOutcome(NOOP, detail="worker is not accepting new jobs")
         try:
             deliveries = await self._consumer.fetch(batch=1, timeout=fetch_timeout)
         except (TimeoutError, asyncio.TimeoutError):
@@ -417,6 +456,7 @@ class WorkerHarness:
         if not deliveries:
             return WorkerOutcome(NOOP)
         delivery = deliveries[0]
+        self._lifecycle.mark_active()
         try:
             return await self._handle(delivery)
         except InternalTransportError as exc:
@@ -427,6 +467,9 @@ class WorkerHarness:
                 extra={"reason": exc.reason, "command_id": delivery.command_id or None},
             )
             return WorkerOutcome(NAKED, getattr(delivery, "command_id", None), "server_unreachable")
+        finally:
+            self._current_command_id = None
+            self._lifecycle.mark_idle()
 
     async def _handle(self, delivery: Any) -> WorkerOutcome:
         payload = self._parse_payload(delivery)
@@ -437,6 +480,7 @@ class WorkerHarness:
             return WorkerOutcome(NAKED, None, "invalid_payload")
         command_id = str(payload["command_id"])
         job_id = str(payload["job_id"])
+        self._current_command_id = command_id
 
         response = await self._internal.begin(
             command_id=command_id,
@@ -998,6 +1042,7 @@ class WorkerHarness:
             gpu = observation.get("gpu")
             if isinstance(gpu, Mapping) and "gpu" not in extra:
                 extra["gpu"] = dict(gpu)
+        extra.setdefault("accepting_load", self._lifecycle.accepting_load)
         try:
             await self._internal.status(
                 phase=phase,

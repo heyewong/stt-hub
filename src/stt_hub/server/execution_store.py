@@ -2137,6 +2137,7 @@ def record_worker_observation(
     error_class: str | None = None,
     gpu_vram_free_bytes: int | None = None,
     gpu_vram_total_bytes: int | None = None,
+    accepting_load: bool = True,
     last_activity_at: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
@@ -2150,6 +2151,8 @@ def record_worker_observation(
     """
     _require_text(worker_id, "worker_id")
     _require_text(incarnation, "incarnation")
+    if not isinstance(accepting_load, bool):
+        raise store.InvalidInputError("accepting_load must be a boolean")
     if phase not in WORKER_PHASES:
         raise store.InvalidInputError(f"unknown worker phase: {phase!r}")
     for field, value in (
@@ -2168,16 +2171,17 @@ def record_worker_observation(
         if row is None:
             connection.execute(
                 "INSERT INTO worker_observations (worker_id, incarnation, phase,"
-                " protocol_version, capabilities_json, last_attempt_id, last_seen_at,"
+                " protocol_version, capabilities_json, accepting_load, last_attempt_id, last_seen_at,"
                 " last_activity_at, error_class, error_at, gpu_vram_free_bytes,"
                 " gpu_vram_total_bytes, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     worker_id,
                     incarnation,
                     phase,
                     PROTOCOL_VERSION,
                     capabilities_json,
+                    int(accepting_load),
                     last_attempt_id,
                     moment,
                     last_activity_at,
@@ -2191,7 +2195,7 @@ def record_worker_observation(
         else:
             connection.execute(
                 "UPDATE worker_observations SET incarnation=?, phase=?,"
-                " capabilities_json=?, last_attempt_id=?, last_seen_at=?,"
+                " capabilities_json=?, accepting_load=?, last_attempt_id=?, last_seen_at=?,"
                 " last_activity_at=?, error_class=?, error_at=?,"
                 " gpu_vram_free_bytes=?, gpu_vram_total_bytes=?, updated_at=?"
                 " WHERE worker_id=?",
@@ -2199,6 +2203,7 @@ def record_worker_observation(
                     incarnation,
                     phase,
                     capabilities_json,
+                    int(accepting_load),
                     last_attempt_id,
                     moment,
                     last_activity_at,

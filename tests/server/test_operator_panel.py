@@ -555,6 +555,40 @@ def test_stale_worker_heartbeat_shows_offline(
     assert row[0] == "working"
 
 
+def test_paused_worker_is_distinguished_from_draining_worker(
+    client: TestClient, app: Any
+) -> None:
+    from stt_hub.server import execution_store as es
+
+    es.record_worker_observation(
+        app.state.database,
+        worker_id=WORKER_ID,
+        incarnation=INCARNATION,
+        phase="idle",
+        accepting_load=False,
+    )
+    paused = client.get(OPERATOR_JSON_BASE, headers=operator_headers()).json()["worker"]
+    assert paused["online"] is True
+    assert paused["accepting_load"] is False
+    assert paused["state"] == "paused"
+
+    from stt_hub.operator_api import _worker_document
+
+    draining = _worker_document(
+        {
+            "worker_id": WORKER_ID,
+            "incarnation": INCARNATION,
+            "phase": "working",
+            "accepting_load": 0,
+            "last_attempt_id": "att_" + "1" * 32,
+            "last_seen_at": "2099-01-01T00:00:00Z",
+        },
+        now=0.0,
+        stale_seconds=3600.0,
+    )
+    assert draining["state"] == "draining"
+
+
 def test_unobserved_gpu_is_unknown_not_zero(
     client: TestClient, app: Any
 ) -> None:

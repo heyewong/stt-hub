@@ -335,6 +335,9 @@ def _worker_document(
             "incarnation": None,
             "phase": None,
             "state": "unknown",
+            "lifecycle_state": "unknown",
+            "online": None,
+            "accepting_load": None,
             "reported_phase": None,
             "stale": None,
             "last_seen_at": None,
@@ -351,6 +354,14 @@ def _worker_document(
     age = _iso_age(last_seen_at, now=now) if last_seen_at else None
     stale = age is None or age > float(stale_seconds)
     reported_phase = observation.get("phase")
+    accepting_load = bool(observation.get("accepting_load", 1))
+    current_attempt_id = observation.get("last_attempt_id")
+    if stale:
+        state = "offline"
+    elif not accepting_load:
+        state = "draining" if current_attempt_id else "paused"
+    else:
+        state = reported_phase or "unknown"
     return {
         "worker_id": observation.get("worker_id"),
         "incarnation": observation.get("incarnation"),
@@ -358,7 +369,10 @@ def _worker_document(
         # phase column is NOT NULL), but the verdict stays explicit so a row
         # written by a future schema cannot silently read as healthy.
         "phase": "offline" if stale else reported_phase,
-        "state": "offline" if stale else (reported_phase or "unknown"),
+        "state": state,
+        "lifecycle_state": state,
+        "online": not stale,
+        "accepting_load": accepting_load,
         "reported_phase": reported_phase,
         "stale": stale,
         "last_seen_at": last_seen_at,
@@ -366,7 +380,7 @@ def _worker_document(
         "last_activity_at": observation.get("last_activity_at"),
         "error_class": observation.get("error_class"),
         "capabilities": _json_object(observation.get("capabilities_json")),
-        "current_attempt_id": observation.get("last_attempt_id"),
+        "current_attempt_id": current_attempt_id,
         # NULL is "not observed" and stays None, never 0 (schema-design 3.4).
         "gpu_vram_free_bytes": observation.get("gpu_vram_free_bytes"),
         "gpu_vram_total_bytes": observation.get("gpu_vram_total_bytes"),
@@ -1092,6 +1106,8 @@ def render_panel(
     if worker.get("stale"):
         state_html = f"<span class='stale'>{state_html}</span>"
     body.append(_card("state", state_html))
+    body.append(_card("online", _fmt(worker.get("online"))))
+    body.append(_card("accepting load", _fmt(worker.get("accepting_load"))))
     body.append(_card("reported phase", _fmt(worker.get("reported_phase"))))
     body.append(_card("last seen", _fmt(worker.get("last_seen_at"))))
     body.append(_card("last seen age", _fmt_age(worker.get("last_seen_age_seconds"))))

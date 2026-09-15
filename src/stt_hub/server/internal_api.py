@@ -1211,6 +1211,9 @@ async def worker_status(request: Request) -> Any:
     phase = body.get("phase")
     if not isinstance(phase, str) or phase not in _PHASES:
         raise InternalApiError("invalid_payload")
+    accepting_load = body.get("accepting_load", True)
+    if not isinstance(accepting_load, bool):
+        raise InternalApiError("invalid_payload")
     _names, stored_capabilities = _worker_capabilities(body.get("capabilities"))
     current_command_id = body.get("current_command_id")
     if current_command_id is not None:
@@ -1247,11 +1250,13 @@ async def worker_status(request: Request) -> Any:
             error_class=error_class if phase == "error" else None,
             gpu_vram_free_bytes=gpu_free,
             gpu_vram_total_bytes=gpu_total,
+            accepting_load=accepting_load,
         )
         return {
             "worker_id": worker_id,
             "incarnation": incarnation,
             "phase": phase,
+            "accepting_load": accepting_load,
             "last_seen_at": row.get("last_seen_at"),
             "current_command_id": current_command_id,
         }

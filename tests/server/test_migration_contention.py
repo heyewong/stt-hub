@@ -69,9 +69,9 @@ THREADS = 8
 PROCESSES = 8
 
 #: Versions the repository's own migration chain applies (001+002 M1 facade,
-#: 003/004 J2 execution plane). One constant so a future migration is a
+#: 003/004 J2 execution plane and 005 J11 load control). One constant so a future migration is a
 #: one-line change here instead of eight edits.
-LATEST_MIGRATION_VERSIONS = [1, 2, 3, 4]
+LATEST_MIGRATION_VERSIONS = [1, 2, 3, 4, 5]
 
 #: The repository's migration file names, in order.
 MIGRATION_FILENAMES = tuple(sorted(path.name for path in MIGRATIONS_DIR.glob("*.sql")))
@@ -412,11 +412,10 @@ def test_eight_processes_open_one_migrated_database_without_a_write_lock_failure
 
 
 #: The one migration the contention cases add on top of the repository's own
-#: chain. It is numbered after the real chain (which ends at 004) so the probe
-#: directory stays a strict superset: 001-004 are copied verbatim, so a database
-#: migrated with either directory is identical up to 004.
-PROBE_VERSION = 5
-PROBE_FILENAME = "005_contention_probe.sql"
+#: chain. It is numbered after the real chain (which ends at 005) so the probe
+#: directory stays a strict superset: 001-005 are copied verbatim.
+PROBE_VERSION = 6
+PROBE_FILENAME = "006_contention_probe.sql"
 
 #: Versions a database migrated by the probe directory carries.
 PROBE_VERSIONS = LATEST_MIGRATION_VERSIONS + [PROBE_VERSION]

@@ -81,7 +81,7 @@ def test_backup_verify_and_restore_round_trip(tmp_path: Path) -> None:
 
     manifest = backup(db_path=db_path, storage_root=storage, out_dir=tmp_path / "b1")
     assert manifest["files_total"] >= 3
-    assert manifest["database_facts"]["schema_versions"] == [1, 2, 3, 4]
+    assert manifest["database_facts"]["schema_versions"] == [1, 2, 3, 4, 5]
     assert (tmp_path / "b1" / MANIFEST_NAME).is_file()
 
     report = verify(tmp_path / "b1")
@@ -102,7 +102,7 @@ def test_backup_verify_and_restore_round_trip(tmp_path: Path) -> None:
     # The restored database is a working facade database with the same rows.
     restored = Database(tmp_path / "restored" / "facade.sqlite3")
     assert restored.get_job("tr_" + "a" * 32) is not None
-    assert restored.applied_versions() == [1, 2, 3, 4]
+    assert restored.applied_versions() == [1, 2, 3, 4, 5]
 
 
 def test_backup_snapshot_is_self_contained_and_verifies_from_read_only_media(
@@ -396,7 +396,7 @@ def test_rollback_rehearsal_keeps_every_old_row(tmp_path: Path) -> None:
         allow_downgrade=True,
         drop_newer_tables=True,
     )
-    assert result["before_versions"] == [1, 2, 3, 4]
+    assert result["before_versions"] == [1, 2, 3, 4, 5]
     assert result["after_versions"] == [1, 2]
     assert "execution_commands" in result["dropped_objects"]
 
@@ -417,7 +417,7 @@ def test_rollback_rehearsal_keeps_every_old_row(tmp_path: Path) -> None:
 
     # The downgrade is reversible: the newer migrations re-apply cleanly.
     reopened = Database(db_path)
-    assert reopened.applied_versions() == [1, 2, 3, 4]
+    assert reopened.applied_versions() == [1, 2, 3, 4, 5]
     assert reopened.get_job("tr_" + "c" * 32)["status"] == "processing"
 
 

@@ -37,6 +37,8 @@ from stt_hub.worker.harness import (
     WorkerOutcome,
     classify_failure,
 )
+from stt_hub.worker.lifecycle import LifecycleResult, LifecycleSnapshot, WorkerLifecycle
+from stt_hub.worker.agent import AgentEndpoint, LocalControlClient, WorkerAgent
 
 __all__ = [
     "Backend",
@@ -58,4 +60,10 @@ __all__ = [
     "WorkerHarness",
     "WorkerOutcome",
     "classify_failure",
+    "LifecycleResult",
+    "LifecycleSnapshot",
+    "WorkerLifecycle",
+    "AgentEndpoint",
+    "LocalControlClient",
+    "WorkerAgent",
 ]
