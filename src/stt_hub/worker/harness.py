@@ -537,6 +537,10 @@ class WorkerHarness:
         source: Mapping[str, Any] | None,
         options: Mapping[str, Any] | None = None,
     ) -> WorkerOutcome:
+        # Make the execution phase visible immediately.  The status heartbeat
+        # is cadence-bound, but a short command must still not look idle for
+        # its entire lifetime in the Agent or NAS observation window.
+        await self._report_status("working", current_command_id=command_id)
         media: bytes | None = None
         if source is not None and self._source_fetcher is not None:
             media = await self._fetch_media(attempt_id, source)

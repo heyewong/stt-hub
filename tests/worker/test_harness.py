@@ -166,7 +166,7 @@ def test_execute_fetches_source_and_commits_the_result_before_acking() -> None:
     assert outcome.detail == "accepted"
     assert delivery.acks == 1
     assert backend.calls == 1
-    assert internal.methods() == ["begin", "progress", "progress", "complete", "status"]
+    assert internal.methods() == ["begin", "status", "progress", "progress", "complete", "status"]
     completed = internal.call_bodies("complete")[0]
     assert completed["inline"] is True
 
