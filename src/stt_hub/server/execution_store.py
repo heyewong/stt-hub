@@ -551,11 +551,15 @@ def _write_atomic_bytes(directory: Path, name: str, payload: bytes) -> Path:
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp, target)
-    handle_dir = os.open(str(directory), os.O_RDONLY)
-    try:
-        os.fsync(handle_dir)
-    finally:
-        os.close(handle_dir)
+    # POSIX-only, same reason as the canonical result write above: Windows refuses
+    # to open a directory handle, so the rename durability cannot be asserted
+    # there. The payload is already fsync'd.
+    if os.name != "nt":
+        handle_dir = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(handle_dir)
+        finally:
+            os.close(handle_dir)
     return target
 
 
@@ -651,11 +655,18 @@ class ResultFileStore:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
-        directory = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        # The containing directory is fsync'd so the rename survives a crash. That
+        # idiom is POSIX-only: on Windows ``os.open`` on a directory always fails
+        # with EACCES (no FILE_FLAG_BACKUP_SEMANTICS), so an unconditional call
+        # made every result write crash there. The payload itself was fsync'd
+        # above; on Windows we cannot add the rename guarantee, and we do not
+        # pretend to.
+        if os.name != "nt":
+            directory = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         digest = hashlib.sha256(bytes(data)).hexdigest()
         return _Staged(
             artifact_id=path.stem,
