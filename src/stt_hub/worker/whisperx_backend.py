@@ -62,6 +62,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from importlib import metadata as importlib_metadata
+from collections.abc import Sequence
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
 from stt_hub import contracts as c
@@ -823,12 +824,18 @@ class _PinnedWhisperXPipeline:
         align: Any = None,
         align_metadata: Any = None,
         diarize: Any = None,
+        align_language: str | None = None,
     ) -> None:
         self._config = config
         self._whisperx = whisperx
         self._asr = asr
         self._align = align
         self._align_metadata = align_metadata
+        #: Which language the resident alignment model was loaded for. A model is
+        #: only reusable for the language it was trained on: aligning English with
+        #: the Chinese wav2vec2 model emits one "word" per character (measured
+        #: 2026-11-04: "H e l l o, t h i s i s ...").
+        self._align_language = align_language
         self._diarize = diarize
 
     @property
@@ -871,7 +878,7 @@ class _PinnedWhisperXPipeline:
             return
 
     def _align_model_for(self, language: str) -> tuple[Any, Any]:
-        if self._align is not None:
+        if self._align is not None and self._align_language in (None, language):
             return self._align, self._align_metadata
         model_name = self._config.alignment_model_for(language)
         kwargs: dict[str, Any] = {}
@@ -888,7 +895,19 @@ class _PinnedWhisperXPipeline:
         )
         self._align = model
         self._align_metadata = metadata
+        self._align_language = language
         return model, metadata
+
+    def _alignment_available_for(self, language: str) -> bool:
+        """这个语言有没有可用的对齐模型（复用的或配置里现成的）。
+
+        没有就**不做**对齐：``load_align_model(model_name=None)`` 会去下载该语言的
+        默认模型，而本机是 ``local_files_only``；更糟的是拿别的语言的模型硬对齐，
+        会得到按字符切的"词"。
+        """
+        if self._align is not None and self._align_language in (None, language):
+            return True
+        return self._config.alignment_model_for(language) is not None
 
     def run(
         self,
@@ -907,18 +926,35 @@ class _PinnedWhisperXPipeline:
             raise BackendCancelled()
         on_stage(STAGE_TRANSCRIBING)
         audio = self._whisperx.load_audio(audio_path)
+        # ``language`` is the Job's request. The *configured* language is a
+        # deployment hint for which alignment model to load; it must never be
+        # forced onto the ASR call. Doing that makes ``result["language"]`` echo
+        # the configuration, so the result claims a language the audio never
+        # spoke. Measured 2026-11-04: with STT_HUB_WHISPERX_LANGUAGE=zh an
+        # English-only recording came back as "language": "zh" while its text was
+        # English - the two halves of one document disagreed.
         result = self._asr.transcribe(
             audio,
             batch_size=self._config.batch_size,
-            language=language or self._config.language,
+            language=language,
         )
         if cancel():
             raise BackendCancelled()
-        detected = result.get("language") or language or self._config.language or "und"
+        # Reported language: what the Job asked for, else what the model detected,
+        # else unknown. Never the configuration.
+        detected = language or result.get("language") or "und"
         segments = [dict(segment) for segment in result.get("segments") or []]
         alignment = "segment" if _has_timing(segments) else "none"
 
-        if word_timestamps:
+        # Diarization is applied by ``assign_word_speakers``, which needs word
+        # timings: without them every segment collapses onto a single speaker.
+        # Measured 2026-11-04: two different voices, one Job -> one segment,
+        # one SPEAKER_01 covering the whole file. A diarization request therefore
+        # implies the alignment pass even when the caller did not ask for word
+        # timestamps. The *reported* precision still follows the request
+        # (``_canonical`` downgrades it), so this costs time, not honesty.
+        align_for_diarization = diarize and self._alignment_available_for(str(detected))
+        if word_timestamps or align_for_diarization:
             on_stage(STAGE_ALIGNING)
             model, metadata = self._align_model_for(str(detected))
             aligned = self._whisperx.align(
@@ -944,7 +980,16 @@ class _PinnedWhisperXPipeline:
             labelled = self._whisperx.assign_word_speakers(
                 speaker_turns, {"segments": segments, "language": detected}
             )
-            segments = [dict(segment) for segment in labelled.get("segments") or []]
+            # ``assign_word_speakers`` labels words and picks one speaker per
+            # segment; it does not split a segment that spans a speaker change.
+            # An ASR segment covering two voices would still collapse to one
+            # speaker, so the split happens here.
+            labelled_segments = [dict(segment) for segment in labelled.get("segments") or []]
+            segments = _split_segments_by_speaker(labelled_segments)
+            if not any(segment.get("words") for segment in segments):
+                # 没有词级时间戳（该语言没有对齐模型，或对齐失败）：
+                # 用 diarization 的 turn 边界按时间比例切文本。
+                segments = _split_segments_by_turns(segments, _diarization_turns(speaker_turns))
 
         text = " ".join(
             str(segment.get("text", "")).strip() for segment in segments if segment.get("text")
@@ -952,6 +997,241 @@ class _PinnedWhisperXPipeline:
         return PipelineOutput(
             text=text, language=str(detected), segments=tuple(segments), alignment=alignment
         )
+
+
+def _is_cjk(char: str) -> bool:
+    """CJK 与全角标点：中文相邻字符之间不该补空格。"""
+    code = ord(char)
+    return (
+        0x3000 <= code <= 0x9FFF
+        or 0xFF00 <= code <= 0xFFEF
+        or 0x3040 <= code <= 0x30FF
+    )
+
+
+def _is_punctuation_only(text: str) -> bool:
+    stripped = text.strip()
+    return bool(stripped) and not any(char.isalnum() for char in stripped)
+
+
+def _join_words(words: Sequence[Mapping[str, Any]]) -> str:
+    """Reassemble a word run without destroying the spacing.
+
+    WhisperX word entries do **not** reliably carry a leading space (the aligned
+    path strips it), so ``"".join`` produced ``"Hello,thisisthefirstspeaker"`` in
+    the first split (measured 2026-11-04). A space is inserted only where one
+    belongs: not before punctuation, not next to CJK, not when a side already has
+    whitespace.
+    """
+    text = ""
+    for word in words:
+        piece = str(word.get("word", ""))
+        if not piece:
+            continue
+        if not text:
+            text = piece
+            continue
+        if piece[0].isspace() or text[-1].isspace():
+            text += piece
+        elif _is_cjk(text[-1]) or _is_cjk(piece[0]):
+            text += piece
+        elif _is_punctuation_only(piece):
+            text += piece
+        else:
+            text += " " + piece
+    return text.strip()
+
+
+def _diarization_turns(turns: Any) -> list[tuple[float, float, str]]:
+    """把 pyannote 的 Annotation（或等价的 mapping）摊平成 ``(start, end, speaker)``。
+
+    两种形状都见过：``{(start, end): speaker}`` 的 mapping，以及带 ``itertracks``
+    的 Annotation 对象。认不出来就返回空列表——宁可退回"一个说话人"，也不要猜。
+    """
+    flat: list[tuple[float, float, str]] = []
+    if isinstance(turns, (list, tuple)):
+        for item in turns:
+            if isinstance(item, (list, tuple)) and len(item) == 3:
+                start, end, speaker = item
+                if _is_number(start) and _is_number(end) and isinstance(speaker, str):
+                    flat.append((float(start), float(end), speaker))
+    elif isinstance(turns, Mapping):
+        for key, speaker in turns.items():
+            if not isinstance(speaker, str):
+                continue
+            if isinstance(key, tuple) and len(key) == 2:
+                start, end = key
+                if _is_number(start) and _is_number(end):
+                    flat.append((float(start), float(end), speaker))
+            elif hasattr(key, "start") and hasattr(key, "end"):
+                if _is_number(key.start) and _is_number(key.end):
+                    flat.append((float(key.start), float(key.end), speaker))
+    elif hasattr(turns, "iterrows"):
+        # whisperx 3.x 的 DiarizationPipeline 返回 pandas DataFrame
+        # (speaker/start/end)，不是 pyannote Annotation。只认第一种形状时，
+        # turn 列表永远是空的，双说话人会被静默降级成"一个说话人"（实测 2026-11-04）。
+        try:
+            for _index, row in turns.iterrows():
+                start, end, speaker = row.get("start"), row.get("end"), row.get("speaker")
+                if _is_number(start) and _is_number(end) and isinstance(speaker, str):
+                    flat.append((float(start), float(end), speaker))
+        except Exception:
+            return []
+    elif hasattr(turns, "itertracks"):
+        try:
+            for turn, _track, speaker in turns.itertracks(yield_label=True):
+                if isinstance(speaker, str):
+                    flat.append((float(turn.start), float(turn.end), speaker))
+        except Exception:
+            return []
+    flat.sort()
+    return flat
+
+
+def _split_segments_by_turns(
+    segments: list[dict[str, Any]], turns: list[tuple[float, float, str]]
+) -> list[dict[str, Any]]:
+    """按 diarization 的时间边界切开一个整段文本。
+
+    Whisper 常把整段录音吐成一个 segment；没有词级时间戳时，能用的边界只有
+    diarization 的 turn。切点在「按各 turn 时长占比算出的字符位置」附近，并吸附到
+    最近的词边界上（拉丁文吸到空格，中日韩按字符切）。
+
+    **不留丢字**：第一版按比例直接切，把 "and" 切成 "an" + "d"，再吸空格就把 d
+    丢了（实测 2026-11-04）。现在切点单调递增、覆盖整串文本，只裁剪两端空白。
+
+    这仍是近似：切点不保证正好落在真实换人处。所以只在没有词级时间戳时使用；
+    有词的路径永远优先（见 ``_split_segments_by_speaker``）。
+    """
+    if not turns:
+        return segments
+    out: list[dict[str, Any]] = []
+    for segment in segments:
+        start, end, text = segment.get("start"), segment.get("end"), segment.get("text")
+        if not (_is_number(start) and _is_number(end) and isinstance(text, str) and text.strip()):
+            out.append(segment)
+            continue
+        overlaps: list[tuple[float, float, float, str]] = []
+        for turn_start, turn_end, speaker in turns:
+            low = max(float(start), turn_start)
+            high = min(float(end), turn_end)
+            if high > low:
+                overlaps.append((high - low, low, high, speaker))
+        if len({speaker for *_span, speaker in overlaps}) < 2:
+            out.append(segment)
+            continue
+        total = sum(shared for shared, *_rest in overlaps) or 1.0
+        cuts = [0]
+        consumed = 0.0
+        for shared, *_rest in overlaps[:-1]:
+            consumed += shared
+            target = round(len(text) * consumed / total)
+            cuts.append(_snap_to_word_boundary(text, target, cuts[-1]))
+        cuts.append(len(text))
+        produced = 0
+        for index, (_shared, low, high, speaker) in enumerate(overlaps):
+            chunk = text[cuts[index] : cuts[index + 1]]
+            if not chunk.strip():
+                continue
+            out.append(
+                {
+                    "text": chunk.strip(),
+                    "speaker": speaker,
+                    "start": float(low),
+                    "end": float(high),
+                }
+            )
+            produced += 1
+        if produced == 0:
+            out.append(segment)
+    return out
+
+
+def _snap_to_word_boundary(text: str, target: int, floor: int) -> int:
+    """把切点挪到最近的词边界，保证严格大于 floor、小于文本长度。"""
+    limit = len(text) - 1
+    target = max(floor + 1, min(target, limit))
+    for distance in range(0, 8):
+        for candidate in (target - distance, target + distance):
+            if floor < candidate < len(text) and text[candidate - 1].isspace():
+                return candidate
+    # 没有空格（中日韩）：按字符切
+    return target
+
+
+def _peel_leading_punctuation(text: str) -> tuple[str, str]:
+    """把开头的标点与后面的正文分开。
+
+    ``align`` 会把一个孤立句号判给"下一个"说话人，于是直接按词分组会得到以
+    标点开头的段落（". And then…"）。句号属于上一句，先剥下来再归位。
+    """
+    index = 0
+    while index < len(text) and not text[index].isalnum() and text[index] not in "\u4e00\u9fff":
+        index += 1
+    return text[:index], text[index:]
+
+
+def _split_segments_by_speaker(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split ASR segments wherever the diarizer changed speaker.
+
+    ``assign_word_speakers`` labels every word with a speaker but leaves the
+    segment boundaries as the ASR produced them. Whisper routinely emits one
+    segment for a whole file (short pauses are not always segment breaks), so a
+    Job with two voices came back as a single segment carrying one speaker.
+    Measured 2026-11-04: two different TTS voices, ``min=max=2`` -> one segment,
+    ``SPEAKER_01``, 8.7 s of audio.
+
+    Words are the only place the speaker boundaries exist, so the split is done
+    on words. A segment without words, without speakers, or already uniform is
+    returned untouched - this never invents a boundary that the diarizer did not
+    report.
+    """
+    out: list[dict[str, Any]] = []
+    for segment in segments:
+        words = segment.get("words")
+        if not isinstance(words, list) or not words:
+            out.append(segment)
+            continue
+        speakers = [word.get("speaker") for word in words if isinstance(word, Mapping)]
+        if len({s for s in speakers if isinstance(s, str)}) <= 1:
+            out.append(segment)
+            continue
+        runs: list[list[Mapping[str, Any]]] = []
+        for word in words:
+            if not isinstance(word, Mapping):
+                continue
+            speaker = word.get("speaker")
+            if not isinstance(speaker, str):
+                speaker = None
+            if runs and (runs[-1][0].get("speaker") or None) == speaker:
+                runs[-1].append(word)
+            else:
+                runs.append([word])
+        for run in runs:
+            text = _join_words(run)
+            if not text.strip():
+                continue
+            entry: dict[str, Any] = {"text": text, "speaker": run[0].get("speaker")}
+            start = next((w.get("start") for w in run if _is_number(w.get("start"))), None)
+            end = next(
+                (w.get("end") for w in reversed(run) if _is_number(w.get("end"))), None
+            )
+            if start is not None:
+                entry["start"] = float(start)
+            if end is not None:
+                entry["end"] = float(end)
+            # 句首标点归上一段：实测（2026-11-04）出现过只有 "." 的一段、以及
+            # ". And…" 这样以标点开头的段，因为对齐把句号判给了下一个说话人。
+            leading, text = _peel_leading_punctuation(text)
+            if leading and out:
+                out[-1]["text"] = f"{out[-1]['text']}{leading.rstrip()}"
+            if not text:
+                if "end" in entry and out:
+                    out[-1]["end"] = entry["end"]
+                continue
+            entry["text"] = text
+            out.append(entry)
+    return out
 
 
 def _has_timing(segments: Any) -> bool:
@@ -1053,6 +1333,7 @@ def _load_pinned_pipeline(config: WhisperXConfig) -> _PinnedWhisperXPipeline:
         align=align,
         align_metadata=align_metadata,
         diarize=diarize,
+        align_language=preload_language,
     )
 
 
