@@ -39,6 +39,9 @@ __all__ = [
     "ENV_BACKEND",
     "ENV_MODELS",
     "ENV_MAX_DELIVER",
+    "ENV_HEARTBEAT_PATH",
+    "ENV_HEARTBEAT_INTERVAL_SECONDS",
+    "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
     "DEFAULT_STALL_TIMEOUT_SECONDS",
     "DEFAULT_STATUS_INTERVAL_SECONDS",
     "DEFAULT_ACK_WAIT_SECONDS",
@@ -63,6 +66,12 @@ ENV_HTTP_TIMEOUT_SECONDS = "STT_HUB_WORKER_HTTP_TIMEOUT_SECONDS"
 ENV_BACKEND = "STT_HUB_WORKER_BACKEND"
 ENV_MODELS = "STT_HUB_WORKER_MODELS"
 ENV_MAX_DELIVER = "STT_HUB_WORKER_MAX_DELIVER"
+#: Where the Worker writes its liveness heartbeat. The Windows host agent reads
+#: this file instead of probing WSL (a `wsl.exe` probe boots the distribution and
+#: resurrects a dead Worker). Empty means "no heartbeat": the agent then reports
+#: `missing`, which is the honest answer for a deployment that does not emit one.
+ENV_HEARTBEAT_PATH = "STT_HUB_WORKER_HEARTBEAT"
+ENV_HEARTBEAT_INTERVAL_SECONDS = "STT_HUB_WORKER_HEARTBEAT_INTERVAL_SECONDS"
 
 #: Default stall budget, 30 minutes (protocol-v1 section 10). It is measured from
 #: the last observed execution activity and is independent of the broker's
@@ -81,6 +90,10 @@ DEFAULT_ACK_WAIT_SECONDS = 60.0
 #: Internal HTTP timeout, 10 seconds. A hung internal call is a transient
 #: failure: the Worker NAKs with a delay rather than ACKing.
 DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
+
+#: Heartbeat cadence, 10 seconds. Must stay well under the host agent's default
+#: fresh window (30 s) so a single missed tick never looks stale.
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 10.0
 
 
 class WorkerConfigError(ValueError):
@@ -172,6 +185,10 @@ class WorkerConfig:
     #: "only refresh once it has actually expired"; a deployment with a slow
     #: first-byte time can raise it so the grant never lapses mid-fetch.
     source_refresh_margin_seconds: float = 0.0
+    #: Liveness heartbeat file. Empty disables it (the agent then honestly reports
+    #: `missing` rather than being fed a fake "alive").
+    heartbeat_path: str = ""
+    heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS
 
     def __post_init__(self) -> None:
         if not isinstance(self.worker_id, str) or not self.worker_id:
@@ -234,6 +251,10 @@ class WorkerConfig:
             backend=_text(merged, ENV_BACKEND) or "synthetic",
             models=models,
             max_deliver=_positive_int(merged, ENV_MAX_DELIVER, 5),
+            heartbeat_path=_text(merged, ENV_HEARTBEAT_PATH) or "",
+            heartbeat_interval_seconds=_positive_float(
+                merged, ENV_HEARTBEAT_INTERVAL_SECONDS, DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+            ),
         )
         return config
 
@@ -254,6 +275,10 @@ class WorkerConfig:
             "ack_wait_seconds": self.ack_wait_seconds,
             "http_timeout_seconds": self.http_timeout_seconds,
             "max_deliver": self.max_deliver,
+            # A local path is not a secret, but `redacted()` promises "no path",
+            # so only the boolean and the cadence leak into logs.
+            "heartbeat_enabled": bool(self.heartbeat_path),
+            "heartbeat_interval_seconds": self.heartbeat_interval_seconds,
         }
 
     def __repr__(self) -> str:  # pragma: no cover - exercised through tests

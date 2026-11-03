@@ -23,6 +23,7 @@ from stt_hub.worker.backends import SyntheticBackend
 from stt_hub.worker.client import HttpInternalClient
 from stt_hub.worker.config import WorkerConfig
 from stt_hub.worker.harness import WorkerHarness
+from stt_hub.worker.heartbeat import HeartbeatWriter
 
 __all__ = ["build_backend", "build_harness", "main", "run"]
 
@@ -101,9 +102,26 @@ def build_harness(config: WorkerConfig, *, transport: Any = None) -> WorkerHarne
     )
 
 
-async def run(config: WorkerConfig) -> None:
-    """Run the Worker until a termination signal arrives."""
-    harness = build_harness(config)
+async def run(config: WorkerConfig, *, harness: Any = None) -> None:
+    """Run the Worker until a termination signal arrives.
+
+    ``harness`` is injectable so a test can exercise the process wiring - signal
+    handling, the heartbeat task, the shutdown ordering - without a broker or a
+    model. Production always passes ``None`` and builds the real bundle.
+    """
+    harness = harness if harness is not None else build_harness(config)
+    # The heartbeat is the *observation* channel: the host agent reads this file
+    # instead of probing WSL, because a `wsl.exe` probe boots the distribution and
+    # would resurrect the Worker it is supposed to be observing.
+    heartbeat = (
+        HeartbeatWriter(
+            config.heartbeat_path,
+            interval=config.heartbeat_interval_seconds,
+            unit=config.worker_id,
+        )
+        if config.heartbeat_path
+        else None
+    )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signal_name in ("SIGINT", "SIGTERM"):
@@ -123,9 +141,23 @@ async def run(config: WorkerConfig) -> None:
         await harness.stop()
         raise
     logger.info("worker.started", extra={"worker_id": config.worker_id})
+    heartbeat_task = (
+        asyncio.create_task(heartbeat.run(stop_event)) if heartbeat is not None else None
+    )
+    if heartbeat is not None:
+        logger.info("worker.heartbeat.enabled", extra={"interval": heartbeat.interval})
     try:
         await harness.run_forever(stop_event=stop_event)
     finally:
+        # Stop the writer *before* the harness so a clean shutdown is visible as a
+        # heartbeat that stops moving, instead of one that keeps claiming health.
+        stop_event.set()
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except (asyncio.CancelledError, Exception):  # pragma: no cover - shutdown path
+                pass
         await harness.stop()
         logger.info("worker.stopped", extra={"worker_id": config.worker_id})
 
