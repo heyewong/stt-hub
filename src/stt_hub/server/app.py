@@ -208,7 +208,11 @@ def _relative_locator(raw: str | None, request: Request) -> str | None:
         job_id = request.path_params.get("job_id")
     if not isinstance(job_id, str) or not job_id:
         return None
-    return f"/v1/transcriptions/{job_id}/result"
+    # The job prefix, not the result route: every artifact lives under
+    # /v1/transcriptions/{id}/{result,artifact/...}. Returning "/result" here made
+    # the txt/srt links point at /result/artifact/txt, which has never existed
+    # (DEF-001) - the links were the only place that route was ever named.
+    return f"/v1/transcriptions/{job_id}"
 
 
 def _result_block(request: Request, locator_raw: str | None) -> dict[str, Any]:
@@ -224,7 +228,7 @@ def _result_block(request: Request, locator_raw: str | None) -> dict[str, Any]:
     if base is None:
         return {"json": None, "txt": None, "srt": None}
     block: dict[str, Any] = {
-        "json": base,
+        "json": f"{base}/result",
         "txt": f"{base}/artifact/txt",
         "srt": None,
     }

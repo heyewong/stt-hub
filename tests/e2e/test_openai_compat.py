@@ -1009,7 +1009,7 @@ def test_the_job_view_only_advertises_artifacts_that_exist(
 
     body = client.get(f"/v1/transcriptions/{job['id']}", headers=auth).json()
     assert body["result"]["json"] == f"/v1/transcriptions/{job['id']}/result"
-    assert body["result"]["txt"] == f"/v1/transcriptions/{job['id']}/result/artifact/txt"
+    assert body["result"]["txt"] == f"/v1/transcriptions/{job['id']}/artifact/txt"
     assert body["result"]["srt"] is None
 
 
