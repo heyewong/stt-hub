@@ -58,6 +58,7 @@ import inspect
 import json
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -353,6 +354,98 @@ _DECODE_MARKERS = (
 
 #: Messages that mean the GPU runtime failed (as opposed to a decode problem).
 _GPU_MARKERS = ("cuda", "cudnn", "cublas", "cufft", "device-side", "nvml")
+
+
+#: 流式解码开关。默认开；置 0 可以退回 whisperx 的整段 ``load_audio``。
+ENV_STREAM_DECODE = "STT_HUB_WHISPERX_STREAM_DECODE"
+
+#: 16 kHz 单声道 float32 的采样率，与 whisperx.SAMPLE_RATE 一致。
+_DECODE_SAMPLE_RATE = 16_000
+
+#: 逐块转 float32 时的块大小（采样点数）。1 MiB / 4 字节 = 262144 点 ≈ 16 秒，
+#: 这个粒度下临时文件的写入是顺序的，峰值只跟块有关，跟音频总长无关。
+_DECODE_CHUNK_SAMPLES = 262_144
+
+
+def _sweep_stale_decode_dirs(max_age_seconds: float = 86_400.0) -> None:
+    """清理过期的解码临时目录。
+
+    临时文件的生命周期挂在 memmap 上：任务结束、数组被回收，文件就可以删了。但我们没有在
+    每处 return/异常路径上加 finally（那样要重排整个 ``run``），所以用「下次任务顺手清理」
+    的策略：留下一天以内的文件，避免误删正在被别的任务使用的目录。
+    """
+    import time
+
+    root = tempfile.gettempdir()
+    now = time.time()
+    try:
+        entries = os.listdir(root)
+    except OSError:  # pragma: no cover - 临时目录不可读时不影响主流程
+        return
+    for name in entries:
+        if not name.startswith("stt-decode-"):
+            continue
+        path = os.path.join(root, name)
+        try:
+            if now - os.path.getmtime(path) < max_age_seconds:
+                continue
+            for entry in os.listdir(path):
+                os.remove(os.path.join(path, entry))
+            os.rmdir(path)
+        except OSError:  # pragma: no cover - 正在使用中，跳过
+            continue
+
+
+def _stream_decode_to_memmap(audio_path: str, workdir: str) -> Any:
+    """把音频流式解码成 ``np.memmap``，而不是整段读进进程内存。
+
+    为什么需要它：``whisperx.load_audio`` 是
+    ``subprocess.run(ffmpeg, capture_output=True)`` + ``np.frombuffer(...).astype(float32)``，
+    意味着同一段音频在进程里同时存在 int16 字节串和 float32 数组两份，且随音频时长线性
+    增长（30 分钟 ≈ 115 MB，1 小时 ≈ 230 MB）。这里改成：ffmpeg 把 PCM 直接写进临时文件，
+    再逐块转成 float32 落盘，最后用 ``np.memmap`` 打开。``memmap`` 是 ``np.ndarray`` 的
+    子类，whisperx 的 ``audio[f1:f2]`` 切片照常工作，但每批只把实际用到的那一小段读进
+    内存。
+
+    返回 ``(audio, cleanup_paths)``；调用方负责在任务结束后删除临时文件。
+    """
+    import numpy as np  # 延迟导入：模块加载时不要求 numpy 存在
+
+    raw_path = os.path.join(workdir, "decode.s16le")
+    f32_path = os.path.join(workdir, "decode.f32le")
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-threads",
+        "0",
+        "-i",
+        audio_path,
+        "-f",
+        "s16le",
+        "-ac",
+        "1",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        str(_DECODE_SAMPLE_RATE),
+        "-y",
+        raw_path,
+    ]
+    completed = subprocess.run(cmd, capture_output=True)
+    if completed.returncode != 0:  # pragma: no cover - 走 ffmpeg 的原始报错
+        raise RuntimeError(f"Failed to load audio: {completed.stderr.decode()}")
+
+    total = 0
+    with open(raw_path, "rb") as source, open(f32_path, "wb") as sink:
+        while True:
+            block = source.read(_DECODE_CHUNK_SAMPLES * 2)
+            if not block:
+                break
+            samples = np.frombuffer(block, np.int16)
+            total += samples.size
+            sink.write((samples.astype(np.float32) / 32768.0).tobytes())
+    audio = np.memmap(f32_path, dtype=np.float32, mode="r", shape=(total,))
+    return audio, (raw_path, f32_path)
 
 
 def classify_exception(exc: BaseException) -> BackendError:
@@ -925,7 +1018,22 @@ class _PinnedWhisperXPipeline:
         if cancel():
             raise BackendCancelled()
         on_stage(STAGE_TRANSCRIBING)
-        audio = self._whisperx.load_audio(audio_path)
+        # 流式解码：整段 load_audio 会把 int16 字节串与 float32 数组同时留在内存里，
+        # 峰值随时长线性增长。这里用 memmap，切片照常工作但每批只读用到的片段。
+        stream_enabled = os.environ.get(ENV_STREAM_DECODE, "1") not in {"0", "false", "no"}
+        if stream_enabled:
+            _sweep_stale_decode_dirs()
+        decode_dir: str | None = None
+        cleanup_paths: tuple[str, ...] = ()
+        if stream_enabled:
+            decode_dir = tempfile.mkdtemp(prefix="stt-decode-")
+            try:
+                audio, cleanup_paths = _stream_decode_to_memmap(audio_path, decode_dir)
+            except Exception:  # 解码路径出问题就退回原实现，不因为优化而丢任务
+                logger.warning("stream decode failed, falling back to whisperx.load_audio")
+                audio = self._whisperx.load_audio(audio_path)
+        else:
+            audio = self._whisperx.load_audio(audio_path)
         # ``language`` is the Job's request. The *configured* language is a
         # deployment hint for which alignment model to load; it must never be
         # forced onto the ASR call. Doing that makes ``result["language"]`` echo
