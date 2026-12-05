@@ -56,6 +56,9 @@ __all__ = [
     "DEFAULT_NATS_MAX_RECONNECT_ATTEMPTS",
     "DEFAULT_NATS_RECONNECT_TIME_WAIT_SECONDS",
     "DEFAULT_SPEECH_SYNC_WAIT_SECONDS",
+    "DEFAULT_OPENAI_SYNC_MODE",
+    "DEFAULT_OPENAI_SYNC_WAIT_SECONDS",
+    "OPENAI_SYNC_MODES",
 ]
 
 
@@ -243,6 +246,21 @@ ENV_SOURCE_TIMEOUT_SECONDS = "STT_HUB_SOURCE_TIMEOUT_SECONDS"
 #: ``POST /v1/audio/transcriptions`` answer ``400 unsupported_option``. Recorded
 #: in ``docs/evidence/m1/wp6.md`` (WP6).
 ENV_OPENAI_SYNC_ENABLED = "STT_OPENAI_SYNC_ENABLED"
+
+#: PRD section 9 Extended: the explicit opt-in for the synchronous OpenAI-shaped
+#: profile.  ``async`` keeps the frozen ``202`` behaviour, ``refuse`` keeps the
+#: legacy explicit refusal, and ``sync`` waits for the canonical Job and renders
+#: its persisted result.  The mode variable takes precedence over the legacy
+#: boolean so existing deployments keep their documented meaning.
+ENV_OPENAI_SYNC_MODE = "STT_OPENAI_SYNC_MODE"
+OPENAI_SYNC_MODES = frozenset({"async", "refuse", "sync"})
+DEFAULT_OPENAI_SYNC_MODE = "async"
+
+#: PRD section 9 Extended: upper bound for the synchronous OpenAI wait.  It is a
+#: consumer wait budget, not an execution timeout; expiry leaves the canonical
+#: Job queued or processing.
+ENV_OPENAI_SYNC_TIMEOUT_SECONDS = "STT_OPENAI_SYNC_TIMEOUT_SECONDS"
+DEFAULT_OPENAI_SYNC_WAIT_SECONDS = 30.0
 
 # J10 MiniMax-style synchronous profile: an upper bound for waiting on an
 # already durable canonical Job.  A timeout never cancels or fails that Job.
@@ -568,6 +586,21 @@ def _flag(env: Mapping[str, str], name: str, *, default: bool) -> bool:
     raise ConfigError(f"{name} must be 'true' or 'false'")
 
 
+def _openai_sync_mode(env: Mapping[str, str]) -> str:
+    """Read the explicit OpenAI sync mode; an unknown value is a hard error."""
+
+    raw = env.get(ENV_OPENAI_SYNC_MODE)
+    if raw is None:
+        return DEFAULT_OPENAI_SYNC_MODE
+    value = raw.strip().lower() if isinstance(raw, str) else ""
+    if value not in OPENAI_SYNC_MODES:
+        raise ConfigError(
+            f"{ENV_OPENAI_SYNC_MODE} must be one of "
+            + ", ".join(sorted(OPENAI_SYNC_MODES))
+        )
+    return value
+
+
 def _positive_int(env: Mapping[str, str], name: str, *, default: int | None) -> int:
     raw = env.get(name)
     if raw is None:
@@ -759,6 +792,12 @@ class Settings:
     #: (``400 unsupported_option``) instead of a silent async fallback. Default
     #: ``false``. See ``docs/evidence/m1/wp6.md``.
     openai_sync_enabled: bool = False
+    #: Explicit OpenAI synchronous profile: ``async`` | ``refuse`` | ``sync``.
+    #: ``sync`` waits for the canonical Job and renders its persisted result;
+    #: the legacy boolean is still honoured when this is left at ``async``.
+    openai_sync_mode: str = DEFAULT_OPENAI_SYNC_MODE
+    #: Maximum seconds the synchronous OpenAI profile waits for a terminal Job.
+    openai_sync_wait_seconds: float = DEFAULT_OPENAI_SYNC_WAIT_SECONDS
     #: Maximum seconds the J10 consumer profile waits for a canonical Job to
     #: reach a terminal state before returning a retryable timeout.
     speech_sync_wait_seconds: float = DEFAULT_SPEECH_SYNC_WAIT_SECONDS
@@ -994,6 +1033,12 @@ class Settings:
                 env, ENV_SOURCE_TIMEOUT_SECONDS, default=DEFAULT_SOURCE_TIMEOUT_SECONDS
             ),
             openai_sync_enabled=_flag(env, ENV_OPENAI_SYNC_ENABLED, default=False),
+            openai_sync_mode=_openai_sync_mode(env),
+            openai_sync_wait_seconds=_positive_float(
+                env,
+                ENV_OPENAI_SYNC_TIMEOUT_SECONDS,
+                default=DEFAULT_OPENAI_SYNC_WAIT_SECONDS,
+            ),
             speech_sync_wait_seconds=_positive_float(
                 env, ENV_SPEECH_SYNC_WAIT_SECONDS, default=DEFAULT_SPEECH_SYNC_WAIT_SECONDS
             ),

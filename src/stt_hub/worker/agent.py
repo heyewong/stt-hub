@@ -26,7 +26,13 @@ from typing import Any, Mapping
 
 from stt_hub.worker.harness import WorkerHarness
 
-__all__ = ["AgentEndpoint", "LocalControlClient", "WorkerAgent", "main"]
+__all__ = [
+    "AgentEndpoint",
+    "LocalControlClient",
+    "WorkerAgent",
+    "default_state_dir",
+    "main",
+]
 
 _MAX_REQUEST_BYTES = 4096
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -45,6 +51,14 @@ class AgentEndpoint:
 
 def _safe_name(value: str) -> str:
     return _SAFE_NAME.sub("-", value).strip("-")[:48] or "worker"
+
+
+def default_state_dir() -> Path:
+    """The per-user directory shared by the Agent, Tray, gate and lock."""
+    if os.name == "nt":
+        root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(root) / "stt-hub"
+    return Path.home() / ".local" / "state" / "stt-hub"
 
 
 class WorkerAgent:
@@ -210,13 +224,23 @@ class WorkerAgent:
         payload = json.dumps(self.status(), sort_keys=True).encode("utf-8") + b"\n"
         fd, temp_name = tempfile.mkstemp(prefix=".agent-", dir=str(self.state_dir))
         try:
-            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
-            with os.fdopen(fd, "wb") as handle:
+            # ``os.fchmod`` is POSIX-only. Windows relies on the per-user
+            # ``%LOCALAPPDATA%\\stt-hub`` directory ACL instead.
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+            handle = os.fdopen(fd, "wb")
+            fd = -1
+            with handle:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_name, self.state_path)
         finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(temp_name)
             except FileNotFoundError:

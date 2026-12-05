@@ -676,6 +676,58 @@ def test_run_forever_repeats_the_last_phase_as_an_idle_heartbeat() -> None:
     assert [entry["phase"] for entry in internal.statuses] == ["loading", "idle", "idle"]
 
 
+def test_idle_exit_retires_the_process_after_the_threshold() -> None:
+    harness, consumer, _, _ = build(
+        deliveries=[],
+        idle_exit_seconds=10.0,
+        status_interval_seconds=5.0,
+    )
+    moment = [0.0]
+    stop = asyncio.Event()
+
+    harness._clock = lambda: moment[0]
+
+    async def sleep(seconds: float) -> None:
+        moment[0] += seconds
+
+    harness._sleep = sleep
+
+    async def drive() -> None:
+        await harness.start()
+        await harness.run_forever(stop_event=stop, fetch_timeout=1.0)
+
+    run(drive())
+
+    assert moment[0] >= 10.0
+    assert consumer.started is True
+
+
+def test_idle_exit_never_fires_while_active_or_paused() -> None:
+    harness, _, _, _ = build(deliveries=[], idle_exit_seconds=1.0)
+    harness._clock = lambda: 100.0
+    harness._last_activity_at = 0.0
+
+    harness.lifecycle.mark_active()
+    assert harness._maybe_idle_exit() is False
+    harness.lifecycle.mark_idle()
+
+    harness._last_activity_at = 0.0
+    harness.lifecycle.request_pause()
+    assert harness._maybe_idle_exit() is False
+
+    harness.lifecycle.request_resume()
+    harness._last_activity_at = 0.0
+    assert harness._maybe_idle_exit() is True
+
+
+def test_idle_exit_is_disabled_by_default() -> None:
+    harness, _, _, _ = build(deliveries=[])
+    harness._clock = lambda: 10_000.0
+    harness._last_activity_at = 0.0
+
+    assert harness._maybe_idle_exit() is False
+
+
 def test_run_forever_passes_only_positive_timeouts_to_the_consumer() -> None:
     consumer = StrictTimeoutConsumer()
     internal = FakeInternal()

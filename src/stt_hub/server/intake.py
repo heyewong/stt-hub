@@ -509,9 +509,14 @@ def _intake(
     # `STT_OPENAI_SYNC_ENABLED=true` a refusal rather than a silent async answer.
     openai_options = None
     if openai:
+        sync_mode = getattr(deps.settings, "openai_sync_mode", "async")
+        refuse_sync = sync_mode == "refuse" or (
+            sync_mode == "async" and bool(deps.settings.openai_sync_enabled)
+        )
         try:
             openai_options = openai_compat.parse_openai_options(
-                form, sync_enabled=bool(deps.settings.openai_sync_enabled)
+                form,
+                sync_enabled=refuse_sync,
             )
         except openai_compat.OpenAICompatibilityError as exc:
             raise ApiError(exc.code, exc.message) from exc
@@ -1199,13 +1204,38 @@ def create_openai_transcription(
     """
     deps = request.app.state.deps
     form = request._form  # parsed by FastAPI for the declared Form/File fields
-    return _intake(
+    if getattr(deps.settings, "openai_sync_mode", "async") != "sync":
+        return _intake(
+            request=request,
+            deps=deps,
+            upload=_form_value(form, "file"),
+            form=form,
+            job_namespace="tr_",
+            openai=True,
+        )
+
+    from stt_hub.server.app import wait_for_openai_result
+
+    try:
+        options = openai_compat.parse_openai_options(form, sync_enabled=False)
+    except openai_compat.OpenAICompatibilityError as exc:
+        raise ApiError(exc.code, exc.message) from exc
+    row = _intake(
         request=request,
         deps=deps,
         upload=_form_value(form, "file"),
         form=form,
         job_namespace="tr_",
         openai=True,
+        return_row=True,
+    )
+    if not isinstance(row, dict):
+        raise ApiError("internal_error", "synchronous intake did not return a Job")
+    return wait_for_openai_result(
+        request,
+        deps=deps,
+        row=row,
+        response_format=options.response_format,
     )
 
 

@@ -16,6 +16,7 @@ from stt_hub.worker.config import (
     ENV_ACK_WAIT_SECONDS,
     ENV_BACKEND,
     ENV_INCARNATION,
+    ENV_IDLE_EXIT_SECONDS,
     ENV_MAX_DELIVER,
     ENV_MODELS,
     ENV_NATS_URL,
@@ -112,6 +113,19 @@ def test_a_relative_server_url_is_refused() -> None:
 def test_a_non_positive_bound_is_refused() -> None:
     with pytest.raises(WorkerConfigError):
         WorkerConfig.from_env(base_env(**{ENV_STALL_TIMEOUT_SECONDS: "0"}))
+
+
+def test_idle_exit_defaults_to_off_and_accepts_zero() -> None:
+    assert WorkerConfig.from_env(base_env()).idle_exit_seconds == 0.0
+    assert (
+        WorkerConfig.from_env(base_env(**{ENV_IDLE_EXIT_SECONDS: "120"})).idle_exit_seconds
+        == 120.0
+    )
+
+
+def test_a_negative_idle_exit_threshold_is_refused() -> None:
+    with pytest.raises(WorkerConfigError):
+        WorkerConfig.from_env(base_env(**{ENV_IDLE_EXIT_SECONDS: "-1"}))
 
 
 def test_the_secret_never_appears_in_a_rendering() -> None:

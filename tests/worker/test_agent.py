@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import stat
 from pathlib import Path
 
@@ -112,3 +113,21 @@ def test_agent_stop_drains_loop_and_removes_discovery(tmp_path: Path) -> None:
         assert not agent.state_path.exists()
 
     asyncio.run(scenario())
+
+
+def test_agent_state_write_without_fchmod(tmp_path: Path, monkeypatch) -> None:
+    """Windows has no ``os.fchmod``; writing the discovery file must still work."""
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    harness = WorkerHarness(
+        config=config(),
+        consumer=FakeConsumer(),
+        internal=FakeInternal(),
+        backend=RecordingBackend(),
+    )
+    agent = WorkerAgent(harness=harness, state_dir=tmp_path, start_ipc=False)
+
+    agent._write_state()
+
+    state = json.loads(agent.state_path.read_text(encoding="utf-8"))
+    assert state["worker_id"] == "w1"
+    assert list(tmp_path.glob(".agent-*")) == []

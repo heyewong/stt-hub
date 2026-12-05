@@ -201,7 +201,10 @@ services:
 
       # -- Extended, off in M1 (WP9 webhook is a separate work package) ------ #
       STT_OPENAI_SYNC_ENABLED: "false"
-      STT_OPENAI_SYNC_TIMEOUT_SECONDS: "120"
+      STT_OPENAI_SYNC_MODE: "async"
+      # Consumer wait budget for the opt-in sync profile, not an execution
+      # timeout. Raise it for long recordings.
+      STT_OPENAI_SYNC_TIMEOUT_SECONDS: "30"
 
     volumes:
       # The only writable host path: SQLite database + input/result storage.

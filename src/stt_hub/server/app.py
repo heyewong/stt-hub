@@ -537,10 +537,16 @@ def _speech_terminal_response(request: Request, deps: Any, row: Mapping[str, Any
     raise ApiError("internal_error", "unknown terminal job state")
 
 
-def wait_for_speech_result(
-    request: Request, *, deps: Any, row: Mapping[str, Any]
-) -> JSONResponse:
-    """Wait for a durable Job terminal state, then map its canonical result.
+def _wait_for_terminal_job(
+    *,
+    deps: Any,
+    client_id: str,
+    job_id: str,
+    row: Mapping[str, Any],
+    timeout: float,
+    render: Any,
+) -> Any:
+    """Shared bounded wait for a durable Job terminal state.
 
     Every read is a short SQLite transaction and the sleep is outside the
     store.  A known unavailable publisher/Worker returns a retryable public
@@ -548,17 +554,12 @@ def wait_for_speech_result(
     ``upstream_timeout``.  Neither path writes or cancels the Job.
     """
 
-    client_id = auth_module.client_id_of(request)
-    job_id = row.get("id")
-    if not isinstance(job_id, str) or not job_id:
-        raise ApiError("internal_error", "synchronous intake returned an invalid Job")
-    timeout = max(0.0, float(deps.settings.speech_sync_wait_seconds))
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + max(0.0, float(timeout))
     current: Mapping[str, Any] = row
     while True:
         status = current.get("status")
         if status in c.TERMINAL_STATES:
-            return _speech_terminal_response(request, deps, current)
+            return render(current)
         if status in {"queued", "submitting"}:
             if not _speech_publisher_available(deps) or not _speech_worker_available(deps):
                 raise ApiError(
@@ -577,6 +578,77 @@ def wait_for_speech_result(
         current = deps.database.get_job_for_client(job_id, client_id)
         if current is None:
             raise _not_found()
+
+
+def wait_for_speech_result(
+    request: Request, *, deps: Any, row: Mapping[str, Any]
+) -> JSONResponse:
+    """Wait for a durable Job terminal state, then map its canonical result."""
+
+    client_id = auth_module.client_id_of(request)
+    job_id = row.get("id")
+    if not isinstance(job_id, str) or not job_id:
+        raise ApiError("internal_error", "synchronous intake returned an invalid Job")
+    return _wait_for_terminal_job(
+        deps=deps,
+        client_id=client_id,
+        job_id=job_id,
+        row=row,
+        timeout=float(deps.settings.speech_sync_wait_seconds),
+        render=lambda current: _speech_terminal_response(request, deps, current),
+    )
+
+
+def _openai_terminal_response(
+    deps: Any, row: Mapping[str, Any], response_format: str
+) -> Response:
+    """Render one terminal OpenAI-shaped Job in the requested format."""
+
+    status = row.get("status")
+    if status == "completed":
+        from stt_hub import openai_sync
+
+        document = _speech_result_document(deps, row)
+        try:
+            media_type, payload = openai_sync.render_response(document, response_format)
+        except ValueError:
+            raise ApiError(
+                "upstream_failed",
+                "canonical result cannot be rendered in the requested format",
+            ) from None
+        if isinstance(payload, str):
+            return Response(content=payload, media_type=media_type)
+        return JSONResponse(status_code=200, content=payload, media_type=media_type)
+    if status == "failed":
+        raise ApiError("upstream_failed", "transcription failed")
+    if status == "cancelled":
+        raise ApiError("invalid_state", "transcription was cancelled")
+    raise ApiError("internal_error", "unknown terminal job state")
+
+
+def wait_for_openai_result(
+    request: Request,
+    *,
+    deps: Any,
+    row: Mapping[str, Any],
+    response_format: str,
+) -> Response:
+    """Wait for a durable Job terminal state, then render the OpenAI profile."""
+
+    client_id = auth_module.client_id_of(request)
+    job_id = row.get("id")
+    if not isinstance(job_id, str) or not job_id:
+        raise ApiError("internal_error", "synchronous intake returned an invalid Job")
+    return _wait_for_terminal_job(
+        deps=deps,
+        client_id=client_id,
+        job_id=job_id,
+        row=row,
+        timeout=float(deps.settings.openai_sync_wait_seconds),
+        render=lambda current: _openai_terminal_response(
+            deps, current, response_format
+        ),
+    )
 
 
 # --------------------------------------------------------------------------- #

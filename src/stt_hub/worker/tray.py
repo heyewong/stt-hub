@@ -9,12 +9,130 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import threading
 from pathlib import Path
 from typing import Any
 
 from stt_hub.worker.agent import LocalControlClient
 
 __all__ = ["main"]
+
+#: One colour per lifecycle state. The tray has no text, so the colour is the
+#: only always-visible signal; the menu's first line still carries the exact
+#: state name.
+_STATE_COLORS = {
+    "idle": "#16a34a",
+    "working": "#2563eb",
+    "loading": "#f59e0b",
+    "paused": "#6b7280",
+    "draining": "#f97316",
+    "stop_requested": "#dc2626",
+    "asleep": "#9ca3af",
+    "unavailable": "#9ca3af",
+    "unknown": "#9ca3af",
+}
+
+
+def _state_color(state: str) -> str:
+    return _STATE_COLORS.get(str(state or "unknown"), _STATE_COLORS["unknown"])
+
+
+def _make_image(color: str) -> Any:
+    """A filled status dot; Pillow stays an optional desktop dependency."""
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((4, 4, 60, 60), fill=color)
+    draw.ellipse((24, 24, 40, 40), fill="#ffffff")
+    return image
+
+
+def _status_state(state_file: str) -> str:
+    try:
+        response = _request(state_file, "status")
+    except Exception:
+        return _sleeping_state(state_file)
+    status = response.get("status") or {}
+    return str(status.get("lifecycle_state") or "unknown")
+
+
+def _sleeping_state(state_file: str) -> str:
+    """Distinguish a deliberately retired Worker from a broken one.
+
+    The gate writes ``<worker>.gate.json`` and a ``<worker>.asleep`` marker.
+    When the Agent is gone, those files are the only local evidence that the
+    absence is expected (idle exit) rather than a crash.
+    """
+    path = Path(state_file)
+    if path.with_name(path.stem + ".paused").exists():
+        return "paused"
+    gate_path = path.with_name(path.stem + ".gate.json")
+    try:
+        document = json.loads(gate_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unavailable"
+    state = str(document.get("state") or "")
+    if state in ("waiting", "waking"):
+        return "asleep"
+    if state == "paused":
+        return "paused"
+    return "unavailable"
+
+
+def _refresh_icon(icon: Any, state_file: str) -> str:
+    """Query the Agent once and repaint the icon; returns the observed state."""
+    state = _status_state(state_file)
+    try:
+        icon.icon = _make_image(_state_color(state))
+        icon.title = f"stt-hub Worker: {state}"
+    except Exception:
+        pass
+    return state
+
+
+def _enable_windows_dpi_awareness() -> None:
+    """Make Win32 menus crisp on high-DPI Windows sessions.
+
+    pystray draws the menu itself.  If the process is DPI-unaware, Windows
+    bitmap-stretches the whole menu at 150%/200%, which is visibly blurry.
+    This must run before pystray creates a window.  Failures are non-fatal:
+    older Windows versions, or a process that already declared awareness,
+    simply keep their current mode.
+    """
+
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+    except Exception:  # pragma: no cover - ctypes is part of CPython
+        return
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:  # pragma: no cover - non-Windows ctypes
+        return
+
+    # Windows 10 1703+: per-monitor v2. The handle value -4 is the documented
+    # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 constant.
+    try:
+        if windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+
+    # Windows 8.1+: per-monitor awareness without the v2 context.
+    try:
+        windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+
+    # Oldest fallback: system DPI awareness.
+    try:
+        windll.user32.SetProcessDPIAware()
+    except Exception:  # pragma: no cover - best effort only
+        return
 
 
 def _request(state_file: str, action: str) -> dict[str, Any]:
@@ -24,35 +142,53 @@ def _request(state_file: str, action: str) -> dict[str, Any]:
 
 def run_gui(state_file: str) -> int:
     """Run a small optional pystray menu; dependency is not required by Agent."""
+    _enable_windows_dpi_awareness()
     try:
         import pystray
         from PIL import Image, ImageDraw
     except ImportError as exc:  # pragma: no cover - depends on optional desktop extra
         raise SystemExit("Tray UI requires the optional 'tray' dependencies (pystray, Pillow)") from exc
 
-    image = Image.new("RGB", (64, 64), "#2563eb")
-    ImageDraw.Draw(image).ellipse((14, 14, 50, 50), fill="#ffffff")
+    image = _make_image(_STATE_COLORS["loading"])
+    stop_watch = threading.Event()
 
     def status_text(_item: Any) -> str:
-        try:
-            response = _request(state_file, "status")
-            status = response.get("status") or {}
-            return f"Worker: {status.get('lifecycle_state', 'unknown')}"
-        except Exception:
-            return "Worker: unavailable"
+        return f"Worker: {_status_state(state_file)}"
 
     def action(name: str):
         def invoke(_icon: Any, _item: Any) -> None:
             try:
                 _request(state_file, name)
             except Exception:
-                pass
+                # The Worker may have retired on its idle threshold.  Keep
+                # pause/resume meaningful by recording the operator's intent
+                # where the wake gate can see it.
+                path = Path(state_file)
+                marker = path.with_name(path.stem + ".paused")
+                try:
+                    if name == "pause":
+                        marker.touch()
+                    elif name == "resume":
+                        marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         return invoke
 
     def quit_ui(_icon: Any, _item: Any) -> None:
         # UI quit is intentionally not Agent stop.
+        stop_watch.set()
         icon.stop()
+
+    def setup(icon_to_watch: Any) -> None:
+        def watch() -> None:
+            while not stop_watch.is_set():
+                _refresh_icon(icon_to_watch, state_file)
+                stop_watch.wait(2.0)
+
+        threading.Thread(
+            target=watch, name="stt-hub-tray-status", daemon=True
+        ).start()
 
     menu = pystray.Menu(
         pystray.MenuItem(status_text, None, enabled=False),
@@ -62,7 +198,7 @@ def run_gui(state_file: str) -> int:
         pystray.MenuItem("Quit UI", quit_ui),
     )
     icon = pystray.Icon("stt-hub-worker", image, "stt-hub Worker", menu)
-    icon.run()
+    icon.run(setup=setup)
     return 0
 
 

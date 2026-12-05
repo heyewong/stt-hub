@@ -36,6 +36,7 @@ __all__ = [
     "ENV_STATUS_INTERVAL_SECONDS",
     "ENV_ACK_WAIT_SECONDS",
     "ENV_HTTP_TIMEOUT_SECONDS",
+    "ENV_IDLE_EXIT_SECONDS",
     "ENV_BACKEND",
     "ENV_MODELS",
     "ENV_MAX_DELIVER",
@@ -60,6 +61,7 @@ ENV_STALL_TIMEOUT_SECONDS = "STT_HUB_STALL_TIMEOUT_SECONDS"
 ENV_STATUS_INTERVAL_SECONDS = "STT_HUB_WORKER_STATUS_INTERVAL_SECONDS"
 ENV_ACK_WAIT_SECONDS = "STT_HUB_WORKER_ACK_WAIT_SECONDS"
 ENV_HTTP_TIMEOUT_SECONDS = "STT_HUB_WORKER_HTTP_TIMEOUT_SECONDS"
+ENV_IDLE_EXIT_SECONDS = "STT_HUB_WORKER_IDLE_EXIT_SECONDS"
 ENV_BACKEND = "STT_HUB_WORKER_BACKEND"
 ENV_MODELS = "STT_HUB_WORKER_MODELS"
 ENV_MAX_DELIVER = "STT_HUB_WORKER_MAX_DELIVER"
@@ -131,6 +133,19 @@ def _positive_float(env: Mapping[str, str], name: str, default: float) -> float:
     return value
 
 
+def _non_negative_float(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = _text(env, name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise WorkerConfigError(f"{name} must be a number") from exc
+    if value < 0:
+        raise WorkerConfigError(f"{name} must be zero or positive")
+    return value
+
+
 def _validate_http_url(name: str, value: str) -> str:
     parsed = urlsplit(value)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -162,6 +177,10 @@ class WorkerConfig:
     status_interval_seconds: float = DEFAULT_STATUS_INTERVAL_SECONDS
     ack_wait_seconds: float = DEFAULT_ACK_WAIT_SECONDS
     http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS
+    #: Exit the process after this many seconds with no active attempt and no
+    #: pause/stop request. ``0`` disables the behaviour (the default): a Worker
+    #: that never exits is still the safest deployment for a single GPU host.
+    idle_exit_seconds: float = 0.0
     backend: str = "synthetic"
     models: tuple[str, ...] = ()
     #: The consumer's declared ``MaxDeliver``. Reaching it makes the next
@@ -231,6 +250,7 @@ class WorkerConfig:
             http_timeout_seconds=_positive_float(
                 merged, ENV_HTTP_TIMEOUT_SECONDS, DEFAULT_HTTP_TIMEOUT_SECONDS
             ),
+            idle_exit_seconds=_non_negative_float(merged, ENV_IDLE_EXIT_SECONDS, 0.0),
             backend=_text(merged, ENV_BACKEND) or "synthetic",
             models=models,
             max_deliver=_positive_int(merged, ENV_MAX_DELIVER, 5),
@@ -253,6 +273,7 @@ class WorkerConfig:
             "status_interval_seconds": self.status_interval_seconds,
             "ack_wait_seconds": self.ack_wait_seconds,
             "http_timeout_seconds": self.http_timeout_seconds,
+            "idle_exit_seconds": self.idle_exit_seconds,
             "max_deliver": self.max_deliver,
         }
 

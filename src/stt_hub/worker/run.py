@@ -25,7 +25,8 @@ from stt_hub.worker.backends import SyntheticBackend
 from stt_hub.worker.client import HttpInternalClient
 from stt_hub.worker.config import WorkerConfig
 from stt_hub.worker.harness import WorkerHarness
-from stt_hub.worker.agent import WorkerAgent
+from stt_hub.worker.agent import WorkerAgent, default_state_dir
+from stt_hub.worker.single_instance import SingleInstanceLock
 
 __all__ = ["build_backend", "build_harness", "build_agent", "main", "run"]
 
@@ -107,16 +108,30 @@ def build_harness(config: WorkerConfig, *, transport: Any = None) -> WorkerHarne
 def build_agent(config: WorkerConfig, *, transport: Any = None, state_dir: str | os.PathLike[str] | None = None) -> WorkerAgent:
     """Build the per-user Agent that owns this Worker harness."""
     if state_dir is None:
-        if os.name == "nt":
-            root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-            state_dir = Path(root) / "stt-hub"
-        else:
-            state_dir = Path.home() / ".local" / "state" / "stt-hub"
+        state_dir = default_state_dir()
     return WorkerAgent(harness=build_harness(config, transport=transport), state_dir=state_dir)
 
 
-async def run(config: WorkerConfig) -> None:
-    """Run the Worker until a termination signal arrives."""
+def worker_lock_path(config: WorkerConfig, state_dir: str | os.PathLike[str] | None = None) -> Path:
+    """The lock the gate probes before launching a second Worker."""
+    root = Path(state_dir) if state_dir is not None else default_state_dir()
+    safe = "".join(ch if ch.isalnum() or ch in "_.-" else "-" for ch in config.worker_id)
+    return root / f"{safe.strip('-')[:48] or 'worker'}.lock"
+
+
+async def run(config: WorkerConfig) -> int:
+    """Run the Worker until a termination signal or an idle-exit threshold."""
+    lock = SingleInstanceLock(worker_lock_path(config))
+    if not lock.acquire():
+        logger.error("worker.already_running", extra={"worker_id": config.worker_id})
+        return 3
+    try:
+        return await _run_locked(config)
+    finally:
+        lock.release()
+
+
+async def _run_locked(config: WorkerConfig) -> int:
     agent = build_agent(config)
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -143,13 +158,13 @@ async def run(config: WorkerConfig) -> None:
         if agent.started:
             await agent.close()
         logger.info("worker.stopped", extra={"worker_id": config.worker_id})
+    return 0
 
 
 def main(environ: Any = None) -> int:
     logging.basicConfig(level=logging.INFO)
     config = WorkerConfig.from_env(environ)
-    asyncio.run(run(config))
-    return 0
+    return asyncio.run(run(config))
 
 
 if __name__ == "__main__":  # pragma: no cover - process entrypoint

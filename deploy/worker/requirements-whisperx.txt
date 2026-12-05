@@ -21,6 +21,13 @@
 # Every delta, and the dependency conflict this capture encodes, is recorded in
 # `docs/program/whisperx-pin.md` and `docs/evidence/program/b10-2026-09-14.md`.
 #
+# 2026-12-05 UPDATE: the installed Windows service and the TTL cold-start
+# measurement both run these same package versions on Python 3.11.9
+# (`<worker-venv>`). The 3.13.2 line above records the B10 capture,
+# not a new installer requirement. The Windows installer therefore targets
+# Python 3.11; see deploy/windows/README.md and
+# docs/evidence/program/20261205-worker-ttl-coldstart.md.
+#
 # The `+cu124` local version tags are part of the measured identity, so the
 # official PyTorch CUDA 12.4 wheel index is named below. That index is the
 # PyTorch project's own distribution channel, not a mirror or a credential:

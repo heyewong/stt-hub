@@ -243,6 +243,9 @@ class WorkerHarness:
         self._current_command_id: str | None = None
         self._clock = clock
         self._sleep = sleep
+        #: Idle-exit bookkeeping. The clock starts at construction so a Worker
+        #: that never receives a delivery can still retire after the threshold.
+        self._last_activity_at = self._clock()
         #: The consumer's declared MaxDeliver, when the caller knows it. Reaching
         #: it is what turns the next delivery into an exhaustion report
         #: (protocol-v1 section 9) instead of another execution attempt.
@@ -316,6 +319,7 @@ class WorkerHarness:
         await self._report_status("loading")
         await self._load_backend()
         await self._report_status("idle")
+        self._last_activity_at = self._clock()
 
     async def _load_backend(self) -> None:
         loader = getattr(self._backend, "load", None)
@@ -364,6 +368,8 @@ class WorkerHarness:
             await self._maybe_report_status_heartbeat()
             if self._lifecycle.should_exit():
                 return
+            if self._maybe_idle_exit():
+                return
             if not self._lifecycle.can_fetch():
                 await self._sleep(self._quiet_poll_sleep())
                 continue
@@ -388,6 +394,36 @@ class WorkerHarness:
                 return
             if outcome.action == NOOP:
                 await self._sleep(self._quiet_poll_sleep())
+
+    def _maybe_idle_exit(self) -> bool:
+        """Retire an idle process after the configured quiet period.
+
+        The threshold is opt-in (``0`` disables it).  A paused Worker never
+        exits: pause is the operator's way to keep a controllable process on
+        the host.  An active delivery also resets the clock, so a long backend
+        call can never be interrupted by this path.
+        """
+        threshold = float(self._config.idle_exit_seconds)
+        if threshold <= 0.0:
+            return False
+        now = self._clock()
+        if (
+            self._lifecycle.active
+            or self._lifecycle.stop_requested
+            or not self._lifecycle.accepting_load
+        ):
+            self._last_activity_at = now
+            return False
+        if now - self._last_activity_at < threshold:
+            return False
+        logger.info(
+            "worker.idle_exit",
+            extra={
+                "worker_id": self._config.worker_id,
+                "idle_seconds": round(now - self._last_activity_at, 3),
+            },
+        )
+        return True
 
     def _fetch_timeout_until_heartbeat(self, fetch_timeout: float | None) -> float | None:
         """Bound a quiet pull so the next status heartbeat cannot be starved."""
@@ -476,6 +512,7 @@ class WorkerHarness:
         finally:
             self._current_command_id = None
             self._lifecycle.mark_idle()
+            self._last_activity_at = self._clock()
 
     async def _handle(self, delivery: Any) -> WorkerOutcome:
         payload = self._parse_payload(delivery)

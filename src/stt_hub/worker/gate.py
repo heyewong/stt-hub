@@ -1,0 +1,333 @@
+"""Wake gate for an idle-exited Worker (ADR-0006 / WI-015).
+
+The gate is deliberately tiny: it never imports torch, never loads a model and
+never holds a Worker token.  It reads the same ``worker.env`` as the Worker
+(for the broker URL and stream/consumer names), asks JetStream for
+``num_pending``, and launches the configured Worker launcher only when work is
+waiting and no Worker process holds the single-instance lock.
+
+Desktop mode runs this from a Startup shortcut next to the Tray.  Service mode
+can pass ``--wake-command "sc.exe start stt-hub-worker"``; the installer does
+not wire that shape in this release.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import logging.handlers
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+from stt_hub import secrets as secrets_module
+from stt_hub.server.jetstream import JetStreamConfig, NatsTaskTransport
+from stt_hub.worker.agent import default_state_dir
+from stt_hub.worker.single_instance import SingleInstanceLock
+
+__all__ = ["GateConfig", "WakeGate", "main"]
+
+logger = logging.getLogger("stt_hub.worker.gate")
+
+ENV_INTERVAL = "STT_HUB_WORKER_GATE_INTERVAL_SECONDS"
+ENV_COOLDOWN = "STT_HUB_WORKER_GATE_LAUNCH_COOLDOWN_SECONDS"
+ENV_LAUNCHER = "STT_HUB_WORKER_LAUNCHER"
+ENV_WAKE_COMMAND = "STT_HUB_WORKER_WAKE_COMMAND"
+
+DEFAULT_INTERVAL_SECONDS = 5.0
+DEFAULT_COOLDOWN_SECONDS = 60.0
+
+
+def _text(env: Mapping[str, str], name: str, default: str | None = None) -> str | None:
+    raw = env.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip()
+
+
+def _positive_float(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = _text(env, name)
+    if raw is None:
+        return default
+    value = float(raw)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
+@dataclass(frozen=True)
+class GateConfig:
+    state_path: Path
+    nats_url: str
+    stream: str
+    consumer: str
+    subject: str
+    launcher: str | None
+    wake_command: str | None
+    interval_seconds: float = DEFAULT_INTERVAL_SECONDS
+    cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS
+
+    @classmethod
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        state_path: str | os.PathLike[str] | None = None,
+        env_file: str | os.PathLike[str] | None = None,
+        launcher: str | None = None,
+        wake_command: str | None = None,
+        interval_seconds: float | None = None,
+    ) -> "GateConfig":
+        source = dict(os.environ if environ is None else environ)
+        if env_file is not None:
+            source[secrets_module.ENV_FILE_VAR] = str(env_file)
+        merged = secrets_module.load_environ(source)
+        worker_id = _text(merged, "STT_HUB_WORKER_ID")
+        if not worker_id:
+            raise ValueError("STT_HUB_WORKER_ID must be set for the wake gate")
+        path = Path(state_path) if state_path is not None else default_state_dir() / f"{worker_id}.json"
+        nats_url = _text(merged, "STT_HUB_NATS_URL")
+        if not nats_url:
+            raise ValueError("STT_HUB_NATS_URL must be set for the wake gate")
+        return cls(
+            state_path=path,
+            nats_url=nats_url,
+            stream=_text(merged, "STT_HUB_NATS_STREAM", "STT_TASKS") or "STT_TASKS",
+            consumer=_text(merged, "STT_HUB_NATS_CONSUMER", "stt-worker") or "stt-worker",
+            subject=_text(merged, "STT_HUB_NATS_SUBJECT", "stt.tasks.command") or "stt.tasks.command",
+            launcher=launcher or _text(merged, ENV_LAUNCHER),
+            wake_command=wake_command or _text(merged, ENV_WAKE_COMMAND),
+            interval_seconds=(
+                interval_seconds
+                if interval_seconds is not None
+                else _positive_float(merged, ENV_INTERVAL, DEFAULT_INTERVAL_SECONDS)
+            ),
+            cooldown_seconds=_positive_float(merged, ENV_COOLDOWN, DEFAULT_COOLDOWN_SECONDS),
+        )
+
+    @property
+    def paused_marker(self) -> Path:
+        return self.state_path.with_name(self.state_path.stem + ".paused")
+
+    @property
+    def asleep_marker(self) -> Path:
+        return self.state_path.with_name(self.state_path.stem + ".asleep")
+
+    @property
+    def gate_state_path(self) -> Path:
+        return self.state_path.with_name(self.state_path.stem + ".gate.json")
+
+    @property
+    def lock_path(self) -> Path:
+        return self.state_path.with_name(self.state_path.stem + ".lock")
+
+
+class WakeGate:
+    def __init__(self, config: GateConfig) -> None:
+        self._config = config
+        self._broker_down = False
+        self._transport = NatsTaskTransport(
+            JetStreamConfig(
+                url=config.nats_url,
+                stream=config.stream,
+                consumer=config.consumer,
+                subject=config.subject,
+            )
+        )
+
+    async def close(self) -> None:
+        await self._transport.close()
+
+    def _write_state(self, state: str, pending: int | None) -> None:
+        document = {
+            "state": state,
+            "pending": pending,
+            "updated_at": round(time.time(), 3),
+        }
+        path = self._config.gate_state_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+
+    def _worker_alive(self) -> bool:
+        lock = SingleInstanceLock(self._config.lock_path)
+        if lock.acquire():
+            lock.release()
+            return False
+        return True
+
+    async def _pending(self) -> int | None:
+        try:
+            await self._transport.connect()
+            state = await self._transport.consumer_state()
+        except Exception as exc:  # noqa: BLE001 - broker errors are operational
+            if not self._broker_down:
+                logger.warning(
+                    "gate.broker_unavailable", extra={"error_class": type(exc).__name__}
+                )
+            self._broker_down = True
+            await self._transport.close()
+            return None
+        if self._broker_down:
+            logger.info("gate.broker_recovered")
+        self._broker_down = False
+        return int(state.get("num_pending", 0) or 0)
+
+    def _launch(self) -> None:
+        command = self._config.wake_command
+        if command:
+            subprocess.Popen(
+                command,
+                shell=True,
+                cwd=str(Path.home()),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return
+        launcher = self._config.launcher
+        if not launcher:
+            raise RuntimeError("the wake gate has neither a launcher nor a wake command")
+        launcher_path = Path(launcher)
+        if os.name == "nt":
+            flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            subprocess.Popen(
+                [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(launcher_path)],
+                cwd=str(launcher_path.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+            return
+        subprocess.Popen(
+            [str(launcher_path)],
+            cwd=str(launcher_path.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    async def run(self, stop_event: asyncio.Event | None = None) -> None:
+        stop = stop_event or asyncio.Event()
+        logger.info(
+            "gate.started",
+            extra={"stream": self._config.stream, "consumer": self._config.consumer},
+        )
+        while not stop.is_set():
+            if self._config.paused_marker.exists():
+                self._config.asleep_marker.unlink(missing_ok=True)
+                self._write_state("paused", None)
+                await self._sleep(self._config.interval_seconds, stop)
+                continue
+            if self._worker_alive():
+                self._config.asleep_marker.unlink(missing_ok=True)
+                self._write_state("running", None)
+                await self._sleep(self._config.interval_seconds, stop)
+                continue
+            pending = await self._pending()
+            if pending is None:
+                self._write_state("broker_unavailable", None)
+                await self._sleep(self._config.interval_seconds, stop)
+                continue
+            if pending <= 0:
+                self._config.asleep_marker.touch()
+                self._write_state("waiting", pending)
+                await self._sleep(self._config.interval_seconds, stop)
+                continue
+            self._config.asleep_marker.unlink(missing_ok=True)
+            self._write_state("waking", pending)
+            try:
+                self._launch()
+                logger.info("gate.launched", extra={"pending": pending})
+            except Exception as exc:  # noqa: BLE001 - keep the gate alive
+                logger.error("gate.launch_failed", extra={"error_class": type(exc).__name__})
+                self._write_state("launch_failed", pending)
+            await self._sleep(self._config.cooldown_seconds, stop)
+        logger.info("gate.stopped")
+
+    @staticmethod
+    async def _sleep(seconds: float, stop: asyncio.Event) -> None:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _run(config: GateConfig, stop: asyncio.Event) -> None:
+    gate = WakeGate(config)
+    try:
+        await gate.run(stop)
+    finally:
+        await gate.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="stt-hub Worker wake gate")
+    parser.add_argument("state_file", nargs="?", help="Agent state JSON path")
+    parser.add_argument("--env-file", help="worker.env to read")
+    parser.add_argument("--launcher", help="Worker launcher to start")
+    parser.add_argument("--wake-command", help="command that starts the Worker (Service mode)")
+    parser.add_argument("--interval", type=float, default=None)
+    parser.add_argument("--log-file", help="append operational logs to this file")
+    parser.add_argument("--once", action="store_true", help="print pending and exit")
+    args = parser.parse_args(argv)
+    handlers: list[logging.Handler] = []
+    if args.log_file:
+        Path(args.log_file).parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                args.log_file, maxBytes=1_048_576, backupCount=2, encoding="utf-8"
+            )
+        )
+    else:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, handlers=handlers)
+    config = GateConfig.from_env(
+        state_path=args.state_file,
+        env_file=args.env_file,
+        launcher=args.launcher,
+        wake_command=args.wake_command,
+        interval_seconds=args.interval,
+    )
+    if args.once:
+        gate = WakeGate(config)
+
+        async def once() -> int:
+            try:
+                pending = await gate._pending()
+                print(json.dumps({"pending": pending, "worker_alive": gate._worker_alive()}, sort_keys=True))
+                return 0 if pending is not None else 1
+            finally:
+                await gate.close()
+
+        return asyncio.run(once())
+    stop = asyncio.Event()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    for signal_name in ("SIGINT", "SIGTERM"):
+        number = getattr(signal, signal_name, None)
+        if number is None:
+            continue
+        try:
+            loop.add_signal_handler(number, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    try:
+        loop.run_until_complete(_run(config, stop))
+    finally:
+        loop.close()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - process entrypoint
+    raise SystemExit(main())

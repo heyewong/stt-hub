@@ -1,0 +1,17 @@
+<service>
+  <id>@@SERVICE_ID@@</id>
+  <name>STT-Hub Worker</name>
+  <description>STT-Hub GPU Worker: consumes JetStream commands from the NAS Server.</description>
+  <executable>@@EXECUTABLE@@</executable>
+  <arguments>@@ARGUMENTS@@</arguments>
+  <workingdirectory>@@INSTALL_DIR@@</workingdirectory>
+@@SERVICE_ENV@@
+  <logpath>@@LOG_DIR@@</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>4</keepFiles>
+  </log>
+  <onfailure action="restart" delay="10 sec"/>
+  <resetfailure>1 hour</resetfailure>
+  <stoptimeout>30 sec</stoptimeout>
+</service>

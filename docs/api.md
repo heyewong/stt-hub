@@ -22,10 +22,16 @@ POST /v1/speech_to_text                       MiniMax-style sync compatibility p
 Bearer client auth；owner scope；Idempotency-Key相同fingerprint返回同一Job，否则409。
 创建202不等GPU，input在202前durable；无key允许新Job但无重试去重保证。
 options：model/language/diarize/min_speakers/max_speakers/metadata；
-OpenAI-shaped async 入口始终返回 `202` canonical Job；它接受
+OpenAI-shaped 入口默认返回 `202` canonical Job；它接受
 `json/verbose_json/text/srt` artifact preference 与 segment/word alignment 请求，char 返回
-`400 unsupported_option`。这不是 OpenAI SDK 的同步 drop-in：`response_format` 不改变当前
-HTTP 响应为 transcript。canonical result v1 只有 segments；即使
+`400 unsupported_option`。默认模式下 `response_format` 不改变 HTTP 响应为 transcript，
+因此不是 OpenAI SDK 的同步 drop-in。
+
+显式设置 `STT_OPENAI_SYNC_MODE=sync` 后，该入口等待已接受 canonical Job 的终态并返回
+受控同步 profile：`json`（`{"text": ...}`）、`text`、`srt`、`verbose_json`。等待上限由
+`STT_OPENAI_SYNC_TIMEOUT_SECONDS` 控制；超时或 Worker/broker 不可用返回可重试错误并带
+`X-STT-Job-ID`，不取消已接受 Job。`STT_OPENAI_SYNC_MODE` 未设置时保持冻结的 `202`
+语义；`STT_OPENAI_SYNC_ENABLED=true` 仍表示旧版显式拒绝。canonical result v1 只有 segments；即使
 `alignment_precision=word`，也没有 public words 数组，因此不能对消费者声称 word timestamps。
 
 ADR-0004 把首个真实 consumer profile 排入 J10：MiniMax 风格同步
