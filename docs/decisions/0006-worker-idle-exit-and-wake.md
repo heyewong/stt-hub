@@ -1,7 +1,7 @@
 # ADR-0006：Worker 进程级空闲退出与按需唤醒
 
 - 日期：2026-12-05
-- 状态：Accepted（Desktop 已实现并实测；Service gate 未接线）
+- 状态：Accepted（Desktop 已实现并实测；24h soak 进行中；Service gate 未接线）
 - 依赖：ADR-0002 的单 Worker/JetStream 拓扑、ADR-0004 的 Agent 生命周期
 - 覆盖：GPU 显存回收方式、Worker 进程生命周期、唤醒责任边界
 
