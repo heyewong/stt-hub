@@ -1,0 +1,28 @@
+# Pinned macOS arm64 CPU Worker stack for the stt-hub WhisperX backend.
+#
+# This is a *separate* profile from the CUDA worker:
+#   deploy/worker/requirements-whisperx.txt   -> torch==2.6.0+cu124
+#   this file                                 -> torch==2.8.0 (macOS arm64)
+#
+# ctranslate2 (faster-whisper's ASR engine) has no MPS/Core ML backend on
+# macOS. The ASR therefore runs on CPU with compute_type=int8; PyTorch's MPS
+# device is available to the machine but is not used by this backend.
+#
+# Measured on 2026-12-06: Apple M1 Pro, 16 GB, macOS 26.7.3, Python 3.12.16.
+# `large-v3` + int8 completed a 9.57 s two-speaker clip in 10.9 s steady-state
+# (14.4 s first load), peak RSS 2.17 GiB. See
+# docs/evidence/program/20261206-mac-worker-feasibility.md.
+#
+#   python -m venv <mac-worker-venv>
+#   <mac-worker-venv>/bin/pip install -r deploy/worker/requirements-whisperx-macos-arm64.txt
+#
+# The same numbers live in WHISPERX_PIN_CPU_DARWIN in
+# src/stt_hub/worker/whisperx_backend.py; a test asserts the two agree.
+whisperx==3.8.5
+pyannote-audio==4.0.4
+torch==2.8.0
+torchaudio==2.8.0
+torchvision==0.23.0
+faster-whisper==1.2.1
+ctranslate2==4.7.1
+nltk==3.9.4

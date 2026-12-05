@@ -5,6 +5,8 @@
 （`<worker-venv>\Scripts\python.exe`，Python 3.13.2）里测到的版本，也就是本仓库
 Worker 真实跑过的栈。执行链路、结构/能力诚实性、失败分类、重启复用与指标见
 [`docs/evidence/program/b10-2026-09-14.md`](../evidence/program/b10-2026-09-14.md)。
+2026-12-06 追加 **macOS arm64 CPU profile**（§2.2），与 CUDA pin 独立；
+证据见 [`20261206-mac-worker-feasibility.md`](../evidence/program/20261206-mac-worker-feasibility.md)。
 配套：[执行计划 J6/J8](execution-plan.md)、[protocol-v1](protocol-v1.md)、
 [验收矩阵 B10](acceptance-matrix.md)、[requirements](../../deploy/worker/requirements-whisperx.txt)、
 [host lock](../../deploy/worker/requirements-whisperx-lock.txt)。
@@ -57,6 +59,32 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
    出处说明）落在 `deploy/worker/requirements-whisperx-lock.txt`（J6 遗留的 transitive-pin 项）。
    它是**环境捕获**，不是解析器 lock；其中还包含与该 Worker 无关的同解释器工具。
 
+### 2.2 macOS arm64 CPU profile（2026-12-06）
+
+`WHISPERX_PIN_CPU_DARWIN` 与
+`deploy/worker/requirements-whisperx-macos-arm64.txt` 是**独立于 CUDA 的第二套 pin**，
+只用于 `device=cpu` 的 Apple Silicon Worker。原因是 `ctranslate2` 在 macOS 上没有
+MPS/Core ML 后端，ASR 只能走 CPU（`compute_type=int8`）；PyTorch 的 MPS 设备存在，
+但不被这条 ASR 路径使用。把 Mac 版本混进 CUDA pin 会让 Windows 的启动校验失效，
+所以两者必须分开，并由 `pin_profile_for()` 显式选择。
+
+| 发行包 | macOS arm64 CPU pin |
+| --- | --- |
+| `whisperx` | `3.8.5` |
+| `pyannote-audio` | `4.0.4` |
+| `torch` | `2.8.0` |
+| `torchaudio` | `2.8.0` |
+| `torchvision` | `0.23.0` |
+| `faster-whisper` | `1.2.1` |
+| `ctranslate2` | `4.7.1` |
+| `nltk` | `3.9.4` |
+
+实测（Apple M1 Pro，16 GB，macOS 26.7.3，Python 3.12.16）：`large-v3` + `int8`
+在 9.57 秒双说话人合成音频上，常驻后单 Job 约 10.9 秒，首次加载约 14.4 秒，
+峰值 RSS 约 2.17 GiB，输出 `SPEAKER_00/01` 交替。证据见
+[`docs/evidence/program/20261206-mac-worker-feasibility.md`](../evidence/program/20261206-mac-worker-feasibility.md)。
+这不是 GPU/ANE 加速的结论，也不改变 CUDA Worker 的 pin。
+
 **为什么不是 `pyproject.toml` 依赖**：torch/whisperx 会把 2–3 GB（CUDA wheel 更多）拉进
 **每个**开发/测试环境，而 ADR-0002 明确 GPU 栈只在 4070。放进 requirements 文件 + 运行时校验，
 既固定了版本，又让本地无 GPU 套件保持轻量。
@@ -102,9 +130,10 @@ PoC 脚本里的凭据/代理硬编码。实现落在 `src/stt_hub/worker/whispe
 
 `WhisperXBackend.load()`（由 harness 在 `phase=loading` 内调用一次）：
 
-1. `verify_pinned_versions()` 用 `importlib.metadata` 比对 §2 的**每个**发行包；不等即抛
-   `BackendError(model_load_failed, retryable=False)`，消息只含包名与版本，不含路径/凭据。
-   **B10 实测：真机 8/8 通过。**
+1. `verify_pinned_versions()` 用 `importlib.metadata` 比对所选 profile 的**每个**发行包；
+   `device=cpu` 的 Apple Silicon 选 §2.2 的 CPU profile，其余组合选 §2 的 CUDA profile。
+   不等即抛 `BackendError(model_load_failed, retryable=False)`，消息只含包名与版本，
+   不含路径/凭据。**B10 实测：4070 CUDA 8/8 通过；2026-12-06 Mac CPU 8/8 通过。**
 2. 默认 loader 导入 whisperx、加载 ASR（常驻）+（可解析语言时）对齐模型 +（有 token 时）pyannote。
 3. 任一环节失败按 §5 分类；`gpu_oom` 是 transient，**不缓存为成功**，VRAM 释放后重试会真的重试。
 

@@ -58,6 +58,7 @@ import inspect
 import json
 import logging
 import os
+import platform as platform_module
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,13 @@ from stt_hub.worker.backends import (
 __all__ = [
     "WHISPERX_BACKEND_NAME",
     "WHISPERX_PIN",
+    "WHISPERX_PIN_CUDA",
+    "WHISPERX_PIN_CPU_DARWIN",
+    "PIN_PROFILE_CUDA",
+    "PIN_PROFILE_CPU_DARWIN",
+    "pin_profile_for",
+    "pin_for_profile",
+    "pin_for_config",
     "DEFAULT_ASR_MODEL",
     "DEFAULT_DIARIZATION_MODEL",
     "DEFAULT_PUBLIC_MODEL_ALIAS",
@@ -134,7 +142,7 @@ WHISPERX_BACKEND_NAME = "whisperx"
 #: ...) are not listed here: they are not part of the declared, checked pin. The
 #: full host ``pip freeze`` is captured in
 #: ``deploy/worker/requirements-whisperx-lock.txt``.
-WHISPERX_PIN: Mapping[str, str] = {
+WHISPERX_PIN_CUDA: Mapping[str, str] = {
     "whisperx": "3.8.5",
     "pyannote-audio": "4.0.4",
     "torch": "2.6.0+cu124",
@@ -144,6 +152,62 @@ WHISPERX_PIN: Mapping[str, str] = {
     "ctranslate2": "4.7.1",
     "nltk": "3.9.4",
 }
+
+#: The measured macOS arm64 CPU stack (2026-12-06, Apple M1 Pro, Python 3.12).
+#: ctranslate2 has no MPS backend, so this profile is CPU-only: ``device=cpu``
+#: and ``compute_type=int8``. The versions are what the real probe installed
+#: and ran; they are deliberately separate from the CUDA pin so neither host
+#: can silently weaken the other's verification.
+WHISPERX_PIN_CPU_DARWIN: Mapping[str, str] = {
+    "whisperx": "3.8.5",
+    "pyannote-audio": "4.0.4",
+    "torch": "2.8.0",
+    "torchaudio": "2.8.0",
+    "torchvision": "0.23.0",
+    "faster-whisper": "1.2.1",
+    "ctranslate2": "4.7.1",
+    "nltk": "3.9.4",
+}
+
+#: Backward-compatible alias for the original CUDA pin. Existing callers and
+#: tests that only know ``WHISPERX_PIN`` keep checking the GPU stack.
+WHISPERX_PIN: Mapping[str, str] = WHISPERX_PIN_CUDA
+
+PIN_PROFILE_CUDA = "cuda"
+PIN_PROFILE_CPU_DARWIN = "cpu-darwin"
+
+
+def pin_profile_for(
+    device: str,
+    *,
+    platform: str | None = None,
+    machine: str | None = None,
+) -> str:
+    """Select the pin that matches this host/device combination.
+
+    Only an explicit CPU worker on Apple Silicon gets the CPU profile. A CUDA
+    worker, a Windows CPU worker, or a macOS ``mps`` request keeps the CUDA pin
+    and therefore fails closed: there is no measured pin for those combinations.
+    """
+    host_platform = sys.platform if platform is None else platform
+    host_machine = platform_module.machine() if machine is None else machine
+    if (
+        str(device).strip().lower() == "cpu"
+        and host_platform == "darwin"
+        and host_machine in {"arm64", "aarch64"}
+    ):
+        return PIN_PROFILE_CPU_DARWIN
+    return PIN_PROFILE_CUDA
+
+
+def pin_for_profile(profile: str) -> Mapping[str, str]:
+    if profile == PIN_PROFILE_CPU_DARWIN:
+        return WHISPERX_PIN_CPU_DARWIN
+    return WHISPERX_PIN_CUDA
+
+
+def pin_for_config(config: "WhisperXConfig") -> Mapping[str, str]:
+    return pin_for_profile(pin_profile_for(config.device))
 
 #: The WhisperX ASR checkpoint actually loaded. ``large-v3`` is a WhisperX model
 #: name (the facade's own default model string is different; see
@@ -308,17 +372,26 @@ def installed_versions(distributions: Mapping[str, str] | None = None) -> dict[s
     return found
 
 
-def verify_pinned_versions(installed: Mapping[str, str | None] | None = None) -> None:
-    """Refuse to run a GPU stack that is not exactly the pinned one.
+def verify_pinned_versions(
+    installed: Mapping[str, str | None] | None = None,
+    *,
+    pin: Mapping[str, str] | None = None,
+) -> None:
+    """Refuse to run a stack that is not exactly the selected pinned one.
 
     ``installed`` is injectable so the check is testable without installing a
     multi-gigabyte stack; the default probes real package metadata. Raises a
     **permanent** :class:`BackendError` (``model_load_failed``) naming the
     packages that differ - never a path, a token or a value.
+
+    ``pin`` defaults to the original CUDA pin. The production loader passes the
+    profile selected by :func:`pin_for_config`, so a macOS CPU worker checks the
+    CPU versions while a CUDA worker keeps checking the CUDA versions.
     """
+    selected = WHISPERX_PIN_CUDA if pin is None else pin
     versions = installed_versions() if installed is None else dict(installed)
     mismatched = [
-        name for name, pinned in WHISPERX_PIN.items() if versions.get(name) != pinned
+        name for name, pinned in selected.items() if versions.get(name) != pinned
     ]
     if not mismatched:
         return
@@ -716,6 +789,7 @@ class WhisperXConfig:
             "served_models": list(self.advertised_models),
             "device": self.device,
             "compute_type": self.compute_type,
+            "pin_profile": pin_profile_for(self.device),
             "batch_size": self.batch_size,
             "beam_size": self.beam_size,
             "language": self.language,
@@ -1369,7 +1443,7 @@ def _load_pinned_pipeline(config: WhisperXConfig) -> _PinnedWhisperXPipeline:
     real 4070 run exercised (B10); see
     ``docs/evidence/program/b10-2026-09-14.md``.
     """
-    verify_pinned_versions()
+    verify_pinned_versions(pin=pin_for_config(config))
     dll_dir = prepare_torch_dll_path()
     if dll_dir is not None:
         logger.info("whisperx.torch_dll_path_added", extra={"dirname": os.path.basename(dll_dir)})
@@ -1580,7 +1654,7 @@ class WhisperXBackend:
         self.load_calls += 1
         if self._version_probe is not None:
             try:
-                verify_pinned_versions(self._version_probe())
+                verify_pinned_versions(self._version_probe(), pin=pin_for_config(self._config))
             except BackendError as exc:
                 self._stage = STAGE_ERROR
                 self._load_error = exc

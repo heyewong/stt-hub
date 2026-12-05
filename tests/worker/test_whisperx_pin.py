@@ -11,11 +11,26 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 from stt_hub import secrets as secrets_module
-from stt_hub.worker.whisperx_backend import WHISPERX_ENV_NAMES, WHISPERX_PIN
+from stt_hub.worker.backends import BackendError
+from stt_hub.worker.whisperx_backend import (
+    PIN_PROFILE_CUDA,
+    PIN_PROFILE_CPU_DARWIN,
+    WHISPERX_ENV_NAMES,
+    WHISPERX_PIN,
+    WHISPERX_PIN_CPU_DARWIN,
+    pin_for_profile,
+    pin_profile_for,
+    verify_pinned_versions,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS_PATH = REPO_ROOT / "deploy" / "worker" / "requirements-whisperx.txt"
+MACOS_REQUIREMENTS_PATH = (
+    REPO_ROOT / "deploy" / "worker" / "requirements-whisperx-macos-arm64.txt"
+)
 LOCK_PATH = REPO_ROOT / "deploy" / "worker" / "requirements-whisperx-lock.txt"
 PIN_DOC_PATH = REPO_ROOT / "docs" / "program" / "whisperx-pin.md"
 EVIDENCE_PATH = REPO_ROOT / "docs" / "evidence" / "program" / "b10-2026-09-14.md"
@@ -37,9 +52,9 @@ FORBIDDEN_PATTERNS = re.compile(
 )
 
 
-def requirements_pins() -> dict[str, str]:
+def requirements_pins(path: Path = REQUIREMENTS_PATH) -> dict[str, str]:
     pins: dict[str, str] = {}
-    for raw in REQUIREMENTS_PATH.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith("-"):
             # A leading `-` is an install directive (`--extra-index-url`), not a
@@ -58,11 +73,52 @@ def test_the_requirements_file_pins_exactly_the_code_pin() -> None:
     )
 
 
+def test_the_macos_requirements_file_pins_exactly_the_macos_code_pin() -> None:
+    assert requirements_pins(MACOS_REQUIREMENTS_PATH) == dict(WHISPERX_PIN_CPU_DARWIN), (
+        "deploy/worker/requirements-whisperx-macos-arm64.txt and "
+        "WHISPERX_PIN_CPU_DARWIN must list the same distributions at the same "
+        "versions"
+    )
+
+
+def test_pin_profile_selection_is_explicit_and_fail_closed() -> None:
+    assert (
+        pin_profile_for("cpu", platform="darwin", machine="arm64")
+        == PIN_PROFILE_CPU_DARWIN
+    )
+    assert pin_for_profile(PIN_PROFILE_CPU_DARWIN) is WHISPERX_PIN_CPU_DARWIN
+    # Everything without a measured profile keeps the CUDA pin and therefore
+    # fails closed instead of silently accepting an unpinned stack.
+    assert pin_profile_for("cuda", platform="darwin", machine="arm64") == PIN_PROFILE_CUDA
+    assert pin_profile_for("mps", platform="darwin", machine="arm64") == PIN_PROFILE_CUDA
+    assert pin_profile_for("cpu", platform="win32", machine="AMD64") == PIN_PROFILE_CUDA
+    assert pin_for_profile(PIN_PROFILE_CUDA) is WHISPERX_PIN
+
+
+def test_the_macos_pin_is_accepted_only_when_that_profile_is_selected() -> None:
+    installed = dict(WHISPERX_PIN_CPU_DARWIN)
+    verify_pinned_versions(installed, pin=WHISPERX_PIN_CPU_DARWIN)
+    with pytest.raises(BackendError) as caught:
+        verify_pinned_versions(installed)
+    assert caught.value.error_class == "model_load_failed"
+    assert "torch" in str(caught.value)
+
+
 def test_the_pin_document_records_every_pinned_distribution() -> None:
     text = PIN_DOC_PATH.read_text(encoding="utf-8")
     for name, version in WHISPERX_PIN.items():
         assert name in text, f"the pin document does not name {name}"
         assert version in text, f"the pin document does not record {name}=={version}"
+
+
+def test_the_pin_document_records_the_macos_cpu_profile() -> None:
+    text = PIN_DOC_PATH.read_text(encoding="utf-8")
+    assert "macOS arm64" in text
+    assert "WHISPERX_PIN_CPU_DARWIN" in text
+    for name, version in WHISPERX_PIN_CPU_DARWIN.items():
+        assert name in text, f"the pin document does not name the macOS pin {name}"
+        assert version in text, f"the pin document does not record {name}=={version}"
+    assert "20261206-mac-worker-feasibility.md" in text
 
 
 def test_the_pin_document_records_the_real_gpu_run() -> None:
