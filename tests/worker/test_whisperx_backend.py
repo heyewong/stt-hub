@@ -857,3 +857,263 @@ def test_a_redacted_configuration_carries_no_token_and_no_path() -> None:
 def test_served_models_come_from_the_worker_model_list_when_not_set_directly() -> None:
     cfg = WhisperXConfig.from_env({"STT_HUB_WORKER_MODELS": "whisperx-large-v3"})
     assert cfg.served_models == ("whisperx-large-v3",)
+
+# --- 真数据撞出来的两个缺陷（2026-11-04，4070 真跑） -------------------------
+
+class _RecordingAsr:
+    """Records the kwargs the adapter hands to WhisperX."""
+
+    def __init__(self, result: dict) -> None:
+        self.result = result
+        self.calls: list[dict] = []
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(kwargs)
+        return dict(self.result)
+
+
+class _FakeWhisperX:
+    def __init__(self) -> None:
+        self.aligned = 0
+        self.label_calls = 0
+        self.speaker_turns = None
+
+    def load_audio(self, path):
+        return "audio"
+
+    def align(self, segments, model, metadata, audio, device, return_char_alignments=False):
+        self.aligned += 1
+        return {"segments": [dict(segment) for segment in segments]}
+
+    def assign_word_speakers(self, turns, payload):
+        self.label_calls += 1
+        self.speaker_turns = turns
+        return payload
+
+
+def real_pipeline(*, asr, whisperx, diarize=None, cfg=None, align_language=None):
+    from stt_hub.worker.whisperx_backend import _PinnedWhisperXPipeline
+
+    return _PinnedWhisperXPipeline(
+        cfg or config(),
+        whisperx=whisperx,
+        asr=asr,
+        align=object(),
+        align_metadata=object(),
+        diarize=diarize,
+        align_language=align_language,
+    )
+
+
+def test_the_configured_language_is_not_forced_onto_the_asr_call(tmp_path):
+    """配置里的 language 只是选对齐模型的提示，不是"检测结果"。
+
+    实测（2026-11-04）：STT_HUB_WHISPERX_LANGUAGE=zh 时，一段纯英文录音回来
+    result.language = "zh"，而正文是英文——同一份文档的两个字段自相矛盾。
+    """
+    asr = _RecordingAsr({"language": "en", "segments": [{"text": "hello", "start": 0, "end": 1}]})
+    pipe = real_pipeline(asr=asr, whisperx=_FakeWhisperX())
+    out = pipe.run("/tmp/x.wav", language=None, diarize=False, word_timestamps=False,
+                   on_stage=lambda *_: None, on_progress=lambda *_: None, cancel=lambda: False)
+    assert asr.calls[0]["language"] is None, "没指定语言时必须让模型自己判断"
+    assert out.language == "en", "报告的必须是检测结果，不是配置值"
+
+
+def test_a_missing_detection_is_unknown_not_the_configured_language(tmp_path):
+    """模型没给语言就报 und——绝不拿配置冒充检测。"""
+    asr = _RecordingAsr({"segments": [{"text": "hello", "start": 0, "end": 1}]})
+    pipe = real_pipeline(asr=asr, whisperx=_FakeWhisperX())
+    out = pipe.run("/tmp/x.wav", language=None, diarize=False, word_timestamps=False,
+                   on_stage=lambda *_: None, on_progress=lambda *_: None, cancel=lambda: False)
+    assert out.language == "und"
+
+
+def test_a_requested_language_wins_over_detection(tmp_path):
+    asr = _RecordingAsr({"language": "en", "segments": [{"text": "你好", "start": 0, "end": 1}]})
+    pipe = real_pipeline(asr=asr, whisperx=_FakeWhisperX())
+    out = pipe.run("/tmp/x.wav", language="zh", diarize=False, word_timestamps=False,
+                   on_stage=lambda *_: None, on_progress=lambda *_: None, cancel=lambda: False)
+    assert out.language == "zh"
+
+
+def test_diarization_forces_the_alignment_pass(tmp_path):
+    """没有词级时间戳，assign_word_speakers 只能整段给一个说话人。
+
+    实测：两个不同声音、min=max=2，结果只有一段、一个 SPEAKER_01。
+    """
+    asr = _RecordingAsr({"language": "en", "segments": [{"text": "a b", "start": 0, "end": 2}]})
+    wx = _FakeWhisperX()
+    pipe = real_pipeline(asr=asr, whisperx=wx, diarize=lambda audio, **kw: [{"start": 0, "end": 2}])
+    pipe.run("/tmp/x.wav", language=None, diarize=True, word_timestamps=False,
+             on_stage=lambda *_: None, on_progress=lambda *_: None, cancel=lambda: False)
+    assert wx.aligned == 1, "要分说话人就必须先做词级对齐"
+
+
+def test_speaker_split_creates_one_segment_per_voice():
+    from stt_hub.worker.whisperx_backend import _split_segments_by_speaker
+
+    words = [
+        {"word": " Hello", "start": 0.0, "end": 0.4, "speaker": "SPEAKER_00"},
+        {"word": " there", "start": 0.4, "end": 0.9, "speaker": "SPEAKER_00"},
+        {"word": " And", "start": 1.2, "end": 1.5, "speaker": "SPEAKER_01"},
+        {"word": " hello", "start": 1.5, "end": 2.0, "speaker": "SPEAKER_01"},
+    ]
+    segments = [{"text": "Hello there And hello", "start": 0.0, "end": 2.0, "words": words}]
+    out = _split_segments_by_speaker(segments)
+    assert [s["speaker"] for s in out] == ["SPEAKER_00", "SPEAKER_01"]
+    assert out[0]["text"] == "Hello there"
+    assert out[1]["text"] == "And hello"
+    assert out[0]["start"] == 0.0 and out[1]["end"] == 2.0
+    assert sum(len(s["text"]) for s in out) < len("Hello there And hello") + 2
+
+
+def test_speaker_split_leaves_a_uniform_segment_alone():
+    from stt_hub.worker.whisperx_backend import _split_segments_by_speaker
+
+    segments = [{"text": "hello", "start": 0, "end": 1,
+                 "words": [{"word": " hello", "start": 0, "end": 1, "speaker": "SPEAKER_00"}]}]
+    assert _split_segments_by_speaker(segments) == segments
+
+
+def test_speaker_split_does_not_invent_boundaries_without_words():
+    from stt_hub.worker.whisperx_backend import _split_segments_by_speaker
+
+    segments = [{"text": "hello", "start": 0, "end": 1}]
+    assert _split_segments_by_speaker(segments) == segments
+
+def test_speaker_split_keeps_word_spacing_when_words_carry_none():
+    """对齐后的词条目不一定带前导空格，用 "".join 会把整句连成一串。
+
+    实测（2026-11-04）：分段后第一段成了 "Hello,thisisthefirstspeaker..."。
+    """
+    from stt_hub.worker.whisperx_backend import _split_segments_by_speaker
+
+    words = [
+        {"word": "Hello,", "start": 0.0, "end": 0.3, "speaker": "SPEAKER_00"},
+        {"word": "this", "start": 0.3, "end": 0.5, "speaker": "SPEAKER_00"},
+        {"word": "is", "start": 0.5, "end": 0.6, "speaker": "SPEAKER_00"},
+        {"word": "And", "start": 1.0, "end": 1.2, "speaker": "SPEAKER_01"},
+        {"word": "then", "start": 1.2, "end": 1.4, "speaker": "SPEAKER_01"},
+    ]
+    out = _split_segments_by_speaker([{"text": "x", "start": 0.0, "end": 1.4, "words": words}])
+    assert out[0]["text"] == "Hello, this is"
+    assert out[1]["text"] == "And then"
+
+
+def test_speaker_split_does_not_insert_spaces_inside_chinese():
+    from stt_hub.worker.whisperx_backend import _split_segments_by_speaker
+
+    words = [
+        {"word": "今天", "start": 0.0, "end": 0.3, "speaker": "SPEAKER_00"},
+        {"word": "下午", "start": 0.3, "end": 0.6, "speaker": "SPEAKER_00"},
+        {"word": "好", "start": 1.0, "end": 1.1, "speaker": "SPEAKER_01"},
+    ]
+    out = _split_segments_by_speaker([{"text": "x", "start": 0.0, "end": 1.1, "words": words}])
+    assert out[0]["text"] == "今天下午"
+    assert out[1]["text"] == "好"
+
+
+def test_a_punctuation_only_run_is_attached_to_the_previous_segment():
+    """对齐会把一个孤立的句号判给别的说话人，它不该单独成段。"""
+    from stt_hub.worker.whisperx_backend import _split_segments_by_speaker
+
+    words = [
+        {"word": "plan", "start": 0.0, "end": 0.5, "speaker": "SPEAKER_01"},
+        {"word": ".", "start": 0.9, "end": 1.0, "speaker": "SPEAKER_00"},
+        {"word": "And", "start": 1.1, "end": 1.3, "speaker": "SPEAKER_00"},
+    ]
+    out = _split_segments_by_speaker([{"text": "x", "start": 0.0, "end": 1.3, "words": words}])
+    assert [s["text"] for s in out] == ["plan.", "And"]
+    assert [s["speaker"] for s in out] == ["SPEAKER_01", "SPEAKER_00"]
+
+def test_diarization_turns_reads_both_shapes():
+    from stt_hub.worker.whisperx_backend import _diarization_turns
+
+    assert _diarization_turns({(0.0, 1.0): "SPEAKER_00", (1.0, 2.0): "SPEAKER_01"}) == [
+        (0.0, 1.0, "SPEAKER_00"),
+        (1.0, 2.0, "SPEAKER_01"),
+    ]
+    assert _diarization_turns(None) == []
+    assert _diarization_turns({"nonsense": 1}) == []
+
+
+def test_a_segment_spanning_two_turns_is_split_by_time():
+    """没有词级时间戳时，整段文本按 turn 时长比例切开。"""
+    from stt_hub.worker.whisperx_backend import _split_segments_by_turns
+
+    segments = [{"text": "Hello there and welcome back", "start": 0.0, "end": 4.0}]
+    turns = [(0.0, 2.0, "SPEAKER_00"), (2.0, 4.0, "SPEAKER_01")]
+    out = _split_segments_by_turns(segments, turns)
+    assert [segment["speaker"] for segment in out] == ["SPEAKER_00", "SPEAKER_01"]
+    assert " ".join(segment["text"] for segment in out) == "Hello there and welcome back"
+    assert [segment["start"] for segment in out] == [0.0, 2.0]
+    assert [segment["end"] for segment in out] == [2.0, 4.0]
+
+
+def test_a_segment_inside_one_turn_is_not_split():
+    from stt_hub.worker.whisperx_backend import _split_segments_by_turns
+
+    segments = [{"text": "hello", "start": 0.0, "end": 1.0}]
+    assert _split_segments_by_turns(segments, [(0.0, 3.0, "SPEAKER_00")]) == segments
+    assert _split_segments_by_turns(segments, []) == segments
+
+
+def test_no_alignment_model_for_the_detected_language_means_no_alignment():
+    """英文音频配中文对齐模型会把每个字母当一个词（实测："H e l l o"）。
+
+    所以只有配置里真有这个语言的模型时才为 diarize 做对齐。
+    """
+    asr = _RecordingAsr({"language": "en", "segments": [{"text": "hello", "start": 0, "end": 1}]})
+    wx = _FakeWhisperX()
+    cfg = config(alignment_models=(("zh", "chinese-model"),))
+    pipe = real_pipeline(asr=asr, whisperx=wx, diarize=lambda audio, **kw: [], cfg=cfg)
+    pipe._align = None  # 生产路径：模型在 run 里按语言现加载
+    pipe._align_metadata = None
+    pipe.run("/tmp/x.wav", language=None, diarize=True, word_timestamps=False,
+             on_stage=lambda *_: None, on_progress=lambda *_: None, cancel=lambda: False)
+    assert wx.aligned == 0, "没有 en 的对齐模型就不要对齐"
+
+def test_a_model_loaded_for_another_language_is_not_reused():
+    """预加载的是 zh 模型，英文音频绝不能用它对齐（会切成一个个字母）。"""
+    asr = _RecordingAsr({"language": "en", "segments": [{"text": "hello there", "start": 0, "end": 2}]})
+    wx = _FakeWhisperX()
+    turns = [(0.0, 1.0, "SPEAKER_00"), (1.0, 2.0, "SPEAKER_01")]
+    pipe = real_pipeline(asr=asr, whisperx=wx, diarize=lambda audio, **kw: turns,
+                         cfg=config(alignment_models=(("zh", "zh-model"),)), align_language="zh")
+    out = pipe.run("/tmp/x.wav", language=None, diarize=True, word_timestamps=False,
+                   on_stage=lambda *_: None, on_progress=lambda *_: None, cancel=lambda: False)
+    assert wx.aligned == 0, "语言不匹配时不许复用 zh 对齐模型"
+    assert [segment["speaker"] for segment in out.segments] == ["SPEAKER_00", "SPEAKER_01"]
+
+
+def test_a_model_loaded_for_the_same_language_is_reused():
+    asr = _RecordingAsr({"language": "zh", "segments": [
+        {"text": "今天 下午", "start": 0, "end": 2,
+         "words": [{"word": "今天", "start": 0, "end": 1, "speaker": "SPEAKER_00"},
+                   {"word": "下午", "start": 1, "end": 2, "speaker": "SPEAKER_01"}]}]})
+    wx = _FakeWhisperX()
+    pipe = real_pipeline(asr=asr, whisperx=wx, diarize=lambda audio, **kw: [], align_language="zh")
+    out = pipe.run("/tmp/x.wav", language=None, diarize=True, word_timestamps=False,
+                   on_stage=lambda *_: None, on_progress=lambda *_: None, cancel=lambda: False)
+    assert wx.aligned == 1, "语言对得上就用缓存模型，省一次加载"
+    assert [segment["speaker"] for segment in out.segments] == ["SPEAKER_00", "SPEAKER_01"]
+
+class _FakeDiarizationFrame:
+    """whisperx 3.x 的 DiarizationPipeline 返回 DataFrame，不是 Annotation。"""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def iterrows(self):
+        for index, row in enumerate(self._rows):
+            yield index, row
+
+
+def test_diarization_turns_reads_the_dataframe_shape():
+    from stt_hub.worker.whisperx_backend import _diarization_turns
+
+    frame = _FakeDiarizationFrame([
+        {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"},
+        {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_01"},
+    ])
+    assert _diarization_turns(frame) == [(0.0, 1.0, "SPEAKER_00"), (1.0, 2.0, "SPEAKER_01")]

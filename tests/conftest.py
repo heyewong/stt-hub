@@ -226,6 +226,15 @@ def _loopback_aware(original, name: str):
     """
 
     def guarded(*args: object, **kwargs: object):
+        if _socketpair_depth:
+            # ``socket.socketpair()`` connects its own client end to a listener
+            # it just bound in the same process, and asyncio builds the event
+            # loop's self-pipe out of exactly that pair. It is process-local
+            # plumbing, not egress, so it is let through - but only while
+            # ``socketpair`` itself is on the stack. Without this, every
+            # ``asyncio.run()`` dies on Windows before a single line of the test
+            # runs: ``ProactorEventLoop`` cannot create its self-pipe.
+            return original(*args, **kwargs)
         if not loopback_egress_allowed():
             raise NetworkAccessError(
                 f"{name} was called during the test suite without the 'loopback' "
@@ -324,10 +333,44 @@ _BLOCKED_TARGETS: tuple[tuple[str, str], ...] = (
     ("socket", "gethostbyname"),
     ("socket", "gethostbyname_ex"),
     ("socket", "create_connection"),
+    ("socket", "socketpair"),
     ("socket.socket", "connect"),
     ("socket.socket", "connect_ex"),
     ("socket.socket", "sendto"),
 )
+
+#: Depth of in-flight ``socket.socketpair()`` calls. The pair is made by binding
+#: a listener in this process and connecting a client end to it, so the guard
+#: would otherwise refuse the *creation* of an in-process pipe. Counted in depth
+#: rather than a flag so a nested call cannot clear it early.
+_socketpair_depth = 0
+
+
+def _socketpair_hatch(original):
+    """Let ``socket.socketpair()`` make its loopback pair through the guard.
+
+    asyncio needs one at ``asyncio.run()`` time on every platform; on Windows
+    ``ProactorEventLoop`` builds its self-pipe from ``socketpair()``. Refusing it
+    turned every async test into an ``asyncio`` failure that said nothing about
+    the code under test.
+    """
+
+    def wrapper(*args: object, **kwargs: object):
+        global _socketpair_depth
+        _socketpair_depth += 1
+        try:
+            return original(*args, **kwargs)
+        finally:
+            _socketpair_depth -= 1
+
+    wrapper.__name__ = "socketpair"
+    wrapper.__qualname__ = "socketpair"
+    wrapper.__doc__ = (
+        "Test-suite guard: socket.socketpair() is allowed because it is "
+        "process-local plumbing; its inner connect() passes only while it runs."
+    )
+    return wrapper
+
 
 #: The subset of :data:`_BLOCKED_TARGETS` that carries a destination address and
 #: is therefore eligible for the narrow ``loopback`` hatch. The rest are name
@@ -376,6 +419,11 @@ def _no_network_egress():
                 # A connection egress point: refused unless the calling test
                 # holds the ``loopback`` hatch *and* the destination is loopback.
                 replacement: object = _loopback_aware(original, full_name)
+            elif attribute == "socketpair":
+                # Not egress: the pair is created and connected inside this
+                # process. The wrapper only opens the hatch for the connect that
+                # socketpair itself performs.
+                replacement = _socketpair_hatch(original)
             elif attribute == "getaddrinfo":
                 # Name resolution: refused for every test. The single exemption
                 # is an address literal inside the loopback range, which needs no

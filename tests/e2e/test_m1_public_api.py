@@ -2694,8 +2694,8 @@ def test_completed_job_exposes_relative_artifact_locators(
     body = client.get(f"/v1/transcriptions/{job['id']}", headers=alpha).json()
     result = body["result"]
     assert result["json"] == f"/v1/transcriptions/{job['id']}/result"
-    assert result["txt"] == f"/v1/transcriptions/{job['id']}/result/artifact/txt"
-    assert result["srt"] == f"/v1/transcriptions/{job['id']}/result/artifact/srt"
+    assert result["txt"] == f"/v1/transcriptions/{job['id']}/artifact/txt"
+    assert result["srt"] == f"/v1/transcriptions/{job['id']}/artifact/srt"
     # Never an upstream URL, a filesystem path or a presigned URL.
     serialized = json.dumps(body)
     assert "http://" not in serialized

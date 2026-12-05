@@ -26,6 +26,7 @@ from stt_hub.worker.client import HttpInternalClient
 from stt_hub.worker.config import WorkerConfig
 from stt_hub.worker.harness import WorkerHarness
 from stt_hub.worker.agent import WorkerAgent, default_state_dir
+from stt_hub.worker.heartbeat import HeartbeatWriter
 from stt_hub.worker.single_instance import SingleInstanceLock
 
 __all__ = ["build_backend", "build_harness", "build_agent", "main", "run"]
@@ -119,20 +120,20 @@ def worker_lock_path(config: WorkerConfig, state_dir: str | os.PathLike[str] | N
     return root / f"{safe.strip('-')[:48] or 'worker'}.lock"
 
 
-async def run(config: WorkerConfig) -> int:
-    """Run the Worker until a termination signal or an idle-exit threshold."""
-    lock = SingleInstanceLock(worker_lock_path(config))
-    if not lock.acquire():
-        logger.error("worker.already_running", extra={"worker_id": config.worker_id})
-        return 3
-    try:
-        return await _run_locked(config)
-    finally:
-        lock.release()
+def _heartbeat(config: WorkerConfig) -> HeartbeatWriter | None:
+    # The heartbeat is the *observation* channel: the host agent reads this file
+    # instead of probing WSL, because a `wsl.exe` probe boots the distribution and
+    # would resurrect the Worker it is supposed to be observing.
+    if not config.heartbeat_path:
+        return None
+    return HeartbeatWriter(
+        config.heartbeat_path,
+        interval=config.heartbeat_interval_seconds,
+        unit=config.worker_id,
+    )
 
 
-async def _run_locked(config: WorkerConfig) -> int:
-    agent = build_agent(config)
+def _stop_event() -> asyncio.Event:
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signal_name in ("SIGINT", "SIGTERM"):
@@ -143,6 +144,80 @@ async def _run_locked(config: WorkerConfig) -> int:
             loop.add_signal_handler(signal_number, stop_event.set)
         except (NotImplementedError, RuntimeError):  # pragma: no cover - Windows
             pass
+    return stop_event
+
+
+async def _stop_heartbeat(
+    stop_event: asyncio.Event, heartbeat_task: asyncio.Task[Any] | None
+) -> None:
+    # Stop the writer *before* the harness so a clean shutdown is visible as a
+    # heartbeat that stops moving, instead of one that keeps claiming health.
+    stop_event.set()
+    if heartbeat_task is None:
+        return
+    heartbeat_task.cancel()
+    try:
+        await heartbeat_task
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:  # pragma: no cover - shutdown path
+        logger.warning("worker.heartbeat.stop_failed", extra={"error_class": type(exc).__name__})
+
+
+async def _run_injected(config: WorkerConfig, harness: Any) -> int:
+    """Run an injected harness with the same signal/heartbeat wiring as production."""
+    heartbeat = _heartbeat(config)
+    stop_event = _stop_event()
+    try:
+        await harness.start()
+    except BaseException:
+        await harness.stop()
+        raise
+    logger.info("worker.started", extra={"worker_id": config.worker_id})
+    heartbeat_task = (
+        asyncio.create_task(heartbeat.run(stop_event)) if heartbeat is not None else None
+    )
+    if heartbeat is not None:
+        logger.info("worker.heartbeat.enabled", extra={"interval": heartbeat.interval})
+    try:
+        await harness.run_forever(stop_event=stop_event)
+    finally:
+        await _stop_heartbeat(stop_event, heartbeat_task)
+        await harness.stop()
+        logger.info("worker.stopped", extra={"worker_id": config.worker_id})
+    return 0
+
+
+async def run(
+    config: WorkerConfig,
+    *,
+    harness: Any = None,
+    state_dir: str | os.PathLike[str] | None = None,
+) -> int:
+    """Run the Worker until a termination signal or an idle-exit threshold.
+
+    ``harness`` is injectable so a test can exercise the process wiring without a
+    broker or a model. Production always passes ``None`` and takes the Agent +
+    single-instance path below.
+    """
+    if harness is not None:
+        return await _run_injected(config, harness)
+    lock = SingleInstanceLock(worker_lock_path(config, state_dir))
+    if not lock.acquire():
+        logger.error("worker.already_running", extra={"worker_id": config.worker_id})
+        return 3
+    try:
+        return await _run_locked(config, state_dir=state_dir)
+    finally:
+        lock.release()
+
+
+async def _run_locked(
+    config: WorkerConfig, *, state_dir: str | os.PathLike[str] | None = None
+) -> int:
+    agent = build_agent(config, state_dir=state_dir)
+    heartbeat = _heartbeat(config)
+    stop_event = _stop_event()
     try:
         await agent.start()
     except BaseException:
@@ -152,9 +227,15 @@ async def _run_locked(config: WorkerConfig) -> int:
         await agent.close()
         raise
     logger.info("worker.started", extra={"worker_id": config.worker_id})
+    heartbeat_task = (
+        asyncio.create_task(heartbeat.run(stop_event)) if heartbeat is not None else None
+    )
+    if heartbeat is not None:
+        logger.info("worker.heartbeat.enabled", extra={"interval": heartbeat.interval})
     try:
-        await agent.run_forever(stop_event=stop_event)
+        await agent.harness.run_forever(stop_event=stop_event)
     finally:
+        await _stop_heartbeat(stop_event, heartbeat_task)
         if agent.started:
             await agent.close()
         logger.info("worker.stopped", extra={"worker_id": config.worker_id})
