@@ -140,6 +140,28 @@ def test_config_reads_heartbeat_environment(tmp_path: Path, monkeypatch: pytest.
     assert path not in json.dumps(config.redacted())
 
 
+def test_heartbeat_keys_are_valid_in_a_worker_env_file(tmp_path: Path) -> None:
+    """The Windows installer writes heartbeat settings into ``worker.env``.
+
+    That file is parsed by the strict env-file grammar, so a key that
+    ``WorkerConfig`` reads from ``os.environ`` is not enough: it must also be
+    accepted from the file the installed launcher actually uses.
+    """
+    from stt_hub import secrets
+
+    path = tmp_path / "worker.env"
+    path.write_text(
+        "STT_HUB_WORKER_HEARTBEAT=C:\\Users\\me\\AppData\\Local\\stt-hub\\worker-heartbeat.json\n"
+        "STT_HUB_WORKER_HEARTBEAT_INTERVAL_SECONDS=5\n",
+        encoding="utf-8",
+    )
+
+    assert secrets.read_env_file(path) == {
+        "STT_HUB_WORKER_HEARTBEAT": r"C:\Users\me\AppData\Local\stt-hub\worker-heartbeat.json",
+        "STT_HUB_WORKER_HEARTBEAT_INTERVAL_SECONDS": "5",
+    }
+
+
 def test_config_refuses_a_non_positive_interval(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STT_HUB_WORKER_ID", "w1")
     monkeypatch.setenv("STT_HUB_WORKER_TOKEN", "t")
