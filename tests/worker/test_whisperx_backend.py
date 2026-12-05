@@ -44,6 +44,7 @@ from stt_hub.worker.whisperx_backend import (
     installed_versions,
     resolve_speaker_bounds,
     verify_pinned_versions,
+    _load_diarization_pipeline,
 )
 
 
@@ -768,6 +769,40 @@ def test_configuration_defaults_are_the_pinned_models() -> None:
     assert cfg.asr_model == DEFAULT_ASR_MODEL
     assert cfg.diarization_model.startswith("pyannote/")
     assert DEFAULT_PUBLIC_MODEL_ALIAS in cfg.advertised_models
+
+
+def test_diarization_can_load_from_the_offline_cache_without_a_token(monkeypatch) -> None:
+    """A cached pyannote snapshot must not be disabled by a missing token."""
+    import sys
+    import types
+
+    calls: dict = {}
+
+    class FakeDiarizationPipeline:
+        def __init__(self, model_name=None, token=None, device="cpu", cache_dir=None) -> None:
+            calls.update(
+                {
+                    "model_name": model_name,
+                    "token": token,
+                    "device": device,
+                    "cache_dir": cache_dir,
+                }
+            )
+
+    fake_module = types.ModuleType("whisperx.diarize")
+    fake_module.DiarizationPipeline = FakeDiarizationPipeline
+    fake_parent = types.ModuleType("whisperx")
+    fake_parent.diarize = fake_module
+    monkeypatch.setitem(sys.modules, "whisperx", fake_parent)
+    monkeypatch.setitem(sys.modules, "whisperx.diarize", fake_module)
+
+    cfg = config(hf_token=None, model_cache_dir="C:/hf-cache")
+    pipeline = _load_diarization_pipeline(cfg)
+
+    assert isinstance(pipeline, FakeDiarizationPipeline)
+    assert calls["model_name"] == cfg.diarization_model
+    assert calls["token"] is None
+    assert calls["cache_dir"] == "C:/hf-cache"
 
 
 @pytest.mark.parametrize(

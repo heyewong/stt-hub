@@ -628,9 +628,10 @@ class WhisperXConfig:
             # refusal: transcribe-only serving is a legitimate deployment.
             logger.warning("whisperx.alignment_configured_without_language")
         if self.diarization_enabled and not self.hf_token:
-            # pyannote needs a Hugging Face token. Without one the pipeline
-            # cannot be constructed, so the capability will honestly be false.
-            logger.warning("whisperx.diarization_configured_without_token")
+            # A cached pyannote snapshot can be loaded offline without a token.
+            # Keep the token optional and let the real load decide whether the
+            # capability is available; failing to load still degrades honestly.
+            logger.info("whisperx.diarization_no_token_using_local_cache")
         if self.min_speakers is not None and self.min_speakers < 1:
             raise WhisperXConfigError("min_speakers must be >= 1")
         if self.max_speakers is not None and self.max_speakers < 1:
@@ -1422,17 +1423,14 @@ def _load_pinned_pipeline(config: WhisperXConfig) -> _PinnedWhisperXPipeline:
         )
 
     diarize = None
-    if config.diarization_enabled and config.hf_token:
+    if config.diarization_enabled:
         try:
-            from whisperx.diarize import DiarizationPipeline
-        except ImportError:  # pragma: no cover - older WhisperX layout
-            from whisperx import DiarizationPipeline  # type: ignore[attr-defined]
-
-        diarize = DiarizationPipeline(
-            model_name=config.diarization_model,
-            token=config.hf_token,
-            device=config.device,
-        )
+            diarize = _load_diarization_pipeline(config)
+        except Exception as exc:  # noqa: BLE001 - capability honesty, not startup failure
+            logger.warning(
+                "whisperx.diarization_unavailable",
+                extra={"error_class": type(exc).__name__},
+            )
 
     return _PinnedWhisperXPipeline(
         config,
@@ -1443,6 +1441,34 @@ def _load_pinned_pipeline(config: WhisperXConfig) -> _PinnedWhisperXPipeline:
         diarize=diarize,
         align_language=preload_language,
     )
+
+
+def _load_diarization_pipeline(config: WhisperXConfig) -> Any:
+    """Load pyannote, allowing an already-cached snapshot without a token.
+
+    ``token=None`` is deliberate: Hugging Face caches the gated pyannote
+    snapshot, and the production Worker runs with ``HF_HUB_OFFLINE=1`` plus
+    ``local_files_only``. Requiring a token here would disable a capability
+    whose weights are already present on disk.
+    """
+    try:
+        from whisperx.diarize import DiarizationPipeline
+    except ImportError:  # pragma: no cover - older WhisperX layout
+        from whisperx import DiarizationPipeline  # type: ignore[attr-defined]
+
+    parameters = inspect.signature(DiarizationPipeline).parameters
+    kwargs: dict[str, Any] = {}
+    if "model_name" in parameters:
+        kwargs["model_name"] = config.diarization_model
+    if "token" in parameters:
+        kwargs["token"] = config.hf_token
+    elif "use_auth_token" in parameters:  # pragma: no cover - old pyannote shape
+        kwargs["use_auth_token"] = config.hf_token
+    if "device" in parameters:
+        kwargs["device"] = config.device
+    if "cache_dir" in parameters and config.model_cache_dir:
+        kwargs["cache_dir"] = config.model_cache_dir
+    return DiarizationPipeline(**kwargs)
 
 
 # --------------------------------------------------------------------------- #
