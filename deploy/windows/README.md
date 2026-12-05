@@ -44,10 +44,10 @@ If setuptools and wheel are already installed locally, `--no-build-isolation`
 lets the wheel build avoid downloading build dependencies.
 
 The output is `dist\stt-hub-worker-<version>.zip`. It contains `install.ps1`,
-`uninstall.ps1`, the WinSW template, the `stt-hub` wheel, the pinned Worker
-requirements, the Python 3.11 full lock, `bundle.json`, `VERSION`, `LICENSE`,
-`README.md` and `SHA256SUMS`. It does not contain a Python runtime, model
-weights, credentials, databases or logs.
+`uninstall.ps1`, `lifecycle.ps1`, the WinSW template, the `stt-hub` wheel, the
+pinned Worker requirements, the Python 3.11 full lock, `bundle.json`, `VERSION`,
+`LICENSE`, `README.md` and `SHA256SUMS`. It does not contain a Python runtime,
+model weights, credentials, databases or logs.
 
 Extract the zip and run `.\install.ps1` from the extracted folder. The
 installer automatically uses `payload\*.whl` and
@@ -86,13 +86,30 @@ The installer prompts for the Worker token. It creates:
 - `%LOCALAPPDATA%\stt-hub\worker.env` with an ACL for the current user
   (`Service` mode also grants SYSTEM read-only);
 - `%LOCALAPPDATA%\stt-hub\run-worker.cmd`;
-- Startup shortcuts `stt-hub Worker.lnk` and `stt-hub Tray.lnk`;
+- Startup shortcut `stt-hub Tray.lnk`;
+- Startup `stt-hub Worker.lnk`, or `stt-hub Gate.lnk` when
+  `-IdleExitSeconds > 0`;
 - a desktop `stt-hub Tray.lnk`, so Quit UI can be undone by double-clicking
-  instead of signing out.
+  instead of signing out. Pass `-NoDesktopShortcut` to skip it.
 
 The Tray shortcut points at
 `%LOCALAPPDATA%\stt-hub\<worker-id>.json`, which is where `WorkerAgent` writes
 its discovery file regardless of the install directory.
+
+### Model cache and offline behaviour
+
+The default is offline model use: `LOCAL_FILES_ONLY=true`,
+`HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. The installer writes
+`HF_HOME`, `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` into both the Desktop
+launcher and the Service `<env>` block, so the Worker resolves the same cache
+under either mode. The cache defaults to `%LOCALAPPDATA%\stt-hub\models`; use
+`-CacheDir` to point at an existing Hugging Face cache.
+
+`-AllowModelDownload` flips those three settings to `0`/`false` and
+`LOCAL_FILES_ONLY=false`. Use it only for a machine that is allowed to download
+models. `ExtraEnv` rejects `HF_HOME`, `HF_HUB_OFFLINE`,
+`TRANSFORMERS_OFFLINE` and `PATH`; set them with `-CacheDir`,
+`-AllowModelDownload` or `-ServiceEnv` instead.
 
 Desktop mode appends Worker output to `logs\worker.log` and rotates it to
 `logs\worker.1.log` when it exceeds 10 MB. Service mode leaves stdout to WinSW's
@@ -159,13 +176,14 @@ directory first, because WhisperX/torchcodec decode through the ffmpeg CLI and
 the launcher's `set PATH=` no longer runs.
 
 `worker.env` is parsed by the Agent, which rejects unknown keys. Runtime
-variables that are not part of the Agent contract (for example `HF_HOME` or
-`HF_HUB_OFFLINE`) belong in the service definition instead:
+variables that are not part of the Agent contract belong in the service
+definition instead. `PATH` is derived from `-FfmpegDir`; other process-level
+variables can use `-ServiceEnv`:
 
 ```powershell
 .\deploy\windows\install.ps1 -Mode Service -WinswPath C:\tools\WinSW.exe `
   -WorkerId w1 -ServerUrl http://<tailnet-ip-b>:8188 -NatsUrl nats://<tailnet-ip-b>:4222 `
-  -ServiceEnv @{ HF_HOME = 'C:\Users\me\hf-cache\huggingface'; HF_HUB_OFFLINE = '1' }
+  -ServiceEnv @{ CUDA_VISIBLE_DEVICES = '0' }
 ```
 
 `-ServiceEnv` adds `<env>` entries to the WinSW XML. It refuses names that look
@@ -183,11 +201,16 @@ tree and deletes the registration before installing the new one:
   -WorkerId w1 -ServerUrl http://<tailnet-ip-b>:8188 -NatsUrl nats://<tailnet-ip-b>:4222
 ```
 
-Desktop reinstall does not stop a running Worker/Tray/Gate. Stop the Tray
-processes (or use Tray → Stop Worker and Quit UI) before re-running the
-installer, then start the new shortcuts. `-ReuseRuntime` keeps the venv but
-force-reinstalls the bundle's `stt-hub` wheel into it, so the code and the
-runtime stay in sync.
+Desktop reinstall also requires `-Force` when a previous install exists. The
+installer stops the old Gate, Tray and Worker processes, removes stale
+shortcuts for every install shape, and then writes the new shortcuts.
+`-ReuseRuntime` keeps the venv but force-reinstalls the bundle's `stt-hub`
+wheel into it, so the code and the runtime stay in sync.
+
+Switching between Desktop and Service is a supported lifecycle operation, not
+a manual cleanup: pass `-Force` and the installer removes the old service or
+the old Desktop shortcuts before registering the new shape. Desktop mode still
+starts at user logon, not before login.
 
 ## Uninstall
 
@@ -195,10 +218,23 @@ runtime stay in sync.
 .\deploy\windows\uninstall.ps1
 ```
 
-The default removes the service or Startup shortcuts, `worker.env`, the
-launcher and the venv. It keeps `data`, state and logs. `-Purge` removes the
-whole install directory. Model caches outside the install directory are never
-deleted.
+The default stops the service and any Desktop Gate/Tray/Worker processes,
+removes every stt-hub shortcut (`stt-hub Worker.lnk`, `stt-hub Tray.lnk`,
+`stt-hub Gate.lnk` and the desktop `stt-hub Tray.lnk`), and deletes
+`worker.env`, the launcher, the venv and the WinSW directory. It also deletes
+the Worker discovery/state files (`<worker>.json`, `.lock`, `.asleep`,
+`.gate.json`, `.paused` and `worker-heartbeat.json`) so a later install starts
+clean. The Worker ID is read from `worker.env` unless `-WorkerId` is passed, so
+a non-default ID is cleaned correctly. It keeps `data` and `logs`. `-Purge`
+removes the whole install directory. Model caches outside the install
+directory are never deleted.
+The default `-CacheDir` is `%LOCALAPPDATA%\stt-hub\models`, inside the default
+install directory, so `-Purge` also removes that cache; default uninstall does
+not.
+
+`-DryRun` prints the steps without changing anything. `-NoStop` skips the
+graceful Agent stop but still removes the service, processes, shortcuts and
+files.
 
 ## Not yet covered
 

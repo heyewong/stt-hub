@@ -42,17 +42,26 @@
 Tray 属于同一个用户，不需要挑战 Windows 服务账户与 pipe ACL。`Service` 模式
 保留给无头 Worker，但明确不创建 Tray；服务账户 + Tray 必须另立契约并实测。
 
-安装器建议拆成四个可回滚步骤：
+安装器建议拆成五个可回滚步骤：
 
 1. `preflight`：Windows x64、NVIDIA 驱动、磁盘空间、ffmpeg、服务名/现有安装冲突；
 2. `runtime`：固定 Python 3.11，创建 `%LOCALAPPDATA%\stt-hub\venv`，优先安装
    `deploy/worker/requirements-whisperx-win311-lock.txt`（`--no-deps`），并允许
    `-Wheelhouse` 预装本地 torch wheel；
-3. `desktop`：在用户 Startup 放 Worker 与 Tray 两个快捷方式；
+3. `desktop`：在用户 Startup 放 Tray，以及 Worker 或 Gate 快捷方式；
 4. `service`（可选）：写 WinSW XML（服务名、工作目录、日志滚动、失败重启），
    注册并启动，仅用于无头部署；
 5. `tray`：Tray 通过命名管道连 Agent，
    `Quit UI` 不停止服务。
+
+Desktop 形态的快捷方式约定：
+
+- Startup 固定写 `stt-hub Tray.lnk`；
+- `-IdleExitSeconds = 0` 时写 `stt-hub Worker.lnk`，否则写
+  `stt-hub Gate.lnk`，由 gate 按需拉起 Worker；
+- 桌面写 `stt-hub Tray.lnk`，供 Quit UI 后重新打开；`-NoDesktopShortcut`
+  可关闭；
+- 安装/重装前先清掉上述全部旧快捷方式，避免 Worker/Gate/Tray 跨形态残留。
 
 Desktop launcher 把输出追加到 `logs\worker.log`，超过 10 MB 轮转为
 `logs\worker.1.log`；Service 模式的 stdout 交给 WinSW 的 rolling log。
@@ -65,9 +74,33 @@ Desktop launcher 把输出追加到 `logs\worker.log`，超过 10 MB 轮转为
 
 卸载：
 
-- 默认停止 Agent/服务，删除 `worker.env`、launcher、venv、WinSW 与快捷方式；
-- 保留 `%LOCALAPPDATA%\stt-hub\data`、state、模型缓存和日志，除非用户显式 `-Purge`；
+- 默认停止 Agent/服务，删除 `worker.env`、launcher、venv、WinSW 与全部
+  stt-hub 快捷方式（含 Startup Gate 与桌面 Tray）；
+- 默认删除 Worker discovery/state 文件（`<worker>.json`、`.lock`、`.asleep`、
+  `.gate.json`、`.paused`、`worker-heartbeat.json`），保证下次安装从干净状态开始；
+  Worker ID 默认从 `worker.env` 读取，显式传 `-WorkerId` 时以参数为准；
+- 默认保留 `%LOCALAPPDATA%\stt-hub\data`、`logs` 和未列入删除清单的文件
+  （包括默认的 `models` 缓存）；`-Purge` 删除整个安装目录，因此默认缓存也会被删；
+- 安装目录外的模型缓存任何卸载路径都不删除；
 - 不删除 NAS 数据、不撤销凭据。
+
+## 生命周期矩阵
+
+| 场景 | 命令 | 行为 |
+| --- | --- | --- |
+| 首次安装 Desktop | `install.ps1 -WorkerId ... -ServerUrl ... -NatsUrl ...` | 建 venv/env/launcher，写 Tray + Worker/Gate + 桌面 Tray |
+| 首次安装 Service | 追加 `-Mode Service -WinswPath <WinSW.exe>` | 注册并启动 WinSW 服务，不写 Tray |
+| 升级 Desktop | `-ReuseRuntime -Force` | 停旧 Gate/Tray/Worker，清全部旧快捷方式，重装 wheel 并重建快捷方式 |
+| 升级 Service | `-ReuseRuntime -Force` | 停旧服务（45s 超时后终止进程树），重写 XML 并重启 |
+| Desktop → Service | `-Mode Service -Force` | 删除旧 Desktop 快捷方式，注册服务 |
+| Service → Desktop | `-Force` | 删除旧服务，写 Desktop 快捷方式 |
+| 默认卸载 | `uninstall.ps1` | 停进程/服务，删快捷方式、运行时、凭据与 state（Worker ID 从 `worker.env` 读取）；保留 data/logs |
+| 彻底卸载 | `uninstall.ps1 -Purge` | 在上面的基础上删除整个安装目录 |
+
+默认 `-CacheDir` 是 `%LOCALAPPDATA%\stt-hub\models`，位于默认安装目录内，
+所以 `-Purge` 会连同模型缓存一起删除；默认卸载只删运行时、凭据和 state，
+不会删 `models`。安装目录外的缓存任何路径都不删。`-DryRun` 只打印步骤；
+`-NoStop` 跳过优雅停止，但仍清理服务、进程、快捷方式和文件。
 
 ## 真实 gate（未完成）
 
@@ -88,6 +121,12 @@ Desktop launcher 把输出追加到 `logs\worker.log`，超过 10 MB 轮转为
 - 默认卸载与 `-Purge` 均通过，生产 `stt-hub-worker` 服务在测试前后保持
   `Running`；
 - 修复了 Windows `os.fchmod` 缺失、卸载器 `-and` 优先级和 lock 解析冲突。
+- 2026-12-05 生命周期收口：安装器写入 `HF_HOME`/`HF_HUB_OFFLINE`/
+  `TRANSFORMERS_OFFLINE`，`-AllowModelDownload` 切换下载模式；重装 `-Force`
+  会停旧 Gate/Tray/Worker、清理全部旧快捷方式并支持 Desktop↔Service 切换；
+  卸载器删除全部四个快捷方式与 Worker state，保留 `data`/`logs`；安装目录
+  不存在时仍能清理快捷方式、服务与 state。<dev-pc> 隔离测试全部通过，证据见
+  `docs/evidence/program/20261205-windows-lifecycle-cleanup.md`。
 
 仍未完成：真正干净机安装、生成安装的 Tray 图标点击与重启自启、Service
 模式/WinSW 真实注册升级、代码签名、完全离线包。
@@ -98,7 +137,7 @@ Desktop launcher 把输出追加到 `logs\worker.log`，超过 10 MB 轮转为
 
 - `scripts/build_windows_bundle.py` 构建
   `dist/stt-hub-worker-<version>.zip`；
-- 包内只放 `install.ps1`、`uninstall.ps1`、WinSW 模板、`stt-hub` wheel、
+- 包内只放 `install.ps1`、`uninstall.ps1`、`lifecycle.ps1`、WinSW 模板、`stt-hub` wheel、
   pinned `requirements-whisperx.txt`、Python 3.11 lock、`bundle.json`、
   `VERSION`、`LICENSE`、`README.md` 与 `SHA256SUMS`；
 - 安装器优先使用 `payload\*.whl`、lock 与 `payload\requirements-whisperx.txt`，

@@ -116,6 +116,11 @@ CLIProxyAPI 没有批量音频转录路由，只有 `/v1/audio/speech` 与 realt
   通过（含高 DPI 菜单清晰度与 Pause/Resume/Stop/Quit UI 点击审计）。图标颜色按
   idle=绿、working=蓝、loading=橙、paused=灰、asleep=浅灰、stop_requested=红；
   Desktop 模式会同时创建 Startup 与桌面 `stt-hub Tray` 快捷方式，Quit UI 后可双击重开。
+- Windows 生命周期已收口：安装器默认离线使用本地模型缓存（`-AllowModelDownload`
+  显式切换下载），`-Force` 重装会停旧进程并清理旧形态快捷方式/服务，支持
+  Desktop↔Service 切换；卸载默认删除全部 stt-hub 快捷方式、凭据、运行时与 state，
+  保留 `data`/`logs`，`-Purge` 才删除安装目录，安装目录外的模型缓存始终保留。
+  默认缓存位于安装目录内，因此 `-Purge` 会一并删除默认模型缓存。
 
 ## 快速开始
 
@@ -128,6 +133,7 @@ CLIProxyAPI 没有批量音频转录路由，只有 `/v1/audio/speech` 与 realt
   （隔离结构已验证，**真实干净机 gate 仍 pending**）
 - Windows 分发包构建：`python scripts/build_windows_bundle.py`，输出
   `dist/stt-hub-worker-<version>.zip`（部署 bundle，不是离线 exe）
+- Windows 卸载：`.\uninstall.ps1`（默认保留数据与日志）；`-Purge` 彻底删除安装目录
 - 运维与回滚边界：[operations](docs/operations.md)
 
 最小请求：

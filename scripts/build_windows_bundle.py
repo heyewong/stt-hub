@@ -117,6 +117,7 @@ def build_bundle(version: str, out_dir: Path, wheel: Path, *, make_zip: bool = T
     copy_pairs = {
         ROOT / "deploy" / "windows" / "install.ps1": bundle / "install.ps1",
         ROOT / "deploy" / "windows" / "uninstall.ps1": bundle / "uninstall.ps1",
+        ROOT / "deploy" / "windows" / "lifecycle.ps1": bundle / "lifecycle.ps1",
         ROOT / "deploy" / "windows" / "stt-hub-worker.xml.template": bundle
         / "stt-hub-worker.xml.template",
         ROOT / "deploy" / "windows" / "INSTALL-BUNDLE.md": bundle / "README.md",

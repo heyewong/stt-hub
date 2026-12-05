@@ -31,6 +31,7 @@ def test_bundle_contains_only_distribution_inputs(tmp_path: Path) -> None:
     bundle = tmp_path / "dist" / f"stt-hub-worker-{version}"
     assert (bundle / "install.ps1").is_file()
     assert (bundle / "uninstall.ps1").is_file()
+    assert (bundle / "lifecycle.ps1").is_file()
     assert (bundle / "payload" / wheel.name).is_file()
     assert (bundle / "payload" / "requirements-whisperx.txt").is_file()
     assert (bundle / "payload" / "requirements-whisperx-win311-lock.txt").is_file()
@@ -49,6 +50,7 @@ def test_bundle_contains_only_distribution_inputs(tmp_path: Path) -> None:
     with zipfile.ZipFile(artifact) as archive:
         names = set(archive.namelist())
     assert f"{bundle.name}/install.ps1" in names
+    assert f"{bundle.name}/lifecycle.ps1" in names
     assert f"{bundle.name}/payload/{wheel.name}" in names
 
 

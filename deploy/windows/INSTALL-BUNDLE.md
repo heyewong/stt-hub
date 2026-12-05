@@ -3,8 +3,9 @@
 Status: draft. The clean-machine gate is still pending.
 
 This bundle contains the Windows installer, the `stt-hub` wheel, the pinned
-Worker dependency list, the Python 3.11 full lock and checksums. It does not
-contain a Python runtime, model weights, credentials, databases or logs.
+Worker dependency list, the Python 3.11 full lock, the shared `lifecycle.ps1`
+helpers and checksums. It does not contain a Python runtime, model weights,
+credentials, databases or logs.
 
 ## Prerequisites
 
@@ -38,12 +39,18 @@ The installer prompts for the Worker token. Desktop mode creates:
 - `%LOCALAPPDATA%\stt-hub\venv`;
 - `%LOCALAPPDATA%\stt-hub\worker.env` (ACL: current user only);
 - `%LOCALAPPDATA%\stt-hub\run-worker.cmd`;
-- Startup shortcuts for the Worker and Tray, plus a desktop Tray shortcut
-  (Quit UI can be undone by double-clicking it).
+- Startup shortcuts for the Tray and the Worker (or the Gate when
+  `-IdleExitSeconds > 0`), plus a desktop Tray shortcut (Quit UI can be undone
+  by double-clicking it). Pass `-NoDesktopShortcut` to skip the desktop one.
 
 Desktop mode starts at user logon, not before login. The Tray connects to the
 same user's Agent named pipe. A `LocalSystem` service cannot be paired with the
 interactive Tray without an explicit pipe ACL contract.
+
+The default is offline model use. The installer writes `HF_HOME`,
+`HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` into the launcher (Desktop) and
+the WinSW `<env>` block (Service). `-AllowModelDownload` switches them to
+download mode; `-CacheDir` selects an existing cache.
 
 The Tray icon is coloured by lifecycle state (idle green, working blue,
 loading orange, paused grey, asleep light grey, stop requested red). Right-click
@@ -75,10 +82,35 @@ It does not create a Tray shortcut.
 .\uninstall.ps1
 ```
 
-Default uninstall removes the service or Startup shortcuts, `worker.env`, the
-launcher and the venv. It keeps `data`, state and logs. `-Purge` removes the
-whole install directory. Model caches outside the install directory are never
-deleted.
+Default uninstall stops the service and any Desktop Gate/Tray/Worker
+processes, removes all four shortcut names (`stt-hub Worker.lnk`,
+`stt-hub Tray.lnk`, `stt-hub Gate.lnk`, desktop `stt-hub Tray.lnk`), and
+deletes `worker.env`, the launcher, the venv and `winsw`. It also deletes the
+Worker discovery/state files so a later install starts clean. The Worker ID is
+read from `worker.env` unless `-WorkerId` is passed. It keeps `data` and
+`logs`. `-Purge` removes the whole install directory. Model caches outside
+the install directory are never deleted. The default `-CacheDir` is
+`%LOCALAPPDATA%\stt-hub\models`, inside the default install directory, so
+`-Purge` also removes that cache; default uninstall does not.
+
+Re-running the installer over an existing install requires `-Force`; the
+installer stops the old processes and removes the old Desktop or Service
+shape before writing the new one. `-ReuseRuntime` keeps the venv.
+
+## Second machine checklist
+
+1. Copy `stt-hub-worker-0.1.0a1.zip` to the new Windows machine and extract it.
+2. Confirm Python 3.11 x64, the NVIDIA driver, `ffmpeg.exe`, and at least 20 GB
+   free. The installer does not install Python, ffmpeg or the driver.
+3. For a machine with no model cache, add `-AllowModelDownload` to the install
+   command. Without it the Worker runs offline and will fail model load until
+   `%LOCALAPPDATA%\stt-hub\models` is populated.
+4. Run `.\install.ps1 -WorkerId <id> -ServerUrl <url> -NatsUrl <url>`.
+5. Verify: the Tray icon appears at next logon, its colour follows the Worker
+   state, and `w1.gate.json` shows `waiting` while the Worker is asleep (idle
+   exit enabled) or the Worker loads when a Job is submitted.
+6. To remove: `.\uninstall.ps1`. Add `-Purge` only when the install directory
+   itself should be deleted.
 
 ## Not yet covered
 
