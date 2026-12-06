@@ -42,6 +42,8 @@ class _FakeIcon:
         self.menu = menu
         self.ran = False
         self.stopped = False
+        self.visible = False
+        self.notifications: list[tuple[str, str]] = []
         _FakeIcon.instances.append(self)
 
     def run(self, setup: Callable[..., Any] | None = None) -> None:
@@ -49,6 +51,9 @@ class _FakeIcon:
 
     def stop(self) -> None:
         self.stopped = True
+
+    def notify(self, message: str, title: str) -> None:
+        self.notifications.append((message, title))
 
 
 def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -149,6 +154,28 @@ def test_a_second_tray_exits_before_importing_the_ui(
     assert tray.tray_show_request_path(state_file).exists()
     assert tray.consume_tray_show_request(state_file) is True
     assert tray.tray_show_request_path(state_file).exists() is False
+
+
+def test_the_custom_setup_makes_the_icon_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A custom setup callback must show the icon itself.
+
+    pystray only auto-shows when it installs its own setup; without this the
+    process runs forever with no icon and every notify() is a silent no-op.
+    """
+    monkeypatch.setattr(
+        tray,
+        "_request",
+        lambda *_args: {"ok": True, "status": {"lifecycle_state": "idle"}},
+    )
+    _install_fakes(monkeypatch)
+    icon = _FakeIcon("stt-hub-worker", object(), "stt-hub Worker", _FakeMenu())
+
+    tray._show_icon(icon, "state.json")
+
+    assert icon.visible is True
+    assert icon.title == "stt-hub Worker: idle"
 
 
 def test_quit_ui_stops_the_icon_without_stopping_the_agent(
