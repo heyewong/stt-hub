@@ -342,6 +342,8 @@ Worker 变得能接。
 | 5 | worker 心跳 | ≤ 30 秒 |
 | 6 | `docker logs stt-hub-rs` | 有 advisory 订阅行，无 `发布失败` |
 | 7 | `/metrics` | `dispatcher_submitted` 随任务增长 |
+| 8 | `conformance/lane_probe.py` | GPU/CPU subject、lane、job 均匹配，4/4 PASS |
+| 9 | 两个真实 Worker 进程（synthetic 可选） | 各自 `begin` 200、ACK、任务 completed |
 
 ---
 
