@@ -1,6 +1,6 @@
 # Rust Server 转正与多 Worker 第一档
 
-状态：candidate（`1738992`，2026-12-07）；真机并行实验室验证 PASS，独立复审与
+状态：candidate（`891cd38`，2026-12-07）；真机并行实验室验证 PASS，独立复审与
 NAS 切流 pending。候选证据见
 [`20261207-rust-promotion-worker-lanes.md`](../evidence/program/20261207-rust-promotion-worker-lanes.md)。
 
