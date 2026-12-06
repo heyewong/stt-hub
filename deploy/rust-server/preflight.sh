@@ -56,6 +56,14 @@ if [[ -f "$ENV_FILE" ]]; then
   if grep -q '^STT_RUST_WORKERS=' "$ENV_FILE" && ! grep -q '^STT_RUST_WORKERS={"' "$ENV_FILE"; then
     warn "STT_RUST_WORKERS 不是 JSON 形式；token 若含逗号/冒号会解析失败"
   fi
+  grant_file=$(grep '^STT_RUST_GRANT_KEY_FILE=' "$ENV_FILE" | head -1 | cut -d= -f2- || true)
+  if [[ -n "${grant_file:-}" ]]; then
+    if [[ -f "$grant_file" ]]; then
+      ok "grant key 文件存在"
+    else
+      bad "STT_RUST_GRANT_KEY_FILE 指向的文件不存在: $grant_file"
+    fi
+  fi
 fi
 
 if "$DOCKER" inspect "$NAME" >/dev/null 2>&1; then
