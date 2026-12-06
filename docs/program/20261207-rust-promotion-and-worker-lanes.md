@@ -1,6 +1,6 @@
 # Rust Server 转正与多 Worker 第一档
 
-状态：candidate（`1e83707`，2026-12-07）；真机并行实验室验证 PASS，独立复审与
+状态：candidate（`1738992`，2026-12-07）；真机并行实验室验证 PASS，独立复审与
 NAS 切流 pending。候选证据见
 [`20261207-rust-promotion-worker-lanes.md`](../evidence/program/20261207-rust-promotion-worker-lanes.md)。
 
@@ -40,7 +40,7 @@ NAS 切流 pending。候选证据见
 
 ### 构建与单元测试
 
-- `cargo fmt`、`cargo test`：14 passed。
+- `cargo fmt`、`cargo test`：19 passed。
 - `cargo build --release`：通过。
 - `docker build --platform linux/amd64`：通过；镜像 smoke `/healthz` 返回
   `{"status":"ok"}`。
@@ -52,6 +52,8 @@ NAS 切流 pending。候选证据见
   1 个环境失败为 `from-object` 未配置对象存储（503），不是行为回归。
 - 新增 `conformance/cases/087-speech.json`：7/7 PASS。
 - `conformance/internal_sim.py`：44/44 PASS（多身份 `sim-worker` + `mac-cpu`）。
+- `conformance/lane_probe.py`（真实 NATS）：GPU/CPU 各取到正确 subject 与 `lane`，
+  ack 后另一条 lane 无串消息，4/4 PASS。
 
 ### 真机并行（2026-12-07，隔离 LAN 实验）
 
