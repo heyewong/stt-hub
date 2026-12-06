@@ -74,6 +74,14 @@ STT_RUST_SIMULATED_WORKER=1                          # 仅测试用（无 GPU �
 
 ### 1.4 启动与切流
 
+先做只读前置检查（不会改容器、不会打印 token）：
+
+```bash
+sudo bash deploy/rust-server/preflight.sh
+```
+
+确认没有 `FAIL` 后再切流：
+
 ```bash
 CONFIRM_CUTOVER=1 sudo bash deploy/rust-server/deploy.sh
 ```
