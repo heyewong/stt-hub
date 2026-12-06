@@ -1083,8 +1083,23 @@ fn new_job(
 /// 旧的单 token 配置仍然有效：`STT_RUST_WORKER_TOKEN` 会绑定到
 /// `STT_RUST_WORKER_ID`（缺省 `w1`），这样已有 4070 的 `server.env` 不需要改。
 fn parse_worker_tokens() -> HashMap<String, String> {
+    let grouped = std::env::var("STT_RUST_WORKERS").ok();
+    let legacy_token = std::env::var("STT_RUST_WORKER_TOKEN").ok();
+    let legacy_id = std::env::var("STT_RUST_WORKER_ID").ok();
+    parse_worker_tokens_from(
+        grouped.as_deref(),
+        legacy_token.as_deref(),
+        legacy_id.as_deref(),
+    )
+}
+
+fn parse_worker_tokens_from(
+    grouped: Option<&str>,
+    legacy_token: Option<&str>,
+    legacy_id: Option<&str>,
+) -> HashMap<String, String> {
     let mut tokens = HashMap::new();
-    if let Ok(raw) = std::env::var("STT_RUST_WORKERS") {
+    if let Some(raw) = grouped {
         let raw = raw.trim();
         if raw.starts_with('{') {
             if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(raw) {
@@ -1104,10 +1119,10 @@ fn parse_worker_tokens() -> HashMap<String, String> {
             }
         }
     }
-    if let Ok(token) = std::env::var("STT_RUST_WORKER_TOKEN") {
+    if let Some(token) = legacy_token {
         if !token.is_empty() {
-            let id = std::env::var("STT_RUST_WORKER_ID").unwrap_or_else(|_| "w1".to_string());
-            tokens.insert(id, token);
+            let id = legacy_id.filter(|id| !id.is_empty()).unwrap_or("w1");
+            tokens.insert(id.to_string(), token.to_string());
         }
     }
     tokens
@@ -2052,5 +2067,37 @@ mod tests {
         options = parse_options(&form(&[("lane", "cpu")]).fields).unwrap();
         let cpu = fingerprint(sha, &options, &[]);
         assert_ne!(gpu, cpu);
+    }
+
+    #[test]
+    fn worker_tokens_accept_json_with_punctuation_in_tokens() {
+        let tokens =
+            parse_worker_tokens_from(Some(r#"{"w1":"a,b:c","mac-cpu":"second"}"#), None, None);
+        assert_eq!(tokens.get("w1").unwrap(), "a,b:c");
+        assert_eq!(tokens.get("mac-cpu").unwrap(), "second");
+    }
+
+    #[test]
+    fn worker_tokens_accept_simple_pairs() {
+        let tokens = parse_worker_tokens_from(Some("w1:first,mac-cpu:second"), None, None);
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens.get("w1").unwrap(), "first");
+        assert_eq!(tokens.get("mac-cpu").unwrap(), "second");
+    }
+
+    #[test]
+    fn worker_tokens_keep_legacy_single_token_compatible() {
+        let tokens = parse_worker_tokens_from(None, Some("legacy"), None);
+        assert_eq!(tokens.get("w1").unwrap(), "legacy");
+
+        let tokens = parse_worker_tokens_from(None, Some("legacy"), Some("4070"));
+        assert_eq!(tokens.get("4070").unwrap(), "legacy");
+    }
+
+    #[test]
+    fn worker_tokens_ignore_malformed_grouped_value_but_keep_legacy() {
+        let tokens = parse_worker_tokens_from(Some("{not-json"), Some("legacy"), None);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens.get("w1").unwrap(), "legacy");
     }
 }

@@ -21,6 +21,26 @@ python runner.py --only idempotency              # 只跑匹配的
 `runner.py` 零依赖（只用标准库），任何语言照着 `cases/*.json` 写个等价运行器即可；
 它不 import 被测实现，也不假设实现是 Python。
 
+### 真实 broker lane 探针
+
+HTTP 套件看不到 JetStream 的路由。`lane_probe.py` 用真实 NATS 建两条任务，分别从
+GPU/CPU consumer 拉取，验证 subject、`lane` 字段与 `job_id` 都对得上，并确认
+ack 后另一条 lane 没有串消息：
+
+```bash
+nats-server -js -p 14222 -sd /tmp/nats-lane
+STT_RUST_NATS_URL=nats://127.0.0.1:14222 STT_RUST_STORE=sqlite \
+  STT_RUST_DB=/tmp/lane/jobs.db STT_RUST_STORAGE=/tmp/lane/storage \
+  ./rust-server/target/debug/stt-hub-server
+
+.venv/bin/python conformance/lane_probe.py \
+  --nats-url nats://127.0.0.1:14222 \
+  --base-url http://127.0.0.1:8288 \
+  --client-token-file /tmp/stt-token.txt
+```
+
+它需要项目 venv 里的 `nats-py`（与 Worker 同一客户端库），不是零依赖套件的一部分。
+
 ## 当前状态：v0.1 垂直切片
 
 | 维度 | 数量 | 说明 |

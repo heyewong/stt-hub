@@ -154,14 +154,7 @@ async fn run_once(
             // lane 是命令的路由提示，不是执行能力：worker 仍然只按
             // required_capabilities 判断能不能接。没有 lane 的旧命令走 GPU/默认 lane，
             // 这样升级前积压的 outbox 行不需要迁移。
-            let lane = serde_json::from_str::<serde_json::Value>(&row.payload_json)
-                .ok()
-                .and_then(|v| v.get("lane").and_then(|l| l.as_str()).map(str::to_string));
-            let subject = if lane.as_deref() == Some("cpu") {
-                cfg.cpu_subject.clone()
-            } else {
-                cfg.subject.clone()
-            };
+            let subject = subject_for_payload(cfg, &row.payload_json).to_string();
             let publish = js
                 .publish_with_headers(
                     subject,
@@ -201,6 +194,24 @@ async fn run_once(
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// lane 是命令的路由提示，不是执行能力。缺失或未知值走默认 GPU lane。
+fn subject_for_payload<'a>(cfg: &'a NatsConfig, payload_json: &str) -> &'a str {
+    let is_cpu = serde_json::from_str::<serde_json::Value>(payload_json)
+        .ok()
+        .and_then(|v| {
+            v.get("lane")
+                .and_then(|lane| lane.as_str())
+                .map(str::to_string)
+        })
+        .as_deref()
+        == Some("cpu");
+    if is_cpu {
+        &cfg.cpu_subject
+    } else {
+        &cfg.subject
     }
 }
 
@@ -442,4 +453,39 @@ mod anyhow_like {
     }
 
     pub type Result<T> = std::result::Result<T, Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> NatsConfig {
+        NatsConfig {
+            url: "nats://127.0.0.1:4222".into(),
+            stream: DEFAULT_STREAM.into(),
+            consumer: DEFAULT_CONSUMER.into(),
+            subject: DEFAULT_SUBJECT.into(),
+            cpu_consumer: DEFAULT_CPU_CONSUMER.into(),
+            cpu_subject: DEFAULT_CPU_SUBJECT.into(),
+        }
+    }
+
+    #[test]
+    fn payload_lane_selects_the_cpu_subject_only_when_explicit() {
+        let cfg = config();
+        assert_eq!(
+            subject_for_payload(&cfg, r#"{"lane":"cpu"}"#),
+            DEFAULT_CPU_SUBJECT
+        );
+        assert_eq!(
+            subject_for_payload(&cfg, r#"{"lane":"gpu"}"#),
+            DEFAULT_SUBJECT
+        );
+        assert_eq!(subject_for_payload(&cfg, r#"{}"#), DEFAULT_SUBJECT);
+        assert_eq!(subject_for_payload(&cfg, "not-json"), DEFAULT_SUBJECT);
+        assert_eq!(
+            subject_for_payload(&cfg, r#"{"lane":"future"}"#),
+            DEFAULT_SUBJECT
+        );
+    }
 }

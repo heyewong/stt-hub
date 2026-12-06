@@ -102,7 +102,6 @@ CREATE TABLE IF NOT EXISTS worker_observations (
 #[derive(Debug, Clone)]
 pub struct OutboxRow {
     pub id: String,
-    pub job_id: String,
     pub command_id: String,
     pub payload_json: String,
     pub attempts: i64,
@@ -314,7 +313,7 @@ impl ExecutionStore {
         };
         let rows: Vec<OutboxRow> = {
             let mut stmt = match tx.prepare(
-                "SELECT id, job_id, command_id, payload_json, attempts
+                "SELECT id, command_id, payload_json, attempts
                  FROM outbox
                  WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
                  ORDER BY created_at LIMIT ?2",
@@ -325,10 +324,9 @@ impl ExecutionStore {
             let mapped = stmt.query_map(params![now_epoch, limit as i64], |row| {
                 Ok(OutboxRow {
                     id: row.get(0)?,
-                    job_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    command_id: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    payload_json: row.get(3)?,
-                    attempts: row.get(4)?,
+                    command_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    payload_json: row.get(2)?,
+                    attempts: row.get(3)?,
                 })
             });
             match mapped {
@@ -404,35 +402,6 @@ impl ExecutionStore {
             params![iso(older_than_epoch as i64)],
         )
         .unwrap_or(0)
-    }
-
-    /// 命令与任务是否已终态。终态优先：worker 拿到这类消息应当 ACK 而不是重投。
-    pub fn terminal_of(&self, command_id: &str) -> Option<(String, String)> {
-        let conn = self.lock();
-        let command_state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM execution_commands WHERE id = ?1",
-                params![command_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let command_state = command_state?;
-        let job_id: Option<String> = conn
-            .query_row(
-                "SELECT job_id FROM execution_commands WHERE id = ?1",
-                params![command_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let job_state = job_id
-            .as_deref()
-            .and_then(|id| job_status(&conn, id))
-            .unwrap_or_else(|| "unknown".to_string());
-        Some((command_state, job_state))
     }
 
     // ---------- attempt ----------

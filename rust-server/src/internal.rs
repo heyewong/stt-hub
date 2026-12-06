@@ -23,14 +23,10 @@ use sha2::{Digest, Sha256};
 use crate::execution::{AttemptOp, BeginAction, BeginRequest, CommitOutcome, FailOutcome};
 use crate::{hex32, AppState};
 
-pub const INTERNAL_BASE: &str = "/internal/v1";
-
 /// 体上限（规格 §1）。
 const INTERNAL_JSON_MAX_BYTES: usize = 65_536;
 const SMALL_JSON_MAX_BYTES: usize = 8_192;
 const MAX_RESULT_ARTIFACT_BYTES: usize = 8_388_608;
-/// 内联结果上限：超过就用 result-artifact 两段式上传。
-const MAX_INLINE_RESULT_BYTES: usize = 1_048_576;
 
 /// 错误体：`error` 对象 + 顶层平铺的额外字段。
 fn err(status: u16, code: &str, message: &str, extra: Value) -> Response {
@@ -682,9 +678,9 @@ pub async fn complete(
             json!({"attempt_id": attempt_id}),
         );
     };
-    let Some(job) = state.store.get(&job_id) else {
+    if state.store.get(&job_id).is_none() {
         return err(409, "stale_attempt", "job not found", json!({}));
-    };
+    }
 
     let (artifact_id, sha, size) = if has_result {
         // 内联结果：worker 把 canonical 文档直接放在 complete 里（短音频走这条路）。
