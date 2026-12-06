@@ -40,12 +40,22 @@ ENV_INTERVAL = "STT_HUB_WORKER_GATE_INTERVAL_SECONDS"
 ENV_COOLDOWN = "STT_HUB_WORKER_GATE_LAUNCH_COOLDOWN_SECONDS"
 ENV_LAUNCHER = "STT_HUB_WORKER_LAUNCHER"
 ENV_WAKE_COMMAND = "STT_HUB_WORKER_WAKE_COMMAND"
+ENV_HEARTBEAT = "STT_HUB_WORKER_HEARTBEAT"
+ENV_STARTUP_TIMEOUT = "STT_HUB_WORKER_STARTUP_TIMEOUT_SECONDS"
 
 DEFAULT_INTERVAL_SECONDS = 5.0
 DEFAULT_COOLDOWN_SECONDS = 60.0
+DEFAULT_STARTUP_TIMEOUT_SECONDS = 180.0
 #: Upper bound for the loop-error backoff; a dead broker or a locked state file
 #: must not turn the gate into a five-second spin.
 MAX_RETRY_SECONDS = 60.0
+
+#: The Worker writes these phases before it is ready to take work. A heartbeat
+#: that stops moving in either phase means startup is stuck, not "busy working".
+STARTUP_PHASES = frozenset({"booting", "loading"})
+
+#: Do not repeatedly taskkill the same PID while Windows tears it down.
+WATCHDOG_RETRY_SECONDS = 30.0
 
 
 def _text(env: Mapping[str, str], name: str, default: str | None = None) -> str | None:
@@ -76,6 +86,8 @@ class GateConfig:
     wake_command: str | None
     interval_seconds: float = DEFAULT_INTERVAL_SECONDS
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS
+    heartbeat_path: str | None = None
+    startup_timeout_seconds: float = DEFAULT_STARTUP_TIMEOUT_SECONDS
 
     @classmethod
     def from_env(
@@ -113,6 +125,10 @@ class GateConfig:
                 else _positive_float(merged, ENV_INTERVAL, DEFAULT_INTERVAL_SECONDS)
             ),
             cooldown_seconds=_positive_float(merged, ENV_COOLDOWN, DEFAULT_COOLDOWN_SECONDS),
+            heartbeat_path=_text(merged, ENV_HEARTBEAT),
+            startup_timeout_seconds=_positive_float(
+                merged, ENV_STARTUP_TIMEOUT, DEFAULT_STARTUP_TIMEOUT_SECONDS
+            ),
         )
 
     @property
@@ -141,6 +157,9 @@ class WakeGate:
     def __init__(self, config: GateConfig) -> None:
         self._config = config
         self._broker_down = False
+        self._watchdog_attempt_pid: int | None = None
+        self._watchdog_last_attempt_at = 0.0
+        self._watchdog_kill_count = 0
         self._transport = NatsTaskTransport(
             JetStreamConfig(
                 url=config.nats_url,
@@ -153,22 +172,24 @@ class WakeGate:
     async def close(self) -> None:
         await self._transport.close()
 
-    def _write_state(self, state: str, pending: int | None) -> None:
+    def _write_state(self, state: str, pending: int | None, **extra: Any) -> None:
         document = {
             "state": state,
             "pending": pending,
             "updated_at": round(time.time(), 3),
+            "watchdog_kills": self._watchdog_kill_count,
         }
+        document.update(extra)
         path = self._config.gate_state_path
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temporary, path)
 
-    def _write_state_safe(self, state: str, pending: int | None) -> None:
+    def _write_state_safe(self, state: str, pending: int | None, **extra: Any) -> None:
         """State is diagnostic; a locked or full state directory must not stop the gate."""
         try:
-            self._write_state(state, pending)
+            self._write_state(state, pending, **extra)
         except OSError as exc:
             logger.warning("gate.state_write_failed", extra={"error_class": type(exc).__name__})
 
@@ -206,6 +227,105 @@ class WakeGate:
             logger.info("gate.broker_recovered")
         self._broker_down = False
         return int(state.get("num_pending", 0) or 0)
+
+    def _lock_pid(self) -> int | None:
+        """The PID the Worker wrote into its lock file, if it is readable."""
+        sidecar = self._config.lock_path.with_name(self._config.lock_path.name + ".pid")
+        for candidate in (sidecar, self._config.lock_path):
+            try:
+                raw = candidate.read_text(encoding="ascii").strip()
+            except (OSError, UnicodeDecodeError):
+                # On Windows the locked bytes of the lock file itself are not
+                # readable; the sidecar is why this can still succeed.
+                continue
+            try:
+                pid = int(raw)
+            except ValueError:
+                continue
+            if pid > 0:
+                return pid
+        return None
+
+    def _read_heartbeat(self) -> dict[str, Any] | None:
+        raw_path = self._config.heartbeat_path
+        if not raw_path:
+            return None
+        try:
+            document = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return document if isinstance(document, dict) else None
+
+    def _startup_watchdog_reason(self, *, now: float | None = None) -> str | None:
+        """Return why startup is stuck, or ``None`` while it is healthy.
+
+        ``phase`` is what keeps the watchdog off a Worker that already reached
+        ``idle``/``working``/``error``: a long synchronous inference may block
+        the heartbeat for minutes, and that is not a startup hang. Heartbeats
+        written by older Workers without ``phase`` are treated as already
+        started for the same backward-compatibility reason.
+        """
+        if not self._config.heartbeat_path:
+            return None
+        pid = self._lock_pid()
+        if pid is None:
+            return None
+        current = time.time() if now is None else now
+        heartbeat = self._read_heartbeat()
+        if heartbeat is not None:
+            try:
+                heartbeat_pid = int(heartbeat.get("pid") or 0)
+                heartbeat_at = float(heartbeat.get("at") or 0)
+            except (TypeError, ValueError):
+                heartbeat_pid = 0
+                heartbeat_at = 0.0
+            phase = str(heartbeat.get("phase") or "")
+            age = current - heartbeat_at
+            if heartbeat_pid == pid and phase not in STARTUP_PHASES:
+                return None
+            if heartbeat_pid != pid and age <= self._config.startup_timeout_seconds:
+                # A second Worker (or a just-started one) wrote the file. Do not
+                # attribute its progress to the PID that owns the lock.
+                return None
+            if age > self._config.startup_timeout_seconds:
+                return "heartbeat_stale"
+            return None
+        try:
+            lock_age = current - self._config.lock_path.stat().st_mtime
+        except OSError:
+            return None
+        if lock_age > self._config.startup_timeout_seconds:
+            return "lock_stale"
+        return None
+
+    def _terminate_worker(self, pid: int) -> bool:
+        """Kill the startup-stuck Worker tree.
+
+        The lock's PID is the Python Worker, not the ``cmd.exe`` launcher (or
+        WinSW wrapper). ``/T`` also terminates its decoder children so a hung
+        process cannot keep the lock while the gate waits forever.
+        """
+        if os.name == "nt":
+            try:
+                completed = subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            # 128 is taskkill's "process not found": it is already gone.
+            return completed.returncode in (0, 128)
+        try:
+            os.kill(pid, signal.SIGKILL)
+            return True
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
 
     def _launch(self) -> None:
         command = self._config.wake_command
@@ -280,6 +400,44 @@ class WakeGate:
             return
         if self._worker_alive():
             self._unlink_safe(self._config.asleep_marker)
+            reason = self._startup_watchdog_reason()
+            if reason is not None:
+                pid = self._lock_pid()
+                if pid is not None:
+                    monotonic_now = time.monotonic()
+                    same_attempt = (
+                        pid == self._watchdog_attempt_pid
+                        and monotonic_now - self._watchdog_last_attempt_at
+                        < WATCHDOG_RETRY_SECONDS
+                    )
+                    if same_attempt:
+                        self._write_state_safe("stopping", None, worker_pid=pid, watchdog=reason)
+                        await self._sleep(self._config.interval_seconds, stop)
+                        return
+                    self._watchdog_attempt_pid = pid
+                    self._watchdog_last_attempt_at = monotonic_now
+                    if self._terminate_worker(pid):
+                        self._watchdog_kill_count += 1
+                        logger.warning(
+                            "gate.watchdog_killed",
+                            extra={
+                                "pid": pid,
+                                "reason": reason,
+                                "startup_timeout_seconds": self._config.startup_timeout_seconds,
+                            },
+                        )
+                        self._write_state_safe(
+                            "watchdog_killed", None, worker_pid=pid, watchdog=reason
+                        )
+                    else:
+                        logger.error("gate.watchdog_kill_failed", extra={"pid": pid})
+                        self._write_state_safe(
+                            "watchdog_failed", None, worker_pid=pid, watchdog=reason
+                        )
+                    await self._sleep(2.0, stop)
+                    return
+            else:
+                self._watchdog_attempt_pid = None
             self._write_state_safe("running", None)
             await self._sleep(self._config.interval_seconds, stop)
             return

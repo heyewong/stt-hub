@@ -163,6 +163,14 @@ The gate writes `logs\gate.log` and the state files `<worker>.gate.json`,
 `%LOCALAPPDATA%\stt-hub`. While the Worker is asleep, Tray Pause writes
 `<worker>.paused`; the gate will not wake until Resume removes it.
 
+The Worker now establishes its own `logs\worker.log` before importing the heavy
+stack and carries `booting`/`loading` in its heartbeat. If that heartbeat stops
+moving for `STT_HUB_WORKER_STARTUP_TIMEOUT_SECONDS` (default 180 s) while the
+Worker has not reached `idle`/`working`, the gate logs `watchdog_killed`,
+terminates the process tree and starts it again. `logs\worker-launcher.log`
+captures interpreter-level output (DLL/import failures, stderr) that occurs
+before Python logging exists.
+
 Service mode with `-IdleExitSeconds > 0` is refused in this release: a clean
 service stop has no process left to run the gate, and the separate gate service
 is not wired yet.
@@ -174,7 +182,7 @@ Service mode (headless, requires an elevated shell and a pinned `WinSW.exe`):
   -WorkerId w1 -ServerUrl http://<tailnet-ip-b>:8188 -NatsUrl nats://<tailnet-ip-b>:4222
 ```
 
-Service mode launches the venv `python.exe` directly (`-m stt_hub.worker.run`)
+Service mode launches the venv `python.exe` directly (`-m stt_hub.worker.boot`)
 instead of going through `cmd.exe`/`run-worker.cmd`. The Agent variables are
 written as WinSW `<env>` entries so `sc stop` terminates the Worker process
 itself; a `cmd.exe` wrapper leaves a grandchild process that WinSW can wait on
@@ -234,7 +242,8 @@ and any Desktop Gate/Tray/Worker processes, removes every stt-hub shortcut
 installs and the desktop `stt-hub Tray.lnk`), and deletes `worker.env`, the
 launcher, the venv and the WinSW directory. It also deletes the Worker
 discovery/state files (`<worker>.json`, `.lock`, `.asleep`, `.gate.json`,
-`.gate.lock`, `.paused`, `.tray.lock` and `worker-heartbeat.json`) so a later
+`.gate.lock`, `.paused`, `.tray.lock`, `worker-heartbeat.json` and the
+Worker `.lock.pid` sidecar) so a later
 install starts clean. The Worker ID is read from `worker.env` unless
 `-WorkerId` is passed, so a non-default ID is cleaned correctly. It keeps
 `data` and `logs`. `-Purge` removes the whole install directory. Model caches

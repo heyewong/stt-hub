@@ -27,8 +27,9 @@ def test_payload_shape_is_the_agent_contract() -> None:
         "pid": 4242,
         "unit": "stt-hub-worker.service",
         "seq": 7,
+        "phase": "idle",
     }
-    assert set(body) == {"at", "pid", "unit", "seq"}
+    assert set(body) == {"at", "pid", "unit", "seq", "phase"}
 
 
 def test_write_once_is_atomic_and_leaves_no_tmp(tmp_path: Path) -> None:
@@ -53,6 +54,15 @@ def test_seq_increases_monotonically_across_ticks(tmp_path: Path) -> None:
     writer = hb.HeartbeatWriter(tmp_path / "hb.json", interval=1.0)
     seqs = [writer.tick()["seq"] for _ in range(3)]
     assert seqs == [1, 2, 3]
+
+
+def test_writer_carries_the_startup_phase(tmp_path: Path) -> None:
+    writer = hb.HeartbeatWriter(tmp_path / "hb.json", interval=1.0)
+    assert writer.tick()["phase"] == "idle"
+    writer.set_phase("loading")
+    assert writer.tick()["phase"] == "loading"
+    writer.set_phase("idle")
+    assert writer.tick()["phase"] == "idle"
 
 
 def test_at_reflects_the_moment_of_the_write(tmp_path: Path) -> None:
@@ -162,6 +172,22 @@ def test_heartbeat_keys_are_valid_in_a_worker_env_file(tmp_path: Path) -> None:
     }
 
 
+def test_boot_and_startup_keys_are_valid_in_a_worker_env_file(tmp_path: Path) -> None:
+    from stt_hub import secrets
+
+    path = tmp_path / "worker.env"
+    path.write_text(
+        "STT_HUB_WORKER_LOG=C:\\Users\\me\\stt-hub\\logs\\worker.log\n"
+        "STT_HUB_WORKER_STARTUP_TIMEOUT_SECONDS=180\n",
+        encoding="utf-8",
+    )
+
+    assert secrets.read_env_file(path) == {
+        "STT_HUB_WORKER_LOG": r"C:\Users\me\stt-hub\logs\worker.log",
+        "STT_HUB_WORKER_STARTUP_TIMEOUT_SECONDS": "180",
+    }
+
+
 def test_config_refuses_a_non_positive_interval(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STT_HUB_WORKER_ID", "w1")
     monkeypatch.setenv("STT_HUB_WORKER_TOKEN", "t")
@@ -247,3 +273,30 @@ def test_run_starts_the_heartbeat_and_stops_it_before_the_harness(
     frozen = seen["stopped_at"]
     time.sleep(0.05)
     assert json.loads(heartbeat_path.read_text(encoding="utf-8"))["seq"] == frozen
+
+
+@pytest.mark.loopback
+def test_the_heartbeat_starts_in_loading_before_the_harness_is_ready(
+    tmp_path: Path, loopback: None
+) -> None:
+    """A model load must be observable while it happens, not only after it ends."""
+    import asyncio
+
+    from stt_hub.worker.run import _start_heartbeat
+
+    path = tmp_path / "hb.json"
+    writer = hb.HeartbeatWriter(path, interval=0.01)
+
+    async def scenario() -> tuple[str, str]:
+        stop = asyncio.Event()
+        task = _start_heartbeat(writer, stop)
+        loading = json.loads(path.read_text(encoding="utf-8"))["phase"]
+        writer.set_phase("idle")
+        writer.tick()
+        started = json.loads(path.read_text(encoding="utf-8"))["phase"]
+        stop.set()
+        if task is not None:
+            await task
+        return loading, started
+
+    assert asyncio.run(scenario()) == ("loading", "idle")

@@ -17,8 +17,14 @@ __all__ = ["SingleInstanceLock"]
 class SingleInstanceLock:
     """An OS-level exclusive lock on one file, released when the process ends."""
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(
+        self, path: str | os.PathLike[str], *, pid_path: str | os.PathLike[str] | None = None
+    ) -> None:
         self.path = Path(path)
+        # Windows byte-range locks make the locked bytes unreadable to other
+        # processes. A separate, atomically replaced PID file lets the wake gate
+        # identify the process without weakening the exclusive lock itself.
+        self.pid_path = Path(pid_path) if pid_path is not None else None
         self._handle: BinaryIO | None = None
         self._locked = False
 
@@ -53,6 +59,14 @@ class SingleInstanceLock:
             handle.flush()
         except OSError:
             pass
+        if self.pid_path is not None:
+            try:
+                self.pid_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self.pid_path.with_name(self.pid_path.name + ".tmp")
+                temporary.write_text(str(os.getpid()), encoding="ascii")
+                os.replace(temporary, self.pid_path)
+            except OSError:
+                pass
         return True
 
     def release(self) -> None:

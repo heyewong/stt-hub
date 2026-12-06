@@ -514,6 +514,8 @@ $envValues['STT_HUB_WORKER_GATE_INTERVAL_SECONDS'] = [string]$GateIntervalSecond
 $envValues['STT_HUB_WORKER_LAUNCHER'] = $launcher
 $envValues['STT_HUB_WORKER_HEARTBEAT'] = Join-Path (Join-Path $env:LOCALAPPDATA 'stt-hub') 'worker-heartbeat.json'
 $envValues['STT_HUB_WORKER_HEARTBEAT_INTERVAL_SECONDS'] = '10'
+$envValues['STT_HUB_WORKER_LOG'] = Join-Path $logDir 'worker.log'
+$envValues['STT_HUB_WORKER_STARTUP_TIMEOUT_SECONDS'] = '180'
 if ($hfTokenText) {
     $envValues['STT_HUB_WHISPERX_HF_TOKEN'] = $hfTokenText
 }
@@ -564,11 +566,11 @@ Invoke-InstallStep 'configuration' {
 }
 
 Invoke-InstallStep 'launcher' {
-    $runLine = "`"$venvPython`" -m stt_hub.worker.run"
+    $runLine = "`"$venvPython`" -m stt_hub.worker.boot"
     $rotationLine = ''
     if ($Mode -eq 'Desktop') {
-        $runLine = "$runLine >> `"%~dp0logs\worker.log`" 2>&1"
-        $rotationLine = 'if exist "%~dp0logs\worker.log" for %%I in ("%~dp0logs\worker.log") do if %%~zI GTR 10485760 move /y "%%~fI" "%~dp0logs\worker.1.log" >nul'
+        $runLine = "$runLine >> `"%~dp0logs\worker-launcher.log`" 2>&1"
+        $rotationLine = 'if exist "%~dp0logs\worker-launcher.log" for %%I in ("%~dp0logs\worker-launcher.log") do if %%~zI GTR 10485760 move /y "%%~fI" "%~dp0logs\worker-launcher.1.log" >nul'
     }
     $serviceEnvLines = New-Object System.Collections.Generic.List[string]
     foreach ($key in ($ServiceEnv.Keys | Sort-Object)) {
@@ -728,7 +730,7 @@ else {
         $xml = $xml.Replace('@@INSTALL_DIR@@', [Security.SecurityElement]::Escape($InstallDir))
         $xml = $xml.Replace('@@LOG_DIR@@', [Security.SecurityElement]::Escape($logDir))
         $xml = $xml.Replace('@@EXECUTABLE@@', [Security.SecurityElement]::Escape($venvPython))
-        $xml = $xml.Replace('@@ARGUMENTS@@', '-m stt_hub.worker.run')
+        $xml = $xml.Replace('@@ARGUMENTS@@', '-m stt_hub.worker.boot')
         $xml = $xml.Replace('@@SERVICE_ENV@@', (Format-EnvXml $serviceVars))
         [IO.File]::WriteAllText($serviceXml, $xml, ([Text.UTF8Encoding]::new($false)))
         Set-PrivateFileAcl $serviceXml -AllowSystem

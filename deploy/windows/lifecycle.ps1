@@ -104,7 +104,7 @@ function Get-SttHubProcessIds {
     if (-not $InstallDir) {
         return @()
     }
-    $modules = @('stt_hub.worker.gate', 'stt_hub.worker.tray', 'stt_hub.worker.run')
+    $modules = @('stt_hub.worker.boot', 'stt_hub.worker.gate', 'stt_hub.worker.tray', 'stt_hub.worker.run')
     $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
     $ids = New-Object 'System.Collections.Generic.HashSet[int]'
 

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import time
 from pathlib import Path
 
 import pytest
 
 from stt_hub.worker.gate import GateConfig, WakeGate
+from stt_hub.worker.heartbeat import write_once
 from stt_hub.worker.single_instance import SingleInstanceLock
 
 
@@ -38,6 +42,8 @@ def _config(tmp_path: Path, **overrides: object) -> GateConfig:
         "wake_command": None,
         "interval_seconds": 5.0,
         "cooldown_seconds": 60.0,
+        "heartbeat_path": None,
+        "startup_timeout_seconds": 180.0,
     }
     values.update(overrides)
     return GateConfig(**values)  # type: ignore[arg-type]
@@ -51,6 +57,8 @@ def test_gate_reads_only_the_non_secret_wake_inputs(tmp_path: Path) -> None:
         "STT_HUB_NATS_STREAM=STT_TASKS\n"
         "STT_HUB_NATS_CONSUMER=stt-worker\n"
         f"STT_HUB_WORKER_LAUNCHER={tmp_path / 'run-worker.cmd'}\n"
+        f"STT_HUB_WORKER_HEARTBEAT={tmp_path / 'worker-heartbeat.json'}\n"
+        "STT_HUB_WORKER_STARTUP_TIMEOUT_SECONDS=90\n"
         "STT_HUB_WORKER_GATE_INTERVAL_SECONDS=7\n",
         encoding="utf-8",
     )
@@ -61,6 +69,8 @@ def test_gate_reads_only_the_non_secret_wake_inputs(tmp_path: Path) -> None:
     assert config.consumer == "stt-worker"
     assert config.interval_seconds == 7.0
     assert config.launcher == str(tmp_path / "run-worker.cmd")
+    assert config.heartbeat_path == str(tmp_path / "worker-heartbeat.json")
+    assert config.startup_timeout_seconds == 90.0
     assert config.paused_marker.name == "w1.paused"
     assert config.asleep_marker.name == "w1.asleep"
 
@@ -162,3 +172,145 @@ def test_the_gate_has_its_own_single_instance_lock(tmp_path: Path) -> None:
         assert second.acquire() is False
     finally:
         first.release()
+
+
+def _hold_stale_lock(config: GateConfig) -> SingleInstanceLock:
+    lock = SingleInstanceLock(
+        config.lock_path,
+        pid_path=config.lock_path.with_name(config.lock_path.name + ".pid"),
+    )
+    assert lock.acquire() is True
+    old = time.time() - 3600
+    os.utime(config.lock_path, (old, old))
+    return lock
+
+
+def test_the_gate_reads_the_unlocked_pid_sidecar(tmp_path: Path) -> None:
+    """Windows hides the locked bytes of ``w1.lock`` from other processes."""
+    config = _config(tmp_path)
+    lock = _hold_stale_lock(config)
+    try:
+        assert WakeGate(config)._lock_pid() == os.getpid()
+    finally:
+        lock.release()
+
+
+def test_the_gate_kills_a_worker_stuck_before_its_first_heartbeat(tmp_path: Path) -> None:
+    config = _config(tmp_path, heartbeat_path=str(tmp_path / "hb.json"))
+    lock = _hold_stale_lock(config)
+    gate = WakeGate(config)
+    gate._transport = _FakeTransport(1)  # type: ignore[assignment]
+    killed: list[int] = []
+    gate._terminate_worker = lambda pid: killed.append(pid) or True  # type: ignore[method-assign]
+
+    async def stop_after_one_sleep(_seconds: float, stop: asyncio.Event) -> None:
+        stop.set()
+
+    gate._sleep = stop_after_one_sleep  # type: ignore[method-assign]
+    try:
+        asyncio.run(gate.run(asyncio.Event()))
+    finally:
+        lock.release()
+
+    assert killed == [os.getpid()]
+    state = json.loads(config.gate_state_path.read_text(encoding="utf-8"))
+    assert state["state"] == "watchdog_killed"
+    assert state["watchdog_kills"] == 1
+
+
+def test_a_fresh_loading_heartbeat_is_not_killed(tmp_path: Path) -> None:
+    heartbeat_path = tmp_path / "hb.json"
+    config = _config(tmp_path, heartbeat_path=str(heartbeat_path))
+    lock = _hold_stale_lock(config)
+    write_once(heartbeat_path, pid=os.getpid(), seq=1, phase="loading")
+    gate = WakeGate(config)
+    gate._transport = _FakeTransport(1)  # type: ignore[assignment]
+    killed: list[int] = []
+    gate._terminate_worker = lambda pid: killed.append(pid) or True  # type: ignore[method-assign]
+
+    async def stop_after_one_sleep(_seconds: float, stop: asyncio.Event) -> None:
+        stop.set()
+
+    gate._sleep = stop_after_one_sleep  # type: ignore[method-assign]
+    try:
+        asyncio.run(gate.run(asyncio.Event()))
+    finally:
+        lock.release()
+
+    assert killed == []
+    assert '"state": "running"' in config.gate_state_path.read_text(encoding="utf-8")
+
+
+def test_a_stale_but_started_worker_is_never_killed_by_the_startup_watchdog(
+    tmp_path: Path,
+) -> None:
+    """A long synchronous inference may freeze the heartbeat; that is not startup."""
+    heartbeat_path = tmp_path / "hb.json"
+    config = _config(tmp_path, heartbeat_path=str(heartbeat_path))
+    lock = _hold_stale_lock(config)
+    write_once(
+        heartbeat_path,
+        pid=os.getpid(),
+        at=time.time() - 3600,
+        seq=100,
+        phase="working",
+    )
+    gate = WakeGate(config)
+    gate._transport = _FakeTransport(1)  # type: ignore[assignment]
+    killed: list[int] = []
+    gate._terminate_worker = lambda pid: killed.append(pid) or True  # type: ignore[method-assign]
+
+    async def stop_after_one_sleep(_seconds: float, stop: asyncio.Event) -> None:
+        stop.set()
+
+    gate._sleep = stop_after_one_sleep  # type: ignore[method-assign]
+    try:
+        asyncio.run(gate.run(asyncio.Event()))
+    finally:
+        lock.release()
+
+    assert killed == []
+
+
+def test_the_gate_does_not_watchdog_without_a_heartbeat_path(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    lock = _hold_stale_lock(config)
+    gate = WakeGate(config)
+    gate._transport = _FakeTransport(1)  # type: ignore[assignment]
+    killed: list[int] = []
+    gate._terminate_worker = lambda pid: killed.append(pid) or True  # type: ignore[method-assign]
+
+    async def stop_after_one_sleep(_seconds: float, stop: asyncio.Event) -> None:
+        stop.set()
+
+    gate._sleep = stop_after_one_sleep  # type: ignore[method-assign]
+    try:
+        asyncio.run(gate.run(asyncio.Event()))
+    finally:
+        lock.release()
+
+    assert killed == []
+
+
+def test_the_gate_does_not_retry_taskkill_on_the_same_pid(tmp_path: Path) -> None:
+    config = _config(tmp_path, heartbeat_path=str(tmp_path / "hb.json"))
+    lock = _hold_stale_lock(config)
+    gate = WakeGate(config)
+    gate._transport = _FakeTransport(1)  # type: ignore[assignment]
+    killed: list[int] = []
+    gate._terminate_worker = lambda pid: killed.append(pid) or True  # type: ignore[method-assign]
+    sleeps = {"count": 0}
+
+    async def stop_after_two_sleeps(_seconds: float, stop: asyncio.Event) -> None:
+        sleeps["count"] += 1
+        if sleeps["count"] >= 2:
+            stop.set()
+
+    gate._sleep = stop_after_two_sleeps  # type: ignore[method-assign]
+    try:
+        asyncio.run(gate.run(asyncio.Event()))
+    finally:
+        lock.release()
+
+    assert killed == [os.getpid()]
+    assert sleeps["count"] >= 2

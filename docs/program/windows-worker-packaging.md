@@ -66,8 +66,18 @@ Desktop 形态的快捷方式约定：
 - 安装/重装前先清掉上述全部旧快捷方式并注销旧的 Gate 计划任务，避免
   Worker/Gate/Tray 跨形态残留。
 
-Desktop launcher 把输出追加到 `logs\worker.log`，超过 10 MB 轮转为
-`logs\worker.1.log`；Service 模式的 stdout 交给 WinSW 的 rolling log。
+Worker 通过 `STT_HUB_WORKER_LOG` 自己写 `logs\worker.log`（10 MB 轮转），
+并在导入重依赖前写 `booting` 心跳；加载期间持续刷新 `loading`。Desktop
+launcher 的解释器级 stderr 追加到 `logs\worker-launcher.log`，这样即使
+Python logging 尚未启动，DLL/import 级失败也有独立证据。Service 模式的
+stdout 仍交给 WinSW 的 rolling log。
+
+当 Worker 持有 `<worker>.lock` 但启动心跳超过
+`STT_HUB_WORKER_STARTUP_TIMEOUT_SECONDS`（默认 180 秒）不前进时，gate 写
+`watchdog_killed`，用任务树终止该进程并重拉；已经到达
+`idle`/`working`/`error` 的 Worker 不受启动看门狗影响。Windows 字节锁会
+隐藏 `<worker>.lock` 自身的字节，因此 Worker 另写不参与加锁的
+`<worker>.lock.pid`，供 gate 定位进程树。
 
 密钥：
 
@@ -79,8 +89,9 @@ Desktop launcher 把输出追加到 `logs\worker.log`，超过 10 MB 轮转为
 
 - 默认注销 `stt-hub Gate` 计划任务，停止 Agent/服务，删除 `worker.env`、
   launcher、venv、WinSW 与全部 stt-hub 快捷方式（含旧版 Startup Gate 与桌面 Tray）；
-- 默认删除 Worker discovery/state 文件（`<worker>.json`、`.lock`、`.asleep`、
-  `.gate.json`、`.gate.lock`、`.paused`、`.tray.lock`、`worker-heartbeat.json`），
+- 默认删除 Worker discovery/state 文件（`<worker>.json`、`.lock`、`.lock.pid`、
+  `.asleep`、`.gate.json`、`.gate.lock`、`.paused`、`.tray.lock`、
+  `worker-heartbeat.json`），
   保证下次安装从干净状态开始；
   Worker ID 默认从 `worker.env` 读取，显式传 `-WorkerId` 时以参数为准；
 - 默认保留 `%LOCALAPPDATA%\stt-hub\data`、`logs` 和未列入删除清单的文件

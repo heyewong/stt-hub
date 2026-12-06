@@ -22,6 +22,7 @@ from typing import Any
 
 from stt_hub.server.jetstream import JetStreamConfig, NatsTaskTransport, TaskConsumer
 from stt_hub.worker.backends import SyntheticBackend
+from stt_hub.worker.boot import configure_logging, write_boot_heartbeat
 from stt_hub.worker.client import HttpInternalClient
 from stt_hub.worker.config import WorkerConfig
 from stt_hub.worker.harness import WorkerHarness
@@ -120,6 +121,12 @@ def worker_lock_path(config: WorkerConfig, state_dir: str | os.PathLike[str] | N
     return root / f"{safe.strip('-')[:48] or 'worker'}.lock"
 
 
+def worker_pid_path(config: WorkerConfig, state_dir: str | os.PathLike[str] | None = None) -> Path:
+    """A readable sibling of the lock; Windows locks hide the lock's own bytes."""
+    lock = worker_lock_path(config, state_dir)
+    return lock.with_name(lock.name + ".pid")
+
+
 def _heartbeat(config: WorkerConfig) -> HeartbeatWriter | None:
     # The heartbeat is the *observation* channel: the host agent reads this file
     # instead of probing WSL, because a `wsl.exe` probe boots the distribution and
@@ -164,19 +171,48 @@ async def _stop_heartbeat(
         logger.warning("worker.heartbeat.stop_failed", extra={"error_class": type(exc).__name__})
 
 
+def _start_heartbeat(
+    heartbeat: HeartbeatWriter | None, stop_event: asyncio.Event
+) -> asyncio.Task[Any] | None:
+    """Start heartbeat before the backend loads.
+
+    Model loading happens in an executor, so the event loop is free to keep the
+    file moving. The gate can therefore distinguish "still loading" from "the
+    process stopped making progress" instead of waiting forever on the lock.
+    """
+    if heartbeat is None:
+        return None
+    heartbeat.set_phase("loading")
+    try:
+        heartbeat.tick()
+    except OSError as exc:
+        logger.warning("worker.heartbeat.write_failed", extra={"error_class": type(exc).__name__})
+    return asyncio.create_task(heartbeat.run(stop_event))
+
+
+def _mark_started(heartbeat: HeartbeatWriter | None) -> None:
+    if heartbeat is None:
+        return
+    heartbeat.set_phase("idle")
+    try:
+        heartbeat.tick()
+    except OSError as exc:
+        logger.warning("worker.heartbeat.write_failed", extra={"error_class": type(exc).__name__})
+
+
 async def _run_injected(config: WorkerConfig, harness: Any) -> int:
     """Run an injected harness with the same signal/heartbeat wiring as production."""
     heartbeat = _heartbeat(config)
     stop_event = _stop_event()
+    heartbeat_task = _start_heartbeat(heartbeat, stop_event)
     try:
         await harness.start()
     except BaseException:
+        await _stop_heartbeat(stop_event, heartbeat_task)
         await harness.stop()
         raise
+    _mark_started(heartbeat)
     logger.info("worker.started", extra={"worker_id": config.worker_id})
-    heartbeat_task = (
-        asyncio.create_task(heartbeat.run(stop_event)) if heartbeat is not None else None
-    )
     if heartbeat is not None:
         logger.info("worker.heartbeat.enabled", extra={"interval": heartbeat.interval})
     try:
@@ -202,7 +238,10 @@ async def run(
     """
     if harness is not None:
         return await _run_injected(config, harness)
-    lock = SingleInstanceLock(worker_lock_path(config, state_dir))
+    lock = SingleInstanceLock(
+        worker_lock_path(config, state_dir),
+        pid_path=worker_pid_path(config, state_dir),
+    )
     if not lock.acquire():
         logger.error("worker.already_running", extra={"worker_id": config.worker_id})
         return 3
@@ -218,18 +257,18 @@ async def _run_locked(
     agent = build_agent(config, state_dir=state_dir)
     heartbeat = _heartbeat(config)
     stop_event = _stop_event()
+    heartbeat_task = _start_heartbeat(heartbeat, stop_event)
     try:
         await agent.start()
     except BaseException:
         # A load failure (bad pin, missing weights, out of memory) has already
         # been reported as the ``error`` phase; release the consumer before the
         # exception leaves the process rather than holding the broker window.
+        await _stop_heartbeat(stop_event, heartbeat_task)
         await agent.close()
         raise
+    _mark_started(heartbeat)
     logger.info("worker.started", extra={"worker_id": config.worker_id})
-    heartbeat_task = (
-        asyncio.create_task(heartbeat.run(stop_event)) if heartbeat is not None else None
-    )
     if heartbeat is not None:
         logger.info("worker.heartbeat.enabled", extra={"interval": heartbeat.interval})
     try:
@@ -243,6 +282,8 @@ async def _run_locked(
 
 
 def main(environ: Any = None) -> int:
+    configure_logging(environ)
+    write_boot_heartbeat(environ)
     logging.basicConfig(level=logging.INFO)
     config = WorkerConfig.from_env(environ)
     return asyncio.run(run(config))
