@@ -406,6 +406,10 @@ def main(argv: list[str] | None = None) -> int:
         def emit(document: dict[str, Any]) -> None:
             line = json.dumps(document, sort_keys=True)
             out.write(line + "\n")
+            # JSONL is the machine-readable evidence; without an explicit
+            # flush it lags a whole block behind the log and a hard power loss
+            # would strand the newest cycles.
+            out.flush()
             log.write(line + "\n")
             log.flush()
 
