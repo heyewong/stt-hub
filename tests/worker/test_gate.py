@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
+
+import pytest
 
 from stt_hub.worker.gate import GateConfig, WakeGate
 from stt_hub.worker.single_instance import SingleInstanceLock
@@ -115,3 +118,47 @@ def test_the_gate_does_not_wake_a_paused_worker(tmp_path: Path) -> None:
 
     assert launched == []
     assert '"state": "paused"' in config.gate_state_path.read_text(encoding="utf-8")
+
+
+def test_a_failing_tick_does_not_end_the_gate(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The 10h soak lost the gate to one silent exception; keep looping instead."""
+    config = _config(tmp_path)
+    gate = WakeGate(config)
+    gate._transport = _FakeTransport(0)  # type: ignore[assignment]
+    probes = {"count": 0}
+
+    def flaky_worker_alive() -> bool:
+        probes["count"] += 1
+        if probes["count"] == 1:
+            raise RuntimeError("state directory hiccup")
+        return False
+
+    gate._worker_alive = flaky_worker_alive  # type: ignore[method-assign]
+
+    async def stop_after_second_tick(_seconds: float, stop: asyncio.Event) -> None:
+        if probes["count"] >= 2:
+            stop.set()
+
+    gate._sleep = stop_after_second_tick  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.INFO, logger="stt_hub.worker.gate"):
+        asyncio.run(gate.run(asyncio.Event()))
+
+    assert probes["count"] >= 2
+    assert "gate.loop_failed" in caplog.text
+    assert "gate.stopped" in caplog.text
+
+
+def test_the_gate_has_its_own_single_instance_lock(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    assert config.gate_lock_path != config.lock_path
+
+    first = SingleInstanceLock(config.gate_lock_path)
+    second = SingleInstanceLock(config.gate_lock_path)
+    assert first.acquire() is True
+    try:
+        assert second.acquire() is False
+    finally:
+        first.release()

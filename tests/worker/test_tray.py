@@ -17,6 +17,7 @@ from typing import Any, Callable
 import pytest
 
 from stt_hub.worker import tray
+from stt_hub.worker.single_instance import SingleInstanceLock
 
 
 class _FakeMenuItem:
@@ -129,6 +130,22 @@ def test_pause_resume_and_stop_send_their_own_action(monkeypatch: pytest.MonkeyP
     stop.action(icon, stop)
 
     assert calls == ["pause", "resume", "stop"]
+
+
+def test_a_second_tray_exits_before_importing_the_ui(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Logon races and repeated shortcut clicks must not stack icons."""
+    state_file = str(tmp_path / "state.json")
+    first = SingleInstanceLock(tray.tray_lock_path(state_file))
+    assert first.acquire() is True
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(tray, "_request", lambda *args: calls.append(args))
+    try:
+        assert tray.run_gui(state_file) == 0
+    finally:
+        first.release()
+    assert calls == []
 
 
 def test_quit_ui_stops_the_icon_without_stopping_the_agent(

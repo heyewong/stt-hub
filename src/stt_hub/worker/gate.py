@@ -43,6 +43,9 @@ ENV_WAKE_COMMAND = "STT_HUB_WORKER_WAKE_COMMAND"
 
 DEFAULT_INTERVAL_SECONDS = 5.0
 DEFAULT_COOLDOWN_SECONDS = 60.0
+#: Upper bound for the loop-error backoff; a dead broker or a locked state file
+#: must not turn the gate into a five-second spin.
+MAX_RETRY_SECONDS = 60.0
 
 
 def _text(env: Mapping[str, str], name: str, default: str | None = None) -> str | None:
@@ -128,6 +131,11 @@ class GateConfig:
     def lock_path(self) -> Path:
         return self.state_path.with_name(self.state_path.stem + ".lock")
 
+    @property
+    def gate_lock_path(self) -> Path:
+        """The gate's own lock, distinct from the Worker's ``*.lock``."""
+        return self.state_path.with_name(self.state_path.stem + ".gate.lock")
+
 
 class WakeGate:
     def __init__(self, config: GateConfig) -> None:
@@ -157,11 +165,23 @@ class WakeGate:
         temporary.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temporary, path)
 
+    def _write_state_safe(self, state: str, pending: int | None) -> None:
+        """State is diagnostic; a locked or full state directory must not stop the gate."""
+        try:
+            self._write_state(state, pending)
+        except OSError as exc:
+            logger.warning("gate.state_write_failed", extra={"error_class": type(exc).__name__})
+
     def _worker_alive(self) -> bool:
         lock = SingleInstanceLock(self._config.lock_path)
-        if lock.acquire():
-            lock.release()
-            return False
+        try:
+            if lock.acquire():
+                lock.release()
+                return False
+        except OSError as exc:
+            # An unreadable lock file must never become "no Worker is running":
+            # waking a second Worker would break the single-Worker invariant.
+            logger.warning("gate.lock_probe_failed", extra={"error_class": type(exc).__name__})
         return True
 
     async def _pending(self) -> int | None:
@@ -174,7 +194,13 @@ class WakeGate:
                     "gate.broker_unavailable", extra={"error_class": type(exc).__name__}
                 )
             self._broker_down = True
-            await self._transport.close()
+            try:
+                await self._transport.close()
+            except Exception as close_exc:  # noqa: BLE001 - close is best effort
+                logger.warning(
+                    "gate.transport_close_failed",
+                    extra={"error_class": type(close_exc).__name__},
+                )
             return None
         if self._broker_down:
             logger.info("gate.broker_recovered")
@@ -223,37 +249,76 @@ class WakeGate:
             "gate.started",
             extra={"stream": self._config.stream, "consumer": self._config.consumer},
         )
-        while not stop.is_set():
-            if self._config.paused_marker.exists():
-                self._config.asleep_marker.unlink(missing_ok=True)
-                self._write_state("paused", None)
-                await self._sleep(self._config.interval_seconds, stop)
-                continue
-            if self._worker_alive():
-                self._config.asleep_marker.unlink(missing_ok=True)
-                self._write_state("running", None)
-                await self._sleep(self._config.interval_seconds, stop)
-                continue
-            pending = await self._pending()
-            if pending is None:
-                self._write_state("broker_unavailable", None)
-                await self._sleep(self._config.interval_seconds, stop)
-                continue
-            if pending <= 0:
-                self._config.asleep_marker.touch()
-                self._write_state("waiting", pending)
-                await self._sleep(self._config.interval_seconds, stop)
-                continue
-            self._config.asleep_marker.unlink(missing_ok=True)
-            self._write_state("waking", pending)
-            try:
-                self._launch()
-                logger.info("gate.launched", extra={"pending": pending})
-            except Exception as exc:  # noqa: BLE001 - keep the gate alive
-                logger.error("gate.launch_failed", extra={"error_class": type(exc).__name__})
-                self._write_state("launch_failed", pending)
-            await self._sleep(self._config.cooldown_seconds, stop)
-        logger.info("gate.stopped")
+        failures = 0
+        try:
+            while not stop.is_set():
+                try:
+                    await self._tick(stop)
+                    failures = 0
+                except Exception as exc:  # noqa: BLE001 - one bad tick must not end the gate
+                    failures += 1
+                    logger.error(
+                        "gate.loop_failed",
+                        extra={
+                            "error_class": type(exc).__name__,
+                            "consecutive_failures": failures,
+                        },
+                    )
+                    self._write_state_safe("degraded", None)
+                    await self._sleep(self._retry_delay(failures), stop)
+        finally:
+            # A traceback-less exit from pythonw is what made the 10h soak
+            # unreadable: the process vanished after ``transport_closed`` and
+            # nothing recorded that the gate itself had stopped.
+            logger.info("gate.stopped", extra={"reason": "stopped"})
+
+    async def _tick(self, stop: asyncio.Event) -> None:
+        if self._config.paused_marker.exists():
+            self._unlink_safe(self._config.asleep_marker)
+            self._write_state_safe("paused", None)
+            await self._sleep(self._config.interval_seconds, stop)
+            return
+        if self._worker_alive():
+            self._unlink_safe(self._config.asleep_marker)
+            self._write_state_safe("running", None)
+            await self._sleep(self._config.interval_seconds, stop)
+            return
+        pending = await self._pending()
+        if pending is None:
+            self._write_state_safe("broker_unavailable", None)
+            await self._sleep(self._config.interval_seconds, stop)
+            return
+        if pending <= 0:
+            self._mark_asleep()
+            self._write_state_safe("waiting", pending)
+            await self._sleep(self._config.interval_seconds, stop)
+            return
+        self._unlink_safe(self._config.asleep_marker)
+        self._write_state_safe("waking", pending)
+        try:
+            self._launch()
+            logger.info("gate.launched", extra={"pending": pending})
+        except Exception as exc:  # noqa: BLE001 - keep the gate alive
+            logger.error("gate.launch_failed", extra={"error_class": type(exc).__name__})
+            self._write_state_safe("launch_failed", pending)
+        await self._sleep(self._config.cooldown_seconds, stop)
+
+    def _retry_delay(self, failures: int) -> float:
+        exponent = min(max(failures - 1, 0), 4)
+        return min(self._config.interval_seconds * (2**exponent), MAX_RETRY_SECONDS)
+
+    def _mark_asleep(self) -> None:
+        try:
+            self._config.asleep_marker.touch()
+        except OSError as exc:
+            logger.warning("gate.marker_write_failed", extra={"error_class": type(exc).__name__})
+
+    @staticmethod
+    def _unlink_safe(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("gate.marker_remove_failed", extra={"error_class": type(exc).__name__})
 
     @staticmethod
     async def _sleep(seconds: float, stop: asyncio.Event) -> None:
@@ -269,6 +334,20 @@ async def _run(config: GateConfig, stop: asyncio.Event) -> None:
         await gate.run(stop)
     finally:
         await gate.close()
+
+
+def _crash_fields(exc: BaseException) -> dict[str, Any]:
+    """Describe where a crash happened without logging messages that may carry secrets.
+
+    A NATS connect error embeds the server URL, so only the exception class and
+    the last frame names are recorded.
+    """
+    frames: list[str] = []
+    tb = exc.__traceback__
+    while tb is not None:
+        frames.append(f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}")
+        tb = tb.tb_next
+    return {"error_class": type(exc).__name__, "frames": frames[-8:]}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,10 +390,15 @@ def main(argv: list[str] | None = None) -> int:
                 await gate.close()
 
         return asyncio.run(once())
+
+    lock = SingleInstanceLock(config.gate_lock_path)
+    if not lock.acquire():
+        logger.info("gate.already_running")
+        return 0
     stop = asyncio.Event()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    for signal_name in ("SIGINT", "SIGTERM"):
+    for signal_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         number = getattr(signal, signal_name, None)
         if number is None:
             continue
@@ -324,7 +408,11 @@ def main(argv: list[str] | None = None) -> int:
             pass
     try:
         loop.run_until_complete(_run(config, stop))
+    except Exception as exc:  # noqa: BLE001 - pythonw hides tracebacks; log the shape
+        logger.error("gate.crashed", extra=_crash_fields(exc))
+        return 1
     finally:
+        lock.release()
         loop.close()
     return 0
 

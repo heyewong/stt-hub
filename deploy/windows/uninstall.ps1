@@ -102,6 +102,10 @@ Invoke-RemoveStep 'remove service' {
     Remove-SttHubService -ServiceName $ServiceName -InstallDir $InstallDir
 }
 
+Invoke-RemoveStep 'remove wake gate task' {
+    Remove-SttHubGateTask -TaskName (Get-SttHubGateTaskName)
+}
+
 Invoke-RemoveStep 'stop remaining Desktop processes' {
     Stop-SttHubProcesses -InstallDir $InstallDir
 }

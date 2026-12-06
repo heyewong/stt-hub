@@ -9,6 +9,66 @@ function Write-LifecycleNote {
     Write-Host "    $Message" -ForegroundColor DarkGray
 }
 
+function Get-SttHubGateTaskName {
+    # Task Scheduler, not a Startup shortcut: a shortcut cannot bring the gate
+    # back after it dies mid-session (the 10h soak lost 17/30 cycles that way).
+    return 'stt-hub Gate'
+}
+
+function Remove-SttHubGateTask {
+    param([string]$TaskName = 'stt-hub Gate')
+    if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        return
+    }
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $task) {
+        return
+    }
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    Write-LifecycleNote "removed scheduled task $TaskName"
+}
+
+function Register-SttHubGateTask {
+    param(
+        [string]$TaskName,
+        [string]$Pythonw,
+        [string]$StatePath,
+        [string]$EnvFile,
+        [string]$Launcher,
+        [string]$LogFile,
+        [string]$WorkingDirectory,
+        [int]$IntervalSeconds,
+        [int]$RestartMinutes = 5
+    )
+    if (-not (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)) {
+        throw 'stt-hub lifecycle: the ScheduledTasks module is required for the desktop wake gate'
+    }
+    $arguments = "-m stt_hub.worker.gate `"$StatePath`" --env-file `"$EnvFile`" --launcher `"$Launcher`" --interval $IntervalSeconds --log-file `"$LogFile`""
+    $action = New-ScheduledTaskAction -Execute $Pythonw -Argument $arguments -WorkingDirectory $WorkingDirectory
+    # whoami-shaped identity ("MACHINE\user" or "DOMAIN\user"); USERDOMAIN is
+    # the unqualified "WORKGROUP" on workgroup machines and Task Scheduler
+    # rejects it.
+    $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    # At logon for the normal case, plus a repeating trigger so Task Scheduler
+    # restarts the gate after a crash or an AV kill. MultipleInstances=IgnoreNew
+    # makes the repetition a no-op while the gate is alive.
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User $userId
+    $periodic = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) `
+        -RepetitionInterval (New-TimeSpan -Minutes $RestartMinutes) `
+        -RepetitionDuration (New-TimeSpan -Days 3650)
+    $principal = New-ScheduledTaskPrincipal -UserId $userId `
+        -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+        -StartWhenAvailable -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries
+    Remove-SttHubGateTask -TaskName $TaskName
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon, $periodic) `
+        -Principal $principal -Settings $settings `
+        -Description 'stt-hub Worker wake gate (idle-exit, on-demand Worker start)' | Out-Null
+    Write-LifecycleNote "registered scheduled task $TaskName"
+}
+
 function Get-SttHubShortcutPaths {
     param(
         [string]$StartupDir,
@@ -144,8 +204,10 @@ function Remove-SttHubState {
         "$WorkerId.json",
         "$WorkerId.asleep",
         "$WorkerId.gate.json",
+        "$WorkerId.gate.lock",
         "$WorkerId.lock",
         "$WorkerId.paused",
+        "$WorkerId.tray.lock",
         'worker-heartbeat.json'
     )
     foreach ($name in $fixed) {

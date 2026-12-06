@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from stt_hub.worker.agent import LocalControlClient
+from stt_hub.worker.single_instance import SingleInstanceLock
 
 __all__ = ["main"]
 
@@ -135,6 +136,12 @@ def _enable_windows_dpi_awareness() -> None:
         return
 
 
+def tray_lock_path(state_file: str) -> Path:
+    """The Tray's own lock; never the Agent's ``<worker>.lock``."""
+    path = Path(state_file)
+    return path.with_name(path.stem + ".tray.lock")
+
+
 def _request(state_file: str, action: str) -> dict[str, Any]:
     endpoint = LocalControlClient.load_endpoint(state_file)
     return asyncio.run(LocalControlClient.request(endpoint, action))
@@ -142,6 +149,18 @@ def _request(state_file: str, action: str) -> dict[str, Any]:
 
 def run_gui(state_file: str) -> int:
     """Run a small optional pystray menu; dependency is not required by Agent."""
+    lock = SingleInstanceLock(tray_lock_path(state_file))
+    if not lock.acquire():
+        # Logon races and repeated shortcut clicks used to leave several icons
+        # in the notification area, each polling the same Agent.
+        return 0
+    try:
+        return _run_gui_locked(state_file)
+    finally:
+        lock.release()
+
+
+def _run_gui_locked(state_file: str) -> int:
     _enable_windows_dpi_awareness()
     try:
         import pystray

@@ -623,15 +623,17 @@ if ($Mode -eq 'Desktop') {
         }
 
         if ($IdleExitSeconds -gt 0) {
-            $gateShortcut = Join-Path $startup 'stt-hub Gate.lnk'
             $gateLog = Join-Path $logDir 'gate.log'
-            New-Shortcut -Path $gateShortcut -Target $venvPythonw `
-                -Arguments "-m stt_hub.worker.gate `"$statePath`" --env-file `"$(Join-Path $InstallDir 'worker.env')`" --launcher `"$launcher`" --log-file `"$gateLog`"" `
-                -WorkingDirectory $InstallDir
-            Write-Note "Wake gate shortcut: $gateShortcut"
+            Register-SttHubGateTask -TaskName (Get-SttHubGateTaskName) -Pythonw $venvPythonw `
+                -StatePath $statePath -EnvFile (Join-Path $InstallDir 'worker.env') `
+                -Launcher $launcher -LogFile $gateLog -WorkingDirectory $InstallDir `
+                -IntervalSeconds $GateIntervalSeconds
+            Write-Note "Wake gate scheduled task: $(Get-SttHubGateTaskName)"
+            Write-Note 'The task re-runs every 5 minutes; a dead gate is back within 5 minutes.'
             Write-Note "Idle exit: ${IdleExitSeconds}s (the gate starts the Worker on demand)."
         }
         else {
+            Remove-SttHubGateTask -TaskName (Get-SttHubGateTaskName)
             $workerShortcut = Join-Path $startup 'stt-hub Worker.lnk'
             New-Shortcut -Path $workerShortcut -Target $env:ComSpec `
                 -Arguments "/c `"`"$launcher`"`"" -WorkingDirectory $InstallDir
@@ -643,6 +645,8 @@ if ($Mode -eq 'Desktop') {
 }
 else {
     Invoke-InstallStep 'service' {
+        # Desktop->Service switches must not leave a user-session gate behind.
+        Remove-SttHubGateTask -TaskName (Get-SttHubGateTaskName)
         if ($NoTray) {
             Write-Note 'service mode is headless by design'
         }

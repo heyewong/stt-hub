@@ -57,11 +57,14 @@ Tray 属于同一个用户，不需要挑战 Windows 服务账户与 pipe ACL。
 Desktop 形态的快捷方式约定：
 
 - Startup 固定写 `stt-hub Tray.lnk`；
-- `-IdleExitSeconds = 0` 时写 `stt-hub Worker.lnk`，否则写
-  `stt-hub Gate.lnk`，由 gate 按需拉起 Worker；
+- `-IdleExitSeconds = 0` 时写 `stt-hub Worker.lnk`；否则不写 Worker 快捷方式，
+  改注册 `stt-hub Gate` 计划任务（登录触发 + 每 5 分钟重复，`IgnoreNew`），
+  由 gate 按需拉起 Worker；gate 自身再持 `<worker>.gate.lock` 单实例锁；
 - 桌面写 `stt-hub Tray.lnk`，供 Quit UI 后重新打开；`-NoDesktopShortcut`
   可关闭；
-- 安装/重装前先清掉上述全部旧快捷方式，避免 Worker/Gate/Tray 跨形态残留。
+- Tray 只允许一个实例（`<worker>.tray.lock`），重复点击快捷方式不会再叠图标；
+- 安装/重装前先清掉上述全部旧快捷方式并注销旧的 Gate 计划任务，避免
+  Worker/Gate/Tray 跨形态残留。
 
 Desktop launcher 把输出追加到 `logs\worker.log`，超过 10 MB 轮转为
 `logs\worker.1.log`；Service 模式的 stdout 交给 WinSW 的 rolling log。
@@ -74,10 +77,11 @@ Desktop launcher 把输出追加到 `logs\worker.log`，超过 10 MB 轮转为
 
 卸载：
 
-- 默认停止 Agent/服务，删除 `worker.env`、launcher、venv、WinSW 与全部
-  stt-hub 快捷方式（含 Startup Gate 与桌面 Tray）；
+- 默认注销 `stt-hub Gate` 计划任务，停止 Agent/服务，删除 `worker.env`、
+  launcher、venv、WinSW 与全部 stt-hub 快捷方式（含旧版 Startup Gate 与桌面 Tray）；
 - 默认删除 Worker discovery/state 文件（`<worker>.json`、`.lock`、`.asleep`、
-  `.gate.json`、`.paused`、`worker-heartbeat.json`），保证下次安装从干净状态开始；
+  `.gate.json`、`.gate.lock`、`.paused`、`.tray.lock`、`worker-heartbeat.json`），
+  保证下次安装从干净状态开始；
   Worker ID 默认从 `worker.env` 读取，显式传 `-WorkerId` 时以参数为准；
 - 默认保留 `%LOCALAPPDATA%\stt-hub\data`、`logs` 和未列入删除清单的文件
   （包括默认的 `models` 缓存）；`-Purge` 删除整个安装目录，因此默认缓存也会被删；

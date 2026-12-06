@@ -39,9 +39,13 @@ The installer prompts for the Worker token. Desktop mode creates:
 - `%LOCALAPPDATA%\stt-hub\venv`;
 - `%LOCALAPPDATA%\stt-hub\worker.env` (ACL: current user only);
 - `%LOCALAPPDATA%\stt-hub\run-worker.cmd`;
-- Startup shortcuts for the Tray and the Worker (or the Gate when
-  `-IdleExitSeconds > 0`), plus a desktop Tray shortcut (Quit UI can be undone
-  by double-clicking it). Pass `-NoDesktopShortcut` to skip the desktop one.
+- Startup shortcut for the Tray and for the Worker (the Worker shortcut is
+  omitted when `-IdleExitSeconds > 0`), plus a desktop Tray shortcut (Quit UI
+  can be undone by double-clicking it). Pass `-NoDesktopShortcut` to skip the
+  desktop one.
+- With `-IdleExitSeconds > 0`, a `stt-hub Gate` scheduled task instead of a
+  Startup shortcut: it starts at logon and repeats every five minutes with
+  `IgnoreNew`, so a dead gate is restarted while a healthy one is left alone.
 
 Desktop mode starts at user logon, not before login. The Tray connects to the
 same user's Agent named pipe. A `LocalSystem` service cannot be paired with the
@@ -60,10 +64,10 @@ offers Pause / Resume / Stop Worker (drain) / Quit UI.
 
 Pass `-IdleExitSeconds N` (default `0`, disabled) to let the Worker exit after
 `N` idle seconds and let a lightweight gate start it when JetStream has
-`num_pending > 0`. Desktop mode then creates a Startup `stt-hub Gate.lnk`
-instead of `stt-hub Worker.lnk`; the gate log is `logs\gate.log`. Service mode
-with idle exit is refused in this release because the separate gate service is
-not wired yet.
+`num_pending > 0`. Desktop mode then registers the `stt-hub Gate` scheduled
+task instead of a Startup `stt-hub Worker.lnk`; the gate log is `logs\gate.log`.
+Service mode with idle exit is refused in this release because the separate
+gate service is not wired yet.
 
 ## Service mode
 
@@ -82,14 +86,15 @@ It does not create a Tray shortcut.
 .\uninstall.ps1
 ```
 
-Default uninstall stops the service and any Desktop Gate/Tray/Worker
-processes, removes all four shortcut names (`stt-hub Worker.lnk`,
-`stt-hub Tray.lnk`, `stt-hub Gate.lnk`, desktop `stt-hub Tray.lnk`), and
-deletes `worker.env`, the launcher, the venv and `winsw`. It also deletes the
-Worker discovery/state files so a later install starts clean. The Worker ID is
-read from `worker.env` unless `-WorkerId` is passed. It keeps `data` and
-`logs`. `-Purge` removes the whole install directory. Model caches outside
-the install directory are never deleted. The default `-CacheDir` is
+Default uninstall unregisters the `stt-hub Gate` scheduled task, stops the
+service and any Desktop Gate/Tray/Worker processes, removes all shortcut names
+(`stt-hub Worker.lnk`, `stt-hub Tray.lnk`, `stt-hub Gate.lnk` from older
+installs, desktop `stt-hub Tray.lnk`), and deletes `worker.env`, the launcher,
+the venv and `winsw`. It also deletes the Worker discovery/state files so a
+later install starts clean. The Worker ID is read from `worker.env` unless
+`-WorkerId` is passed. It keeps `data` and `logs`. `-Purge` removes the whole
+install directory. Model caches outside the install directory are never
+deleted. The default `-CacheDir` is
 `%LOCALAPPDATA%\stt-hub\models`, inside the default install directory, so
 `-Purge` also removes that cache; default uninstall does not.
 

@@ -87,8 +87,8 @@ The installer prompts for the Worker token. It creates:
   (`Service` mode also grants SYSTEM read-only);
 - `%LOCALAPPDATA%\stt-hub\run-worker.cmd`;
 - Startup shortcut `stt-hub Tray.lnk`;
-- Startup `stt-hub Worker.lnk`, or `stt-hub Gate.lnk` when
-  `-IdleExitSeconds > 0`;
+- Startup `stt-hub Worker.lnk` when `-IdleExitSeconds = 0`, or the
+  `stt-hub Gate` scheduled task when `-IdleExitSeconds > 0`;
 - a desktop `stt-hub Tray.lnk`, so Quit UI can be undone by double-clicking
   instead of signing out. Pass `-NoDesktopShortcut` to skip it.
 
@@ -115,7 +115,8 @@ Desktop mode appends Worker output to `logs\worker.log` and rotates it to
 `logs\worker.1.log` when it exceeds 10 MB. Service mode leaves stdout to WinSW's
 own rolling log.
 
-Sign out and back in, or start both shortcuts manually.
+Sign out and back in, or start the Tray shortcut and the `stt-hub Gate`
+scheduled task manually.
 
 ### Tray status colours
 
@@ -133,7 +134,9 @@ The icon is a filled dot whose colour follows the Agent's
 | `unavailable` | light grey | no Agent and no gate evidence |
 
 Right-click opens the status line plus Pause / Resume / Stop Worker (drain) /
-Quit UI. Quit UI only closes the Tray; the Worker keeps running.
+Quit UI. Quit UI only closes the Tray; the Worker keeps running. Only one Tray
+instance can run per Worker: a second launch exits immediately, so repeated
+shortcut clicks do not stack icons.
 
 ### GPU idle exit (optional)
 
@@ -146,10 +149,17 @@ the single-instance lock. The default is `0` (disabled).
 .\install.ps1 -IdleExitSeconds 900 -GateIntervalSeconds 5 ...
 ```
 
-When enabled, Desktop mode creates `stt-hub Gate.lnk` instead of
-`stt-hub Worker.lnk`: the gate owns starting the Worker, so login does not
-eagerly load a 5 GiB model. The gate writes `logs\gate.log` and the state files
-`<worker>.gate.json`, `<worker>.asleep` and `<worker>.lock` under
+When enabled, Desktop mode does not create a Startup `stt-hub Worker.lnk`: the
+gate owns starting the Worker, so login does not eagerly load a 5 GiB model.
+The gate runs as the `stt-hub Gate` scheduled task, not a Startup shortcut: it
+starts at logon and the task repeats every five
+minutes with `IgnoreNew`, so a gate that dies mid-session is back within five
+minutes while a healthy one is left alone. The gate also holds its own
+`<worker>.gate.lock`, which keeps duplicates out even if the task and a manual
+start race.
+
+The gate writes `logs\gate.log` and the state files `<worker>.gate.json`,
+`<worker>.asleep`, `<worker>.gate.lock` and `<worker>.lock` under
 `%LOCALAPPDATA%\stt-hub`. While the Worker is asleep, Tray Pause writes
 `<worker>.paused`; the gate will not wake until Resume removes it.
 
@@ -203,7 +213,7 @@ tree and deletes the registration before installing the new one:
 
 Desktop reinstall also requires `-Force` when a previous install exists. The
 installer stops the old Gate, Tray and Worker processes, removes stale
-shortcuts for every install shape, and then writes the new shortcuts.
+shortcuts and the old gate scheduled task, and then writes the new shape.
 `-ReuseRuntime` keeps the venv but force-reinstalls the bundle's `stt-hub`
 wheel into it, so the code and the runtime stay in sync.
 
@@ -218,16 +228,17 @@ starts at user logon, not before login.
 .\deploy\windows\uninstall.ps1
 ```
 
-The default stops the service and any Desktop Gate/Tray/Worker processes,
-removes every stt-hub shortcut (`stt-hub Worker.lnk`, `stt-hub Tray.lnk`,
-`stt-hub Gate.lnk` and the desktop `stt-hub Tray.lnk`), and deletes
-`worker.env`, the launcher, the venv and the WinSW directory. It also deletes
-the Worker discovery/state files (`<worker>.json`, `.lock`, `.asleep`,
-`.gate.json`, `.paused` and `worker-heartbeat.json`) so a later install starts
-clean. The Worker ID is read from `worker.env` unless `-WorkerId` is passed, so
-a non-default ID is cleaned correctly. It keeps `data` and `logs`. `-Purge`
-removes the whole install directory. Model caches outside the install
-directory are never deleted.
+The default unregisters the `stt-hub Gate` scheduled task, stops the service
+and any Desktop Gate/Tray/Worker processes, removes every stt-hub shortcut
+(`stt-hub Worker.lnk`, `stt-hub Tray.lnk`, `stt-hub Gate.lnk` from older
+installs and the desktop `stt-hub Tray.lnk`), and deletes `worker.env`, the
+launcher, the venv and the WinSW directory. It also deletes the Worker
+discovery/state files (`<worker>.json`, `.lock`, `.asleep`, `.gate.json`,
+`.gate.lock`, `.paused`, `.tray.lock` and `worker-heartbeat.json`) so a later
+install starts clean. The Worker ID is read from `worker.env` unless
+`-WorkerId` is passed, so a non-default ID is cleaned correctly. It keeps
+`data` and `logs`. `-Purge` removes the whole install directory. Model caches
+outside the install directory are never deleted.
 The default `-CacheDir` is `%LOCALAPPDATA%\stt-hub\models`, inside the default
 install directory, so `-Purge` also removes that cache; default uninstall does
 not.
