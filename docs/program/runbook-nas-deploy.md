@@ -55,7 +55,7 @@ The Server reaches the broker over the compose network as `nats:4222`, not
 through the published port.
 
 Reserved ports that must stay untouched (all verified `LISTEN` before `up`):
-`3900`, `3905` (Garage + its proxy), `3010` and `222` (gitea), `8000`/`9100`
+`3900`, `3905` (Garage + its proxy), `3010` and `222` (forgejo), `8000`/`9100`
 (woodpecker), `9000` (fast-note), `7890`/`7897` (mihomo), `3000` (homepage),
 `5678` (n8n), `8080` (nocodb), `13000` (nocobase), `8317` (cli-proxy),
 `61208` (glances), `8888` (searxng), `8787` (logseq), and the DSM ports.
