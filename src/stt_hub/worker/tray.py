@@ -82,9 +82,15 @@ def _sleeping_state(state_file: str) -> str:
     return "unavailable"
 
 
-def _refresh_icon(icon: Any, state_file: str) -> str:
-    """Query the Agent once and repaint the icon; returns the observed state."""
+def _refresh_icon(icon: Any, state_file: str, last_state: str | None = None) -> str:
+    """Query the Agent once and repaint the icon; returns the observed state.
+
+    Repainting only when the state changes keeps the shell from receiving a
+    NIM_MODIFY every two seconds for hours.
+    """
     state = _status_state(state_file)
+    if state == last_state:
+        return state
     try:
         icon.icon = _make_image(_state_color(state))
         icon.title = f"stt-hub Worker: {state}"
@@ -142,6 +148,27 @@ def tray_lock_path(state_file: str) -> Path:
     return path.with_name(path.stem + ".tray.lock")
 
 
+def tray_show_request_path(state_file: str) -> Path:
+    """A one-shot "show yourself" note from a second launch to the live Tray."""
+    path = Path(state_file)
+    return path.with_name(path.stem + ".tray.show")
+
+
+def request_tray_show(state_file: str) -> None:
+    try:
+        tray_show_request_path(state_file).touch()
+    except OSError:
+        pass
+
+
+def consume_tray_show_request(state_file: str) -> bool:
+    try:
+        tray_show_request_path(state_file).unlink()
+        return True
+    except OSError:
+        return False
+
+
 def _request(state_file: str, action: str) -> dict[str, Any]:
     endpoint = LocalControlClient.load_endpoint(state_file)
     return asyncio.run(LocalControlClient.request(endpoint, action))
@@ -152,7 +179,10 @@ def run_gui(state_file: str) -> int:
     lock = SingleInstanceLock(tray_lock_path(state_file))
     if not lock.acquire():
         # Logon races and repeated shortcut clicks used to leave several icons
-        # in the notification area, each polling the same Agent.
+        # in the notification area, each polling the same Agent.  A double
+        # click on the shortcut must still do something visible, so ask the
+        # live Tray to announce itself instead of exiting silently.
+        request_tray_show(state_file)
         return 0
     try:
         return _run_gui_locked(state_file)
@@ -170,6 +200,7 @@ def _run_gui_locked(state_file: str) -> int:
 
     image = _make_image(_STATE_COLORS["loading"])
     stop_watch = threading.Event()
+    last_state = ["loading"]
 
     def status_text(_item: Any) -> str:
         return f"Worker: {_status_state(state_file)}"
@@ -202,7 +233,16 @@ def _run_gui_locked(state_file: str) -> int:
     def setup(icon_to_watch: Any) -> None:
         def watch() -> None:
             while not stop_watch.is_set():
-                _refresh_icon(icon_to_watch, state_file)
+                if consume_tray_show_request(state_file):
+                    try:
+                        icon_to_watch.notify(
+                            "stt-hub Worker is already running. Look in the notification area.",
+                            "stt-hub",
+                        )
+                    except Exception:
+                        pass
+                observed = _refresh_icon(icon_to_watch, state_file, last_state[0])
+                last_state[0] = observed
                 stop_watch.wait(2.0)
 
         threading.Thread(

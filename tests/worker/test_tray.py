@@ -146,6 +146,9 @@ def test_a_second_tray_exits_before_importing_the_ui(
     finally:
         first.release()
     assert calls == []
+    assert tray.tray_show_request_path(state_file).exists()
+    assert tray.consume_tray_show_request(state_file) is True
+    assert tray.tray_show_request_path(state_file).exists() is False
 
 
 def test_quit_ui_stops_the_icon_without_stopping_the_agent(
