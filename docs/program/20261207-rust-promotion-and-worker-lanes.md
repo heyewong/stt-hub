@@ -54,6 +54,8 @@ NAS 切流 pending。候选证据见
 - `conformance/internal_sim.py`：44/44 PASS（多身份 `sim-worker` + `mac-cpu`）。
 - `conformance/lane_probe.py`（真实 NATS）：GPU/CPU 各取到正确 subject 与 `lane`，
   ack 后另一条 lane 无串消息，4/4 PASS。
+- 两真实 Python Worker 进程（synthetic backend）分别以 `w1`/`mac-cpu` 启动：
+  各自 `begin` 200、各自 ACK `delivery_count=1`，两条 lane 的任务均 `completed`。
 
 ### 真机并行（2026-12-07，隔离 LAN 实验）
 
