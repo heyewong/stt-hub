@@ -1,0 +1,267 @@
+[
+  {
+    "id": "openai-default-create",
+    "title": "OpenAI 兼容端点默认创建异步任务，模型回落到 whisperx-large-v3",
+    "comment": "不传 response_format 时 metadata 为空对象：json 是默认值，没有需要记录的选项。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": {}
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "id": { "matches": "^tr_[0-9a-f]{32}$" },
+        "object": { "equals": "transcription" },
+        "status": { "enum_from": "states" },
+        "model": { "equals": "whisperx-large-v3" },
+        "metadata": { "equals": {} }
+      }
+    },
+    "capture": { "openai_job_id": "id" }
+  },
+  {
+    "id": "openai-format-recorded",
+    "title": "显式 response_format 被记录进 metadata.openai",
+    "mutates": true,
+    "variants": [
+      { "fmt": "verbose_json" },
+      { "fmt": "text" },
+      { "fmt": "srt" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "response_format": "{{fmt}}" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "metadata.openai.response_format": { "equals": "{{fmt}}" },
+        "metadata.openai.timestamp_granularities_given": { "equals": false }
+      }
+    }
+  },
+  {
+    "id": "openai-format-invalid",
+    "title": "不支持的 response_format：400 invalid_request",
+    "comment": "注意 job 也在拒绝列表里：docs/api.md 写着「OpenAI async 通过 X-STT-Async 或 response_format=job」，实现与 e2e 都不接受 job。以实测为准，文档需更正。",
+    "mutates": true,
+    "variants": [
+      { "fmt": "yaml" },
+      { "fmt": "vtt" },
+      { "fmt": "job" },
+      { "fmt": "JSON" },
+      { "fmt": "verbose-json" },
+      { "fmt": "plain" },
+      { "fmt": "tsv" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "response_format": "{{fmt}}" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "openai-artifacts-verbose",
+    "title": "verbose_json 只承诺 json 产物",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "response_format": "verbose_json" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "metadata.openai.artifacts.json": { "equals": true },
+        "metadata.openai.artifacts.srt": { "equals": false },
+        "metadata.openai.artifacts.txt": { "equals": false }
+      }
+    }
+  },
+  {
+    "id": "openai-artifacts-text",
+    "title": "text 承诺 json + txt 产物",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "response_format": "text" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "metadata.openai.artifacts.json": { "equals": true },
+        "metadata.openai.artifacts.srt": { "equals": false },
+        "metadata.openai.artifacts.txt": { "equals": true }
+      }
+    }
+  },
+  {
+    "id": "openai-artifacts-srt",
+    "title": "srt 承诺全部三种产物（srt 蕴含 txt）",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "response_format": "srt" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "metadata.openai.artifacts.json": { "equals": true },
+        "metadata.openai.artifacts.srt": { "equals": true },
+        "metadata.openai.artifacts.txt": { "equals": true }
+      }
+    }
+  },
+  {
+    "id": "openai-granularity-accepted",
+    "title": "timestamp_granularities 接受 segment / word",
+    "mutates": true,
+    "variants": [
+      { "gran": "segment" },
+      { "gran": "word" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "timestamp_granularities[]": "{{gran}}" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "metadata.openai.timestamp_granularities_given": { "equals": true },
+        "metadata.openai.timestamp_granularities": { "contains_value": "{{gran}}" }
+      }
+    }
+  },
+  {
+    "id": "openai-granularity-invalid",
+    "title": "不支持的粒度返回 400 unsupported_option（不是 invalid_request）",
+    "comment": "两处错误码不同：response_format 非法用 invalid_request，粒度非法用 unsupported_option。重写时很容易统一成 invalid_request。",
+    "mutates": true,
+    "variants": [
+      { "gran": "characters" },
+      { "gran": "phoneme" },
+      { "gran": "sentence" },
+      { "gran": "SEGMENT" },
+      { "gran": "words" },
+      { "gran": "1" },
+      { "gran": "true" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "timestamp_granularities[]": "{{gran}}" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "unsupported_option" } }
+    }
+  },
+  {
+    "id": "openai-missing-file",
+    "title": "缺少 file：400 invalid_request",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": { "fields": { "model": "whisperx-large-v3" } }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "openai-job-visible-through-v1",
+    "title": "OpenAI 端点创建的任务可通过 v1 接口读取",
+    "comment": "两条 API 面共享同一任务模型；跨面可见性是重写最容易拆坏的地方。",
+    "depends_on": ["openai-default-create"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{openai_job_id}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "id": { "equals_var": "openai_job_id" },
+        "status": { "enum_from": "states" }
+      }
+    }
+  },
+  {
+    "id": "openai-async-header-ignored",
+    "title": "X-STT-Async 头无作用：任何取值都返回 202",
+    "comment": "docs/api.md 旧版说「async 通过 X-STT-Async」，实测该头是 no-op（端点恒异步）。此用例固定修正后的文档口径。",
+    "mutates": true,
+    "variants": [
+      { "hdr": "true" },
+      { "hdr": "false" },
+      { "hdr": "0" },
+      { "hdr": "nonsense" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "headers": { "X-STT-Async": "{{hdr}}" },
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "model": "whisperx-large-v3" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "object": { "equals": "transcription" },
+        "id": { "matches": "^tr_[0-9a-f]{32}$" }
+      }
+    }
+  }
+]

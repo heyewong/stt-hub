@@ -1,0 +1,112 @@
+[
+  {
+    "id": "speech-verbose-json",
+    "title": "MiniMax 风格同步接口返回 verbose_json 形状",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/speech_to_text",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "model": "whisperx-large-v3", "language": "zh" }
+      }
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "text": { "type": "string" },
+        "language": { "type": "string" },
+        "duration": { "nullable_type": "number" },
+        "segments": { "type": "array", "len_gte": 1 },
+        "segments.0.id": { "equals": 0 },
+        "segments.0.text": { "type": "string" },
+        "segments.0.start": { "nullable_type": "number" },
+        "segments.0.end": { "nullable_type": "number" },
+        "segments.0.speaker": { "nullable_type": "string" },
+        "n_speakers": { "nullable_type": "integer" }
+      }
+    }
+  },
+  {
+    "id": "speech-model-required",
+    "title": "同步接口必须显式给出 model",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/speech_to_text",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": {}
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "speech-response-format-only-verbose-json",
+    "title": "同步接口只承诺 verbose_json，其余格式显式拒绝",
+    "mutates": true,
+    "variants": [
+      { "fmt": "json" },
+      { "fmt": "text" },
+      { "fmt": "srt" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/speech_to_text",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "model": "whisperx-large-v3", "response_format": "{{fmt}}" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "unsupported_option" } }
+    }
+  },
+  {
+    "id": "speech-stream-not-supported",
+    "title": "同步接口拒绝流式响应",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/speech_to_text",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "model": "whisperx-large-v3", "stream": "true" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "unsupported_option" } }
+    }
+  },
+  {
+    "id": "speech-unknown-field",
+    "title": "同步接口拒绝白名单之外的字段",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/speech_to_text",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "model": "whisperx-large-v3", "prompt": "hint" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  }
+]

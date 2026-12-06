@@ -1,0 +1,2294 @@
+[
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_facade_states_are_exactly_the_public_set",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_legacy_worker_state_is_not_part_of_the_contract",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_terminal_states_have_no_outgoing_transitions",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_legal_transitions_are_accepted",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_illegal_transitions_are_rejected",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_terminal_states_are_irreversible",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_illegal_and_unknown_states_are_rejected",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_processing_self_loop_is_the_only_self_loop",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_source_types",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_error_codes_cover_the_prd_minimum_set",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_error_envelope_shape_and_default_retryable",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_error_envelope_retryable_flag",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_error_envelope_rejects_unknown_codes",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_every_declared_error_code_builds_an_envelope",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_error_envelope_requires_a_request_id",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_new_job_id_shape_and_uniqueness",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_canonical_json_is_key_order_insensitive",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_canonical_json_is_value_sensitive",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_canonical_json_is_compact_and_keeps_unicode",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_canonical_json_is_stable_across_repeated_calls",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_schema_version_constant",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_validate_canonical_result_accepts_a_valid_document",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_validate_canonical_result_does_not_mutate_input",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_empty_text_and_empty_segments_are_valid",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_all_m1_alignment_precisions_are_accepted",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_alignment_precision_rejects_non_m1_values",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_char_alignment_belongs_to_m2_not_m1",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_schema_version_must_be_exactly_1",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_missing_text_is_rejected",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_non_string_text_is_rejected",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_segments_must_be_a_list",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_segments_items_must_be_objects",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_segment_missing_text_is_rejected",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_segment_non_string_text_is_rejected",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_segment_timing_must_be_numeric_or_null",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_segment_start_as_string_is_rejected",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_missing_timing_is_not_fabricated_as_zero",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_explicit_null_timing_stays_null_or_absent_but_never_zero",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_segment_without_any_timing_is_accepted_but_unfabricated",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_missing_timing_round_trips_without_zero",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_integer_timing_is_accepted",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_speaker_must_be_string_or_null",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_speaker_defaults_to_none_when_absent",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_every_required_result_field_is_enforced",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_identity_fields_must_be_strings",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_non_object_documents_are_rejected",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_contracts.py",
+  "test": "test_validated_result_is_deterministic_for_fingerprints",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_j5_public_columns.py",
+  "test": "test_a_new_plane_job_reports_unknown_progress_as_null",
+  "bucket": "http"
+ },
+ {
+  "group": "contracts",
+  "file": "test_j5_public_columns.py",
+  "test": "test_a_real_zero_and_a_real_half_are_both_visible",
+  "bucket": "http"
+ },
+ {
+  "group": "contracts",
+  "file": "test_j5_public_columns.py",
+  "test": "test_a_historical_job_keeps_reading_the_legacy_column",
+  "bucket": "http"
+ },
+ {
+  "group": "contracts",
+  "file": "test_j5_public_columns.py",
+  "test": "test_the_progress_read_path_never_falls_back_for_a_new_plane_job",
+  "bucket": "http"
+ },
+ {
+  "group": "contracts",
+  "file": "test_j5_public_columns.py",
+  "test": "test_upstream_is_rendered_from_the_row_not_a_constant",
+  "bucket": "http"
+ },
+ {
+  "group": "contracts",
+  "file": "test_j5_public_columns.py",
+  "test": "test_no_module_hardcodes_a_provider_constant",
+  "bucket": "http"
+ },
+ {
+  "group": "contracts",
+  "file": "test_j5_public_columns.py",
+  "test": "test_dispatch_attempts_stays_zero_across_deliveries_and_attempts",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_j5_public_columns.py",
+  "test": "test_the_public_contract_vocabulary_is_unchanged",
+  "bucket": "http"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_every_fixture_declares_the_same_pin",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_fixtures_are_sanitized",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_fixtures_contain_no_real_hosts",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_submit_capability_is_multipart_with_audio_url",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_submit_rejects_missing_and_duplicate_source",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_audio_url_only_submission_is_supported",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_async_submission_uses_the_async_form_field",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_async_accepted_response_is_202_with_exact_body",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_async_accepted_status_marker",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_async_accepted_url_templates",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_async_submit_request_shape_is_multipart",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_status_endpoint_is_live_for_tracked_requests",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_status_endpoint_404s_for_unknown_and_expired_requests",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_upstream_status_is_not_a_durability_source",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_upstream_status_vocabulary_is_not_the_facade_vocabulary",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_verbose_json_top_level_keys",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_verbose_json_segments_is_an_object_of_two_arrays",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_verbose_json_fixture_is_trimmed_to_two_segments_and_one_word",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_nested_segments_carry_text_and_optional_timing",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_word_segments_carry_word_level_timing",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_nested_result_can_be_adapted_without_fabricating_timing",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_invalid_timing_fixture_must_be_rejected_not_repaired",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_missing_upstream_timing_is_not_repaired_to_zero",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_pinned_upstream_has_no_cancel_endpoint",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_facade_must_not_assume_an_upstream_cancel",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_no_fixture_declares_a_cancel_route",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_url_policy_is_recorded",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_url_policy_denies_private_targets_by_default",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_url_policy_has_two_documented_bypasses",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_nyralei_contract.py",
+  "test": "test_facade_ssrf_policy_is_not_weaker_than_upstream",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_command_schema_accepts_the_valid_fixture",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_command_schema_rejects_the_forbidden_payload_fixture",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_command_schema_closes_the_property_set_and_bans_sensitive_names",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_command_fixture_stays_within_the_declared_message_budget",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_command_schema_matches_the_protocol_document",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_result_schema_accepts_the_valid_fixture",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_result_fixture_passes_the_frozen_canonical_validator",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_result_schema_and_contracts_agree_on_alignment_precision",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_freezes_every_internal_error_code",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_internal_error_codes_are_separate_from_the_public_vocabulary",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_ack_table_covers_every_internal_error_code",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_freezes_the_internal_routes",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_defines_worker_status_reporting",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_begin_rule_three_requires_matching_incarnation",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_begin_rule_two_checks_command_identity",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_has_terminal_priority_for_ack",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_defines_the_atomic_consumer_cutover",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_all_design_docs_agree_on_the_consumer_cutover",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_evidence_records_the_j5_cutover_and_no_j3_consumer_swap",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_schema_design_persists_the_worker_gpu_observation",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_declares_id_shapes_and_limits",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_freezes_the_command_state_set",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_records_the_single_publisher_constraint",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_internal_routes_are_not_in_the_public_snapshot",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_protocol_doc_forbids_a_second_queue_and_lease_scanner",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_schema_design_declares_the_required_tables",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_protocol_v1_design.py",
+  "test": "test_schema_design_introduces_no_lease_or_dlq_or_second_queue",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_compat_table_covers_every_public_error_code",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_compat_table_covers_every_public_state",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_compat_table_covers_every_public_route",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_compat_table_covers_every_canonical_result_field",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_compat_table_explicitly_disposes_the_j0_flagged_names",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_compat_table_declares_a_disposition_vocabulary",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_compat_table_keeps_char_unsupported",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_progress_read_path_is_explicit",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_old_submit_rows_are_historical_only",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_assertion_14_locks_the_legacy_submit_disposition_on_its_own",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_assertion_list_still_covers_the_frozen_invariants",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_public_compat_table.py",
+  "test": "test_attempt_state_vocabulary_matches_the_schema_check",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_the_capability_derivation_never_requests_word_timestamps",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_speaker_bounds_still_derive_a_real_diarization_requirement",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_the_canonical_options_have_no_word_granularity_field",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_the_openai_word_granularity_is_a_recorded_preference_not_a_capability",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_a_word_granularity_command_payload_carries_no_word_capability",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_the_internal_capability_vocabulary_stays_closed",
+  "bucket": "internal"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_the_synthetic_backend_never_claims_word_timestamps",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_the_decision_and_its_reason_stay_documented",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_missing_token_is_401_with_challenge",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_bad_or_malformed_token_is_401_with_challenge",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_bearer_scheme_is_case_insensitive_with_valid_credentials",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_bearer_scheme_case_does_not_change_an_invalid_token",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_malformed_authorization_is_401_with_challenge",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_valid_token_is_accepted",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_disabled_client_is_403",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_another_client_job_and_a_missing_job_are_indistinguishable",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_owner_scope_applies_to_every_job_route",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_cancel_is_owner_scoped",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_there_is_no_second_authentication_scheme",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_error_spec_table_matches_the_contract_vocabulary",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_error_envelope_shape_is_always_the_same",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_validation_failure_is_400_and_does_not_echo_the_input",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_validation_failure_does_not_echo_a_path_like_value",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_unexpected_exception_is_500_internal_error_without_leaking",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_every_facade_route_is_a_sync_endpoint",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_sync_endpoint_store_error_is_a_unified_envelope",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_sync_endpoint_api_error_is_a_unified_envelope",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_sync_endpoint_unexpected_error_is_500_without_leaking_internals",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_a_second_error_path_would_be_caught_by_dropping_the_handlers",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_store_exceptions_map_to_the_documented_public_errors",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_store_failure_message_never_names_the_database",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_malformed_cursor_from_the_store_is_400",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_valid_inbound_request_id_is_echoed",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_illegal_inbound_request_id_is_replaced",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_non_ascii_request_id_is_not_accepted_by_the_matcher",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_response_always_carries_a_request_id",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_request_id_is_consistent_between_header_and_envelope",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_limit_out_of_range_is_400",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_limit_in_range_is_200",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_default_limit_is_50",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_unknown_status_is_400",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_accepts_every_public_status",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_status_filter_selects_only_that_status",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_cursor_pages_without_duplicates_or_gaps",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_cursor_is_opaque_and_rejects_garbage",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_is_owner_scoped",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_list_ordering_is_stable_by_created_at_then_id",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_returns_202_with_the_canonical_queued_job",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_created_job_is_readable_listable_and_dispatchable",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_created_job_result_and_artifact_are_still_409",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_created_job_can_be_cancelled",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_url_returns_202_with_a_queued_job_and_no_url",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_url_replays_the_same_job_for_the_same_key",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_url_with_the_same_key_and_a_different_url_is_409",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_url_error_matrix_uses_the_unified_envelope",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_url_refusals_all_use_one_envelope",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_url_requires_authentication",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_url_is_owner_scoped",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_the_url_source_logging_and_metrics_carry_no_url",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_passthrough_stores_only_the_identity_and_downloads_nothing",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_passthrough_stores_the_version_id_when_given",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_relay_downloads_the_object_and_records_the_digest",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_relay_reuses_the_url_channel_limits",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_relay_does_not_follow_a_redirect",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_rejects_a_bucket_the_facade_is_not_configured_for",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_rejects_a_missing_or_illegal_key",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_without_configured_garage_is_503_retryable",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_readyz_reports_unconfigured_garage_without_failing",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_readyz_reports_configured_garage",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_replays_the_same_job_for_the_same_identity",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_with_the_same_key_and_a_different_version_is_409",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_with_the_same_key_and_a_different_key_path_is_409",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_conflict_is_409_even_when_only_an_option_differs",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_requires_authentication",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_is_owner_scoped",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_never_leaks_a_presigned_url_anywhere",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_rejects_a_client_supplied_url_field",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_relay_refuses_a_presigner_that_answers_another_host",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_relay_surfaces_a_presigner_failure_as_503",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_relay_failure_maps_a_transport_error_to_source_unreachable",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_with_a_passthrough_replay_never_writes_a_second_row",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_rejects_an_illegal_idempotency_key",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_from_object_reports_the_canonical_options_in_the_job",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_never_leaks_a_storage_path_or_upstream_detail",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_is_owner_scoped",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_requires_authentication",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_with_an_idempotency_key_replays_the_same_job",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_with_the_same_key_and_new_content_is_409",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_rejects_an_illegal_idempotency_key",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_without_a_file_is_400",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_of_an_empty_file_is_400",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_over_the_payload_limit_is_413",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_with_an_illegal_option_is_400",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_error_envelope_carries_the_route_template",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_with_an_unwritable_storage_is_507",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_options_are_persisted_and_returned",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_defaults_the_model_from_settings",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_openai_compatible_route_returns_an_async_canonical_job",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_openai_compatible_route_rejects_an_unknown_format_with_the_facade_envelope",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_openai_compatible_route_ignores_fields_it_does_not_support_yet",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_stores_no_client_filename_on_disk",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_input_is_fully_written_before_the_202",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_job_document_matches_the_canonical_shape",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_job_document_never_exposes_upstream_phase_as_status",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_job_document_hides_internal_reconciliation_fields",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_job_timestamps_are_rfc3339_utc",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_cancel_queued_job_succeeds",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_cancel_submitting_job_succeeds",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_second_cancel_is_idempotent",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_cancel_terminal_job_is_409",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_cancel_processing_is_local_best_effort",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_cancel_unknown_job_is_404",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_result_not_ready_is_409",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_completed_result_matches_the_stored_artifact",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_completed_job_exposes_relative_artifact_locators",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_artifacts_stream_with_the_documented_media_type",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_unknown_artifact_name_is_400",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_artifact_not_ready_is_409",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_completed_job_without_locator_is_500",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_missing_artifact_file_is_500",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_result_with_mismatched_hash_is_500",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_locator_escape_is_refused",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_absolute_locator_is_refused",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_traversal_to_a_real_outside_file_is_refused",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_symlink_escape_is_refused",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_symlinked_file_escape_is_refused",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_valid_locator_inside_a_subdirectory_still_works",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_openapi_paths_are_exactly_the_public_route_set",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_no_worker_or_internal_route_exists",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_openapi_document_has_no_worker_auth_scheme",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_scan_would_fail_if_a_worker_route_were_added",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_route_table_contains_no_worker_module",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_healthz_is_200_and_does_not_check_dependencies",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_readyz_is_200_when_everything_is_configured",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_readyz_is_503_when_migrations_are_not_applied",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_readyz_is_503_when_storage_is_not_writable",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_readyz_is_503_when_upstream_configuration_is_missing",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_readyz_leaves_no_probe_file_behind",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_metrics_endpoint_is_200_and_prometheus_shaped",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_metrics_uses_route_templates_not_real_ids",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_metrics_never_contains_secrets_urls_or_filenames",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_metrics_renders_even_with_no_traffic",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_render_prometheus_escapes_label_values",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_render_prometheus_buckets_are_cumulative",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_route_label_helper_collapses_unmatched_requests",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_request_logging_carries_no_secret",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_unhandled_exception_logs_a_traceback_but_not_a_path_in_the_body",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_log_event_drops_disallowed_fields",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_health_and_metrics_do_not_log_secrets",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_request_logging_carries_no_secret",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_failed_upload_request_logging_carries_no_secret",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_never_logs_the_fingerprint",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_upload_input_bytes_never_reach_a_log_record",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_missing_required_variable_refuses_startup",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_illegal_value_refuses_startup",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_single_process_must_be_explicitly_true",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_single_process_true_is_accepted",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_multiple_workers_are_refused",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_single_worker_environment_is_accepted",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_env_injection_is_complete_and_does_not_read_os_environ",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_settings_repr_never_contains_a_token",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_settings_repr_hides_paths",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_redacted_reports_secret_presence_without_the_secret",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_absent_optional_secret_redacts_to_none",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_every_registered_secret_field_is_redacted_enumerated",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_defaults_match_the_documented_values",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_a_garage_deployment_requires_the_endpoint_the_bucket_and_both_credential_halves",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_garage_mode_accepts_only_the_two_documented_values",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_garage_path_style_and_ttl_are_parsed",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_garage_secrets_are_never_printed",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_allowed_source_hosts_are_parsed_and_normalised",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_pydantic_and_multipart_are_not_runtime_dependencies_of_this_package",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_public_api.py",
+  "test": "test_this_module_contains_no_obvious_secret_material",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_core_scenario_completes_every_stage",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_replay_returns_the_same_job_and_identical_artifacts",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_restart_preserves_state_and_correlation",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_core_scenario_never_submits_twice",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_a_rebuilt_facade_reads_the_same_artifacts_from_disk",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_disconnect_leaves_the_job_reconciling",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_disconnect_retires_the_outbox_command",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_uncertainty_ttl_fails_the_job_retryable",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_disconnect_never_produces_a_second_post",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_disconnect_status_sequence_has_no_resurrection",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_reconciler_queries_result_before_status",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_two_404s_are_unknown_not_a_licence_to_resubmit",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_neither_leg_of_the_uncertainty_scenario_submits_twice",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_smoke_report_contains_no_secret_url_or_path",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_m1_restart_reconcile.py",
+  "test": "test_the_smoke_masks_every_identifier",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_every_supported_response_format_is_accepted",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_response_format_defaults_to_json",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_unsupported_response_format_is_400_invalid_request",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_response_format_subset_matches_the_module_constant",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_empty_response_format_is_treated_as_absent",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_supported_granularities_are_accepted",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_repeated_granularity_field_keeps_only_the_last_value",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_comma_separated_granularity_field_is_read_as_a_list",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_comma_separated_list_containing_char_is_still_refused",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_field_without_the_square_brackets_is_also_accepted",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_char_is_400_unsupported_option",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_char_is_refused_alongside_a_supported_granularity",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_any_other_granularity_is_400_unsupported_option",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_empty_granularity_value_is_400_invalid_request",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_illegal_option_is_refused_before_the_upload_is_stored",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_granularity_subset_matches_the_module_constant",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_list_of_granularities_is_deduplicated_and_order_preserving",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_list_containing_char_is_refused",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_absent_granularity_defaults_to_segment_without_recording_it",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_non_string_granularity_is_400_invalid_request",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_default_response_format_is_json",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_non_string_response_format_is_400_invalid_request",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_sync_switch_is_checked_before_any_field",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_unknown_error_code_cannot_be_constructed",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_artifact_preference_always_keeps_the_canonical_json",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_artifact_preference_maps_each_format_to_its_artifact",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_job_metadata_records_nothing_for_a_plain_request",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_job_metadata_records_the_preference_when_it_is_not_the_default",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_requested_response_format_is_recorded_on_the_job",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_json_request_records_that_only_the_canonical_json_is_wanted",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_client_metadata_is_preserved_and_the_preference_is_not_forgeable",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_openai_entry_point_shares_the_canonical_idempotency_scope",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_different_response_format_under_the_same_key_is_a_conflict",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_same_openai_request_replayed_returns_the_same_job",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_openai_entry_point_is_always_asynchronous",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_sync_switch_defaults_to_false",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_sync_switch_reads_from_the_environment",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_bogus_sync_switch_refuses_startup",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_sync_enabled_answers_400_unsupported_option",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_sync_enabled_does_not_affect_the_canonical_route",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_sync_enabled_is_refused_before_a_malformed_request_is_diagnosed",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_completed_job_serves_the_canonical_result",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_every_generated_artifact_is_served_with_its_media_type",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_served_artifacts_agree_with_each_other",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_json_artifact_bytes_are_exactly_the_result_body",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_ungenerated_srt_is_404_not_found",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_job_view_only_advertises_artifacts_that_exist",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_upstream_copy_is_stored_but_never_served",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_unknown_artifact_name_is_400_invalid_request",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_incomplete_job_answers_409_for_every_artifact",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_completed_job_without_a_locator_is_500",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_every_artifact_error_uses_the_one_envelope",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_log_records_carry_no_body_token_or_path",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_refusal_path_logs_nothing_from_the_document",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_raising_recorder_logs_a_class_name_not_the_document",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_logging_helper_rejects_a_transcript_body",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_metrics_carry_no_body_token_or_path",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_an_error_message_never_echoes_the_response_format",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_a_granularity_refusal_never_echoes_the_value",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_openai_compat.py",
+  "test": "test_the_repository_holds_no_runtime_artifact_for_these_tests",
+  "bucket": "http"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_building_an_app_does_not_start_a_dispatcher",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_the_lifespan_starts_and_stops_the_dispatcher",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_a_dispatcher_start_failure_is_reported_not_fatal",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_readyz_reports_an_enabled_running_dispatcher",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_readyz_marks_a_disabled_dispatcher_as_informational",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_the_dispatcher_check_never_leaks_a_path_or_a_job_id",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_metrics_publishes_the_dispatch_counters",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_metrics_carry_no_identity_labels",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_every_declared_counter_is_rendered",
+  "bucket": "internal"
+ },
+ {
+  "group": "e2e",
+  "file": "test_wp5_dispatcher_wiring.py",
+  "test": "test_the_metrics_body_carries_no_credential_material",
+  "bucket": "internal"
+ }
+]

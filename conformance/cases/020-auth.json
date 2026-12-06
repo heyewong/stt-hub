@@ -1,0 +1,41 @@
+[
+  {
+    "id": "unauthorized-missing-token",
+    "title": "没有 Bearer 令牌时返回 401 + 标准错误封套",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/v1/transcriptions", "auth": "none" },
+    "expect": {
+      "status": 401,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "unauthorized" }, "error.retryable": { "equals": false } }
+    }
+  },
+  {
+    "id": "unauthorized-bad-token",
+    "title": "令牌无效时也返回 401，且不区分「无效」与「缺失」",
+    "comment": "实现不得通过错误码泄露令牌是否存在，两者都必须是 unauthorized。",
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions",
+      "auth": "none",
+      "headers": { "Authorization": "Bearer conformance-not-a-real-token" }
+    },
+    "expect": {
+      "status": 401,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "unauthorized" } }
+    }
+  },
+  {
+    "id": "not-found-job",
+    "title": "不存在的任务返回 404 not_found",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/v1/transcriptions/tr_00000000000000000000000000000000", "auth": "client" },
+    "expect": {
+      "status": 404,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "not_found" } }
+    }
+  }
+]

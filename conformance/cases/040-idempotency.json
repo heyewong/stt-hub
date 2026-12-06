@@ -1,0 +1,62 @@
+[
+  {
+    "id": "idempotency-first",
+    "title": "带 Idempotency-Key 首次创建返回 202",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "headers": { "Idempotency-Key": "{{idem_key}}" },
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "language": "zh" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": { "id": { "matches": "^tr_[0-9a-f]{32}$" } }
+    },
+    "capture": { "job_id_idem": "id" }
+  },
+  {
+    "id": "idempotency-replay",
+    "title": "相同 key + 相同指纹重放：返回同一个 job id",
+    "comment": "去重是契约要求：同一 key 同指纹不得产生第二个任务。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "headers": { "Idempotency-Key": "{{idem_key}}" },
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "language": "zh" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": { "id": { "equals_var": "job_id_idem" } }
+    }
+  },
+  {
+    "id": "idempotency-conflict",
+    "title": "相同 key + 不同指纹：409 idempotency_conflict",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "headers": { "Idempotency-Key": "{{idem_key}}" },
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "language": "en" }
+      }
+    },
+    "expect": {
+      "status": 409,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "idempotency_conflict" } }
+    }
+  }
+]

@@ -1,0 +1,197 @@
+[
+  {
+    "id": "list-default",
+    "title": "默认列表返回分页封套与完整任务对象",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/v1/transcriptions", "auth": "client" },
+    "expect": {
+      "status": 200,
+      "json": {
+        "data": { "type": "array", "len_lte": 100 },
+        "next_cursor": { "nullable_type": "string" }
+      }
+    }
+  },
+  {
+    "id": "list-limit-honored",
+    "title": "limit 生效：返回条数不超过 limit",
+    "mutates": false,
+    "variants": [
+      { "limit": "1" },
+      { "limit": "2" },
+      { "limit": "100" }
+    ],
+    "request": { "method": "GET", "path": "/v1/transcriptions?limit={{limit}}", "auth": "client" },
+    "expect": {
+      "status": 200,
+      "json": { "data": { "type": "array", "len_lte": "{{limit}}" } }
+    }
+  },
+  {
+    "id": "list-limit-out-of-range",
+    "title": "limit 越界或非数字：400 invalid_request",
+    "comment": "1..100 是闭区间；0、101、-1、abc 全部拒绝，不允许静默夹到边界。",
+    "mutates": false,
+    "variants": [
+      { "limit": "0" },
+      { "limit": "101" },
+      { "limit": "-1" },
+      { "limit": "abc" },
+      { "limit": "" }
+    ],
+    "request": { "method": "GET", "path": "/v1/transcriptions?limit={{limit}}", "auth": "client" },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "list-status-filter",
+    "title": "status 过滤只返回该状态的任务",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/v1/transcriptions?status=completed&limit=20", "auth": "client" },
+    "expect": {
+      "status": 200,
+      "json": {
+        "data": {
+          "type": "array",
+          "each_path": { "paths": ["status", "object"], "assert": { "type": "string" } }
+        }
+      }
+    }
+  },
+  {
+    "id": "list-status-filter-values",
+    "title": "每种公开状态都可作为过滤值",
+    "mutates": false,
+    "variants": [
+      { "status": "queued" },
+      { "status": "submitting" },
+      { "status": "processing" },
+      { "status": "completed" },
+      { "status": "failed" },
+      { "status": "cancelled" }
+    ],
+    "request": { "method": "GET", "path": "/v1/transcriptions?status={{status}}&limit=5", "auth": "client" },
+    "expect": {
+      "status": 200,
+      "json": {
+        "data": {
+          "type": "array",
+          "none_match": { "path": "status", "assert": { "not_equals": "{{status}}" } }
+        }
+      }
+    }
+  },
+  {
+    "id": "list-status-invalid",
+    "title": "非法 status 值：400 invalid_request",
+    "mutates": false,
+    "variants": [
+      { "status": "bogus" },
+      { "status": "assigned" },
+      { "status": "" }
+    ],
+    "request": { "method": "GET", "path": "/v1/transcriptions?status={{status}}", "auth": "client" },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "list-cursor-invalid",
+    "title": "非法 cursor：400 invalid_request，不回退成第一页",
+    "comment": "静默忽略非法 cursor 会把分页错误伪装成重复数据，必须显式拒绝。",
+    "mutates": false,
+    "variants": [
+      { "cursor": "not-a-cursor" },
+      { "cursor": "AAA" },
+      { "cursor": "" }
+    ],
+    "request": { "method": "GET", "path": "/v1/transcriptions?limit=1&cursor={{cursor}}", "auth": "client" },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "list-page-1",
+    "title": "分页第一页：记录游标与首元素",
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions?limit=1&status=completed",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": { "data": { "type": "array", "len_lte": 1 } }
+    },
+    "capture": { "cursor_1": "next_cursor", "first_id": "data.0.id" }
+  },
+  {
+    "id": "list-page-2",
+    "title": "分页第二页：不重复第一页的元素",
+    "depends_on": ["list-page-1"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions?limit=1&status=completed&cursor={{cursor_1}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "data": {
+          "type": "array",
+          "len_lte": 1,
+          "none_match": { "path": "id", "assert": { "equals_var": "first_id" } }
+        }
+      }
+    }
+  },
+  {
+    "id": "list-unknown-query-ignored",
+    "title": "未知查询参数被忽略而不是报错（向前兼容）",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/v1/transcriptions?foo=bar&limit=1", "auth": "client" },
+    "expect": {
+      "status": 200,
+      "json": { "data": { "type": "array" } }
+    }
+  },
+{
+  "id": "list-every-item-has-required-keys",
+  "title": "列表里的每一项都带必需键（逐项断言，而不是只看第一条）",
+  "comment": "`items` 算子此前实现了却没有用例。列表最容易出问题的地方是「第一条对、后面缺字段」，所以逐项检查而不是抽查。",
+  "depends_on": [
+    "job-reaches-completed"
+  ],
+  "mutates": false,
+  "request": {
+    "method": "GET",
+    "path": "/v1/transcriptions?limit=5",
+    "auth": "client"
+  },
+  "expect": {
+    "status": 200,
+    "json": {
+      "data": {
+        "type": "array",
+        "len_gte": 1,
+        "items": {
+          "has_keys": {
+            "id": null,
+            "object": null,
+            "status": null,
+            "created_at": null
+          }
+        }
+      }
+    }
+  }
+}
+]

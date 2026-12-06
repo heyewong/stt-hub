@@ -1,0 +1,34 @@
+# 旁路部署用的「预编译二进制」镜像。
+#
+# 为什么不用同目录下的多段 Dockerfile：NAS 拉不动 Docker Hub 的 rust 镜像（实测
+# `docker build` 停在 `Pulling fs layer` 11 分钟不动，日志不再增长）。这台 NAS 上已有的
+# `stt-hub-server:j8` 是 Debian 13（glibc 2.41），比 WSL 编出来的二进制要求的 2.39 新，
+# 可以直接当运行时底座——不用拉任何东西。
+#
+# 代价写在明处：镜像体积跟着底座走（~175 MB），不是「Rust 服务端只有几 MB」那个数字。
+# 要拿到小镜像，需要在能访问 registry 的机器上用多段 Dockerfile 重编。
+#
+# 构建（先用 scripts/build_rust_server.sh 产出 dist/rust-server/ 二进制）：
+#   docker build -f deploy/rust-server/Dockerfile.prebuilt -t stt-hub-rs:dev .
+
+FROM stt-hub-server:j8
+
+# 底座已经带好非 root 用户 stt-hub(10001) 并默认以它运行，这里复用，不再新建
+# （实测 useradd 会分别撞上 cannot lock /etc/passwd 与 UID not unique）。
+USER root
+RUN mkdir -p /data && chown 10001:10001 /data
+
+COPY --chown=10001:10001 dist/rust-server/stt-hub-server-linux-amd64 /usr/local/bin/stt-hub-server
+RUN chmod 0755 /usr/local/bin/stt-hub-server
+
+USER 10001:10001
+WORKDIR /home/stt-hub
+
+ENV STT_RUST_PORT=8080 \
+    STT_RUST_BIND=0.0.0.0 \
+    STT_RUST_STORE=sqlite \
+    STT_RUST_DB=/data/jobs.db \
+    STT_RUST_STORAGE=/data/storage
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/stt-hub-server"]

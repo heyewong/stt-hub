@@ -1,0 +1,277 @@
+[
+  {
+    "id": "openai-granularity-repeated-keeps-last",
+    "title": "重复的 timestamp_granularities[] 只保留最后一个值",
+    "comment": "真实 wire 上同名字段出现两次；实现取最后一个，不是合并、也不是报错。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": {},
+        "repeat": [
+          ["timestamp_granularities[]", "segment"],
+          ["timestamp_granularities[]", "word"]
+        ]
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "metadata.openai.timestamp_granularities": { "equals": ["word"] },
+        "metadata.openai.timestamp_granularities_given": { "equals": true }
+      }
+    }
+  },
+  {
+    "id": "openai-granularity-comma-list",
+    "title": "逗号分隔的粒度被读成列表",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "timestamp_granularities[]": "segment,word" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": { "metadata.openai.timestamp_granularities": { "equals": ["segment", "word"] } }
+    }
+  },
+  {
+    "id": "openai-granularity-no-brackets",
+    "title": "不带 [] 的字段名也被接受",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "timestamp_granularities": "word" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": { "metadata.openai.timestamp_granularities": { "equals": ["word"] } }
+    }
+  },
+  {
+    "id": "openai-granularity-dedup-preserving-order",
+    "title": "粒度去重且保序：segment,word,word → [segment, word]",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "timestamp_granularities[]": "segment,word,word" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": { "metadata.openai.timestamp_granularities": { "equals": ["segment", "word"] } }
+    }
+  },
+  {
+    "id": "openai-granularity-mixed-char",
+    "title": "合法粒度里混入 char：整体拒绝，unsupported_option",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "timestamp_granularities[]": "segment,char" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "unsupported_option" } }
+    }
+  },
+  {
+    "id": "openai-granularity-empty-value",
+    "title": "空的粒度值是 invalid_request（不是 unsupported_option）",
+    "comment": "空值 = 请求没写对；非法取值 = 能力不支持。两者错误码不同，别合并。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "timestamp_granularities[]": "" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "openai-empty-response-format-is-absent",
+    "title": "空 response_format 等同未传：按 json 处理，不写 metadata",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "response_format": "" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": { "metadata": { "equals": {} } }
+    }
+  },
+  {
+    "id": "openai-metadata-not-forgeable",
+    "title": "client metadata 里的 openai 块被服务端覆盖",
+    "comment": "客户端伪造 response_format=srt，实际按 text 执行且回显 text——偏好不可伪造。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": {
+          "response_format": "text",
+          "metadata": "{\"openai\":{\"response_format\":\"srt\"},\"client\":\"conformance\"}"
+        }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "metadata.openai.response_format": { "equals": "text" },
+        "metadata.client": { "equals": "conformance" }
+      }
+    }
+  },
+  {
+    "id": "openai-idem-first",
+    "title": "OpenAI 面首次带 key 创建：202",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "headers": { "Idempotency-Key": "{{idem_key_openai}}" },
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "response_format": "json" }
+      }
+    },
+    "expect": { "status": 202, "json": { "id": { "matches": "^tr_[0-9a-f]{32}$" } } },
+    "capture": { "openai_idem_job": "id" }
+  },
+  {
+    "id": "openai-idem-format-conflict",
+    "title": "同一 key、不同 response_format：409 idempotency_conflict",
+    "comment": "指纹把偏好算进去了，所以换格式就是换请求，不能重放。",
+    "depends_on": ["openai-idem-first"],
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "auth": "client",
+      "headers": { "Idempotency-Key": "{{idem_key_openai}}" },
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "response_format": "text" }
+      }
+    },
+    "expect": {
+      "status": 409,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "idempotency_conflict" } }
+    }
+  },
+  {
+    "id": "openai-job-result-links",
+    "title": "完成后的任务文档带 result 链接，且三个产物都可取",
+    "comment": "result.json 指向 /result，txt/srt 指向 /artifact/{fmt}——与路由表一致（DEF-001 修复后；此前曾指向不存在的 /result/artifact/{fmt}）。",
+    "depends_on": ["openai-idem-first"],
+    "mutates": false,
+    "poll": {
+      "path": "/v1/transcriptions/{{openai_idem_job}}",
+      "until": { "status": { "equals": "completed" } },
+      "timeout_s": 120,
+      "interval_s": 1
+    },
+    "expect_after": {
+      "status": 200,
+      "json": {
+        "result.json": { "matches": "/v1/transcriptions/tr_[0-9a-f]{32}/result$" },
+        "result.txt": { "matches": "/artifact/txt$" },
+        "result.srt": { "matches": "/artifact/srt$" }
+      }
+    }
+  },
+  {
+    "id": "artifact-not-ready-conflict",
+    "title": "任务未完成时取产物：409 invalid_state",
+    "comment": "与 404 不同：任务存在但产物还没生成，是状态冲突不是找不到。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } }
+      }
+    },
+    "expect": { "status": 202 },
+    "capture": { "fresh_job": "id" }
+  },
+  {
+    "id": "artifact-not-ready-for-fresh-job",
+    "title": "刚建好的任务取产物立刻 409",
+    "depends_on": ["artifact-not-ready-conflict"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{fresh_job}}/artifact/json",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 409,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_state" } }
+    }
+  },
+  {
+    "id": "artifact-unknown-name",
+    "title": "未知产物名：400 invalid_request",
+    "depends_on": ["artifact-not-ready-conflict"],
+    "mutates": false,
+    "variants": [
+      { "name": "bogus" },
+      { "name": "JSON" },
+      { "name": "vtt" }
+    ],
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{fresh_job}}/artifact/{{name}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  }
+]

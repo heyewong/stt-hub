@@ -1,0 +1,56 @@
+{
+  "$comment": "环境画像：某个部署形态缺什么前置条件，逐条写明原因与补救条件。命中的用例记为 SKIP（打印原因），不是 PASS、也不是 FAIL——因为「测不了」和「测过了」必须能区分开，否则绿会变成一句空话。",
+  "profiles": [
+    {
+      "name": "full",
+      "description": "完整环境：Server + GPU Worker + Garage + operator token。此时不该有任何跳过。",
+      "skip": []
+    },
+    {
+      "name": "local-no-worker",
+      "description": "本机 Python 实例：STT_HUB_JS_PUBLISHER_ENABLED=false、无 GPU Worker、无 Garage、无 operator token。用于验证「除依赖外部服务的部分外，当前代码全绿」。",
+      "skip": [
+        {
+          "case": "readyz-ready",
+          "reason": "本机实例没有 worker 与 garage 检查项，/readyz 的 checks 为空数组",
+          "remedy": "接入 worker 心跳与 garage 探针（或 STT_HUB_GARAGE_* 配置齐全）后此用例自然恢复"
+        },
+        {
+          "case": "job-reaches-completed",
+          "reason": "publisher 关闭且没有消费者，任务停在 queued",
+          "remedy": "起 NATS JetStream + worker（或打开 publisher 指向真实 broker）"
+        },
+        {
+          "case": "list-page-1",
+          "reason": "依赖已完成任务产生非空列表；无 worker 时列表为空",
+          "remedy": "同上"
+        },
+        {
+          "case": "openai-job-result-links",
+          "reason": "产物在三段式完成流程之后才写；无 worker 时任务不会完成",
+          "remedy": "同上"
+        },
+        {
+          "case": "object-source-missing-fields",
+          "reason": "STT_HUB_GARAGE_* 未配置，from-object 端点在本实例上不可用",
+          "remedy": "配置 STT_HUB_GARAGE_ENDPOINT/BUCKET/凭据"
+        },
+        {
+          "case": "object-source-wrong-type",
+          "reason": "同上：garage 源未配置",
+          "remedy": "同上"
+        },
+        {
+          "case": "object-source-no-echo",
+          "reason": "同上：garage 源未配置",
+          "remedy": "同上"
+        },
+        {
+          "case": "forbidden-operator-surface",
+          "reason": "本机没有 operator token，/operator 系列的拒绝原因不是 403 forbidden",
+          "remedy": "配置 STT_HUB_OPERATOR_TOKEN 后恢复（这一条同时验证「跨租户 token 隔离」）"
+        }
+      ]
+    }
+  ]
+}

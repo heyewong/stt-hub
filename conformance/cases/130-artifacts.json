@@ -1,0 +1,177 @@
+[
+  {
+    "id": "result-json-canonical",
+    "title": "GET /result 返回规范结果文档",
+    "depends_on": ["job-reaches-completed"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/result",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "schema_version": { "equals": "1" },
+        "alignment_precision": { "in": ["segment", "word"] },
+        "segments": { "type": "array", "len_gte": 1 },
+        "segments.0.text": { "type": "string", "len_gte": 1 }
+      }
+    },
+    "capture": {
+      "result_sha": "$sha256",
+      "seg0_text": "segments.0.text"
+    }
+  },
+  {
+    "id": "artifact-json-same-bytes-as-result",
+    "title": "/artifact/json 与 /result 逐字节相同",
+    "comment": "两个入口必须返回同一份字节。结构相同但字段顺序/空白不同也算不一致——客户端会当成两个版本。",
+    "depends_on": ["result-json-canonical"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/artifact/json",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "body_sha256_equals_var": "result_sha"
+    }
+  },
+  {
+    "id": "artifact-txt-carries-segment-text",
+    "title": "txt 产物包含结果的段文本",
+    "comment": "证明 txt 与 json 同源：不是另起一份转写。",
+    "depends_on": ["result-json-canonical"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/artifact/txt",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "text": { "contains": "{{seg0_text}}" }
+    }
+  },
+  {
+    "id": "artifact-srt-carries-segment-text",
+    "title": "srt 产物包含段文本且是合法 cue 格式",
+    "depends_on": ["result-json-canonical"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/artifact/srt",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "text": {
+        "matches": "\\A\\s*1\\s*\\r?\\n\\d{2}:\\d{2}:\\d{2},\\d{3} --> \\d{2}:\\d{2}:\\d{2},\\d{3}\\r?\\n",
+        "contains": "{{seg0_text}}"
+      }
+    }
+  },
+  {
+    "id": "declared-result-links-are-relative-paths",
+    "title": "任务文档里的 result 链接都是站内相对路径",
+    "comment": "链接形态是契约：客户端会直接拼 base_url。",
+    "depends_on": ["job-reaches-completed"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "result.json": { "matches": "^/v1/transcriptions/tr_[0-9a-f]{32}/result$" },
+        "result.txt": { "matches": "^/v1/transcriptions/tr_[0-9a-f]{32}/" },
+        "result.srt": { "matches": "^/v1/transcriptions/tr_[0-9a-f]{32}/" }
+      }
+    }
+  },
+  {
+    "id": "declared-txt-link-resolves",
+    "title": "任务文档声明的 txt 链接指向真实路由",
+    "comment": "DEF-001 已修。这条用例原本硬编码 /result/artifact/txt 并标 KNOWN；现在它断言「文档声明的值必须等于真实路由」，下一条再跟着这个值去请求——硬编码路径会让实现在改链接时假通过。",
+    "depends_on": ["job-reaches-completed"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}",
+      "auth": "client"
+    },
+    "capture": { "txt_link": "result.txt" },
+    "expect": {
+      "status": 200,
+      "json": {
+        "result.txt": { "matches": "^/v1/transcriptions/tr_[0-9a-f]{32}/artifact/txt$" }
+      }
+    }
+  },
+  {
+    "id": "declared-txt-link-follows",
+    "title": "跟着文档声明的 txt 链接真的取到内容",
+    "comment": "只有「跟着声明走」才能证明链接可用；断言 status 200 之外还要 content-type，避免被一个总是回 200 的路由骗过。",
+    "depends_on": ["declared-txt-link-resolves"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "{{txt_link}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "headers": { "content-type": { "contains": "text/plain" } }
+    }
+  },
+  {
+    "id": "declared-srt-link-resolves",
+    "title": "任务文档声明的 srt 链接指向真实路由",
+    "comment": "DEF-001 的第二个入口，同一条修法。",
+    "depends_on": ["job-reaches-completed"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}",
+      "auth": "client"
+    },
+    "capture": { "srt_link": "result.srt" },
+    "expect": {
+      "status": 200,
+      "json": {
+        "result.srt": { "matches": "^/v1/transcriptions/tr_[0-9a-f]{32}/artifact/srt$" }
+      }
+    }
+  },
+  {
+    "id": "declared-srt-link-follows",
+    "title": "跟着文档声明的 srt 链接真的取到内容",
+    "depends_on": ["declared-srt-link-resolves"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "{{srt_link}}",
+      "auth": "client"
+    },
+    "expect": { "status": 200 }
+  },
+  {
+    "id": "artifact-txt-via-short-path",
+    "title": "实际可用的 txt 路径：/artifact/txt",
+    "depends_on": ["job-reaches-completed"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/artifact/txt",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "headers": { "content-type": { "contains": "text/plain" } }
+    }
+  }
+]

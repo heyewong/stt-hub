@@ -1,0 +1,198 @@
+[
+  {
+    "id": "url-source-invalid-scheme",
+    "title": "非 http(s) 的 URL 源一律拒绝",
+    "comment": "file:// 尤其重要：一旦放行就是任意本地文件读取。",
+    "mutates": false,
+    "variants": [
+      { "u": "ftp://example.com/a.wav" },
+      { "u": "file:///etc/passwd" },
+      { "u": "not-a-url" },
+      { "u": "" },
+      { "u": "javascript:alert(1)" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/from-url",
+      "auth": "client",
+      "json": { "source": { "type": "url", "url": "{{u}}" } }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "url-source-blocked-address",
+    "title": "回环 / 私网 / 链路本地地址一律拒绝（SSRF）",
+    "comment": "169.254.169.254 是云元数据端点，最典型的 SSRF 目标。",
+    "mutates": false,
+    "variants": [
+      { "u": "http://127.0.0.1:8188/healthz" },
+      { "u": "http://localhost:8188/healthz" },
+      { "u": "http://10.0.0.1/a.wav" },
+      { "u": "http://<lan-ip-e>:8188/healthz" },
+      { "u": "http://169.254.169.254/latest/meta-data/" },
+      { "u": "http://[::1]:8188/healthz" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/from-url",
+      "auth": "client",
+      "json": { "source": { "type": "url", "url": "{{u}}" } }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "url-source-no-echo",
+    "title": "拒绝信息不回显源地址",
+    "comment": "错误 message 是安全摘要：泄露主机名等于把内网拓扑写给调用方。",
+    "mutates": false,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/from-url",
+      "auth": "client",
+      "json": {
+        "source": { "type": "url", "url": "https://conformance-secret-host.internal.example/a.wav" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": { "equals": "invalid_request" },
+        "error.message": { "not_contains": "conformance-secret-host" }
+      }
+    }
+  },
+  {
+    "id": "url-source-missing-source",
+    "title": "缺少 source 对象：400 invalid_request",
+    "mutates": false,
+    "request": { "method": "POST", "path": "/v1/transcriptions/from-url", "auth": "client", "json": {} },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": { "equals": "invalid_request" },
+        "error.message": { "contains": "source" }
+      }
+    }
+  },
+  {
+    "id": "url-source-wrong-type",
+    "title": "from-url 收到 garage 类型：400，不跨端点兜底",
+    "mutates": false,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/from-url",
+      "auth": "client",
+      "json": { "source": { "type": "garage", "bucket": "stt-hub", "key": "a.wav" } }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "object-source-missing-fields",
+    "title": "garage 源缺字段或空值：400 invalid_request",
+    "mutates": false,
+    "variants": [
+      { "body": { "source": { "type": "garage", "key": "a.wav" } } },
+      { "body": { "source": { "type": "garage", "bucket": "stt-hub" } } },
+      { "body": { "source": { "type": "garage", "bucket": "stt-hub", "key": "" } } }
+    ],
+    "request": { "method": "POST", "path": "/v1/transcriptions/from-object", "auth": "client", "json": "{{body}}" },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "object-source-wrong-type",
+    "title": "from-object 收到 url 类型：400，不跨端点兜底",
+    "mutates": false,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/from-object",
+      "auth": "client",
+      "json": { "source": { "type": "url", "url": "https://example.com/a.wav" } }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "object-source-no-echo",
+    "title": "拒绝信息不回显 bucket / key",
+    "mutates": false,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/from-object",
+      "auth": "client",
+      "json": {
+        "source": {
+          "type": "garage",
+          "bucket": "conformance-secret-bucket",
+          "key": "conformance-secret-key.wav"
+        }
+      }
+    },
+    "expect": {
+      "status_in": [400, 404, 409],
+      "validate_error_envelope": true,
+      "json": {
+        "error.message": {
+          "not_contains": "conformance-secret-bucket"
+        }
+      }
+    }
+  },
+  {
+    "id": "source-type-unknown",
+    "title": "未知 source.type：400 invalid_request",
+    "mutates": false,
+    "variants": [
+      { "t": "s3" },
+      { "t": "http" },
+      { "t": "" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/from-url",
+      "auth": "client",
+      "json": { "source": { "type": "{{t}}", "url": "https://example.com/a.wav" } }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "source-not-an-object",
+    "title": "source 不是对象：400 invalid_request",
+    "mutates": false,
+    "variants": [
+      { "body": { "source": null } },
+      { "body": { "source": "https://example.com/a.wav" } },
+      { "body": { "source": [] } }
+    ],
+    "request": { "method": "POST", "path": "/v1/transcriptions/from-url", "auth": "client", "json": "{{body}}" },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  }
+]

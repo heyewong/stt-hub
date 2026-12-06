@@ -1,0 +1,106 @@
+{
+  "$comment": "Worker 心跳的跨语言契约，与 HTTP 契约同构：spec/ 是数据，驱动一个与语言无关的检查。写入端是 Python（src/stt_hub/worker/heartbeat.py），判定端是 Rust（spike/host-agent），中间只有一个 JSON 文件。任何一端改了字段名或阈值，这里先红。",
+  "version": 1,
+  "file": {
+    "encoding": "utf-8",
+    "required_fields": ["at", "pid", "unit", "seq"],
+    "field_types": {
+      "at": "int (epoch seconds, 写入时刻)",
+      "pid": "int",
+      "unit": "str",
+      "seq": "int (进程内单调递增)"
+    },
+    "judged_field": "at",
+    "why_not_mtime": "mtime 会在复制、备份、时区换算里失真；at 是写入端自己写的"
+  },
+  "thresholds": {
+    "fresh_secs": 30,
+    "dead_secs": 120,
+    "future_clock_tolerance_secs": 60
+  },
+  "states": {
+    "healthy": "文件存在、可解析、at 不超前、年龄 <= fresh_secs",
+    "stale": "fresh_secs < 年龄 <= dead_secs",
+    "dead": "年龄 > dead_secs",
+    "missing": "文件不存在",
+    "malformed": "不可解析，或 at 超前 now + future_clock_tolerance_secs"
+  },
+  "advancing": {
+    "meaning": "本轮 (at, seq) 与上一轮是否不同；相同即停滞",
+    "unknown": "没有上一轮样本时为 null —— 是「不知道」，不是「坏了」",
+    "effect": "advancing == false 时即使年龄很小也判 bad，并触发 restart_unit"
+  },
+  "actions": {
+    "healthy": [],
+    "stale": ["restart_unit"],
+    "dead": ["ensure_keepalive", "start_unit"],
+    "missing": ["ensure_keepalive", "start_unit"],
+    "malformed": [],
+    "frozen": ["restart_unit"]
+  },
+  "action_rules": {
+    "malformed_never_acts": "内容不可信时动手可能把正常工作的 Worker 重启掉",
+    "cooldown_applies": "同一故障在 action_cooldown 窗口内只动手一次，其余记 cooldown_skip",
+    "dry_run_respects_cooldown": "dry-run 的意义是「会发生什么」，不遵守冷却就演不出真实节奏"
+  },
+  "cases": [
+    {
+      "name": "fresh-heartbeat-is-healthy",
+      "write": { "age_secs": 3, "seq": 7 },
+      "watch_secs": 0,
+      "expect": { "state": "healthy", "advancing": null, "actions": [], "ok": true }
+    },
+    {
+      "name": "stale-heartbeat-restarts-the-unit",
+      "write": { "age_secs": 45, "seq": 7 },
+      "watch_secs": 0,
+      "expect": { "state": "stale", "advancing": null, "actions": ["restart_unit"], "ok": false }
+    },
+    {
+      "name": "dead-heartbeat-rebuilds-the-session",
+      "write": { "age_secs": 200, "seq": 7 },
+      "watch_secs": 0,
+      "expect": {
+        "state": "dead",
+        "advancing": null,
+        "actions": ["ensure_keepalive", "start_unit"],
+        "ok": false
+      }
+    },
+    {
+      "name": "missing-file-is-missing-not-dead",
+      "write": null,
+      "watch_secs": 0,
+      "expect": {
+        "state": "missing",
+        "advancing": null,
+        "actions": ["ensure_keepalive", "start_unit"],
+        "ok": false
+      }
+    },
+    {
+      "name": "unparseable-file-is-malformed-and-never-acts",
+      "write": { "raw": "{ not json" },
+      "watch_secs": 0,
+      "expect": { "state": "malformed", "advancing": null, "actions": [], "ok": false }
+    },
+    {
+      "name": "future-clock-is-malformed-and-never-acts",
+      "write": { "age_secs": -300, "seq": 7 },
+      "watch_secs": 0,
+      "expect": { "state": "malformed", "advancing": null, "actions": [], "ok": false }
+    },
+    {
+      "name": "fresh-but-frozen-is-not-healthy",
+      "write": { "age_secs": 0, "seq": 7 },
+      "watch_secs": 2,
+      "expect": { "state": "healthy", "advancing": false, "actions": ["restart_unit"], "ok": false }
+    },
+    {
+      "name": "fresh-and-ticking-is-healthy-when-watched",
+      "write": { "age_secs": 0, "seq": 7, "advance_secs": 1 },
+      "watch_secs": 3,
+      "expect": { "state": "healthy", "advancing": true, "actions": [], "ok": true }
+    }
+  ]
+}

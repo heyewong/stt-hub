@@ -1,0 +1,108 @@
+[
+  {
+    "id": "cancel-fresh-job-create",
+    "title": "创建一个待取消的任务",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": { "status": { "equals": "queued" } }
+    },
+    "capture": { "cancel_job": "id" }
+  },
+  {
+    "id": "cancel-in-flight",
+    "title": "取消排队/处理中的任务：200 且立即变为 cancelled",
+    "depends_on": ["cancel-fresh-job-create"],
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/{{cancel_job}}/cancel",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "id": { "equals_var": "cancel_job" },
+        "status": { "equals": "cancelled" },
+        "cancelled_at": { "not_null": true }
+      }
+    },
+    "capture": { "first_cancelled_at": "cancelled_at" }
+  },
+  {
+    "id": "cancel-is-idempotent",
+    "title": "重复取消同一个任务：仍 200，cancelled_at 不变",
+    "comment": "与「取消已完成任务 409」不同：取消已取消是幂等的。重写时很容易把两者都做成 409。",
+    "depends_on": ["cancel-in-flight"],
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/{{cancel_job}}/cancel",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "status": { "equals": "cancelled" },
+        "cancelled_at": { "equals_var": "first_cancelled_at" }
+      }
+    }
+  },
+  {
+    "id": "cancelled-job-document-shape",
+    "title": "已取消任务的文档形状：必填键齐全，completed_at 为空",
+    "depends_on": ["cancel-in-flight"],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{cancel_job}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "id": { "equals_var": "cancel_job" },
+        "object": { "equals": "transcription" },
+        "status": { "equals": "cancelled" },
+        "source.type": { "equals": "upload" },
+        "result.json": { "is_null": true },
+        "result.txt": { "is_null": true },
+        "result.srt": { "is_null": true },
+        "error": { "is_null": true },
+        "completed_at": { "is_null": true },
+        "created_at": { "not_null": true },
+        "updated_at": { "not_null": true }
+      },
+      "has_keys": {
+        "id": null,
+        "object": null,
+        "status": null,
+        "progress": null,
+        "source": null,
+        "model": null,
+        "language": null,
+        "diarize": null,
+        "min_speakers": null,
+        "max_speakers": null,
+        "dispatch_attempts": null,
+        "upstream": null,
+        "result": null,
+        "error": null,
+        "metadata": null,
+        "created_at": null,
+        "updated_at": null,
+        "started_at": null,
+        "completed_at": null,
+        "cancelled_at": null
+      }
+    }
+  }
+]

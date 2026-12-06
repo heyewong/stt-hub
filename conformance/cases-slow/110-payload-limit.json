@@ -1,0 +1,29 @@
+[
+  {
+    "id": "payload-too-large-upload",
+    "title": "超过 262,144,000 字节：413 payload_too_large",
+    "comment": "本用例约 33 秒：服务端要先把 256MB 收完才拒绝（不是靠 Content-Length 提前短路）。放在 cases-slow/，不进默认批次。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": {
+          "file": { "fixture_bytes": 262144001, "filename": "over-limit.wav", "content_type": "audio/wav" }
+        },
+        "fields": { "model": "whisperx-large-v3" }
+      }
+    },
+    "expect": {
+      "status": 413,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": { "equals": "payload_too_large" },
+        "error.retryable": { "equals": false },
+        "error.message": { "contains": "262144000" }
+      }
+    },
+    "timeout_seconds": 180
+  }
+]

@@ -1,0 +1,105 @@
+[
+  {
+    "id": "idem-scope-create-a",
+    "title": "A 用 Idempotency-Key 建任务（租户隔离组的第一步）",
+    "comment": "幂等的作用域是 (client, key)，不是全局 key。三条用例一起证明：同租户重放拿到同一个任务，跨租户重放拿到**不同**任务。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "headers": { "Idempotency-Key": "{{idem_scope_key}}" },
+      "multipart": {
+        "file": {
+          "file": {
+            "fixture": "tone-1s.wav",
+            "filename": "idem-scope.wav",
+            "content_type": "audio/wav"
+          }
+        },
+        "fields": {}
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": { "id": { "matches": "^tr_[0-9a-f]{32}$" } }
+    },
+    "capture": { "scope_idem_job_a": "id" }
+  },
+  {
+    "id": "idem-scope-replay-same-tenant",
+    "title": "A 重放同一个 key：拿到同一个任务（202 幂等）",
+    "comment": "没有这条，跨租户那条可以靠「幂等根本没生效」通过——那等于把缺陷当特性。",
+    "mutates": true,
+    "depends_on": ["idem-scope-create-a"],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "headers": { "Idempotency-Key": "{{idem_scope_key}}" },
+      "multipart": {
+        "file": {
+          "file": {
+            "fixture": "tone-1s.wav",
+            "filename": "idem-scope.wav",
+            "content_type": "audio/wav"
+          }
+        },
+        "fields": {}
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "id": { "equals_var": "scope_idem_job_a" }
+      }
+    }
+  },
+  {
+    "id": "idem-scope-other-tenant-is-not-a-replay",
+    "title": "B 用同一个 key：建出新任务，不是重放 A 的",
+    "comment": "跨租户复用 key 既不该重放别人的任务（泄漏），也不该 409（把别人的 key 状态暴露给你）。正确答案是各建各的。",
+    "mutates": true,
+    "depends_on": ["idem-scope-create-a"],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "second",
+      "headers": { "Idempotency-Key": "{{idem_scope_key}}" },
+      "multipart": {
+        "file": {
+          "file": {
+            "fixture": "tone-1s.wav",
+            "filename": "idem-scope.wav",
+            "content_type": "audio/wav"
+          }
+        },
+        "fields": {}
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "id": { "matches": "^tr_[0-9a-f]{32}$" }
+      }
+    },
+    "capture": { "scope_idem_job_b": "id" }
+  },
+  {
+    "id": "idem-scope-other-tenant-got-a-different-job",
+    "title": "B 拿到的 id 与 A 的不是同一个",
+    "comment": "把「不同」单独断言：上一条只要求 202 + 形状合法，重放也能满足它。",
+    "depends_on": ["idem-scope-create-a", "idem-scope-other-tenant-is-not-a-replay"],
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{scope_idem_job_b}}",
+      "auth": "second"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "id": { "not_equals_var": "scope_idem_job_a" }
+      }
+    }
+  }
+]

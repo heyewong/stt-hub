@@ -1,0 +1,40 @@
+{
+  "$comment": "标识符与分页形状。请求 id 与 job id 都由服务端生成，客户端只能校验形状。",
+  "job_id": {
+    "pattern": "^tr_[0-9a-f]{32}$",
+    "note": "tr_ + 32 位小写十六进制"
+  },
+  "request_id": {
+    "pattern": "^req_[0-9a-f]{32}$"
+  },
+  "job_object": {
+    "required": [
+      "id",
+      "object",
+      "status",
+      "source",
+      "model",
+      "language",
+      "diarize",
+      "created_at",
+      "updated_at",
+      "result",
+      "error",
+      "metadata"
+    ],
+    "object_value": "transcription",
+    "source_required": ["type", "filename", "size_bytes", "sha256"],
+    "source_types": ["upload", "url", "garage"],
+    "result_locator_keys": ["json", "txt", "srt"]
+  },
+  "list_envelope": {
+    "required": ["data"],
+    "data_is_array": true,
+    "cursor_field": "next_cursor",
+    "cursor_nullable": true
+  },
+  "timestamps": {
+    "format": "RFC3339 UTC, 以 Z 结尾",
+    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+  }
+}

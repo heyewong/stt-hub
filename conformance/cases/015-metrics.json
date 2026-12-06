@@ -1,0 +1,78 @@
+[
+  {
+    "id": "metrics-is-prometheus-text",
+    "title": "/metrics 返回 Prometheus 文本，且带请求计数与任务计数两类指标",
+    "comment": "覆盖报告指出这是唯一没有用例的路由。指标是运维契约：坏了监控就瞎了，但它又不属于任务 API，所以容易被忘掉。真实 id 的泄漏由 metrics-carries-no-job-ids 单独断言（那边拿得到真实 job_id）。",
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/metrics",
+      "auth": "none"
+    },
+    "expect": {
+      "status": 200,
+      "headers": {
+        "content-type": {
+          "contains": "text/plain"
+        }
+      },
+      "text": {
+        "contains": "# TYPE http_requests_total counter"
+      }
+    }
+  },
+  {
+    "id": "metrics-available-without-token",
+    "title": "/metrics 不需要客户端 token",
+    "comment": "这是刻意的契约：指标端点通常由抓取器直接访问，不走业务 token。明确钉住，免得哪天被顺手加上鉴权，抓取器静默失效。",
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/metrics",
+      "auth": "none"
+    },
+    "expect": {
+      "status": 200
+    }
+  },
+  {
+    "id": "metrics-carries-no-job-ids",
+    "title": "指标里不出现真实任务 id（只用路由模板）",
+    "comment": "有任务跑过之后再取指标，body 里不能出现那条任务的 id。用模板做标签是指标不变成泄漏源的前提：每个 id 一条时间序列，既泄漏又爆基数。",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/metrics",
+      "auth": "none"
+    },
+    "expect": {
+      "status": 200,
+      "text": {
+        "not_contains": "{{job_id}}"
+      }
+    }
+  },
+  {
+    "id": "metrics-jobs-by-status-matches-documents",
+    "title": "jobs_by_status 计数与「列表能看到的任务数」一致",
+    "comment": "只断言一致性的下限：新建过任务之后，completed 计数必须 >= 1。精确相等会依赖其它用例留下的任务，跨用例耦合比漏测更糟。",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/metrics",
+      "auth": "none"
+    },
+    "expect": {
+      "status": 200,
+      "text": {
+        "matches": "jobs_by_status\\{status=\"completed\"\\} [1-9][0-9]*"
+      }
+    }
+  }
+]

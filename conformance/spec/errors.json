@@ -1,0 +1,32 @@
+{
+  "$comment": "公开错误码与错误封套。retryability 是逐响应标志，不是错误码的属性。",
+  "source": "src/stt_hub/contracts.py",
+  "codes": [
+    "unauthorized",
+    "forbidden",
+    "not_found",
+    "invalid_request",
+    "unsupported_option",
+    "payload_too_large",
+    "idempotency_conflict",
+    "invalid_state",
+    "upstream_unavailable",
+    "upstream_timeout",
+    "upstream_failed",
+    "source_unreachable",
+    "storage_full",
+    "internal_error"
+  ],
+  "envelope": {
+    "required": ["error"],
+    "error_required": ["code", "message", "retryable", "request_id"],
+    "error_types": {
+      "code": "string",
+      "message": "string",
+      "retryable": "boolean",
+      "request_id": "string"
+    },
+    "request_id_pattern": "^req_[0-9a-f]{32}$",
+    "message_policy": "安全摘要：不得包含上游地址、token、音频路径或转写正文"
+  }
+}

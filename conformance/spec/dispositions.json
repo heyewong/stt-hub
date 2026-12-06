@@ -1,0 +1,469 @@
+{
+  "$comment": "http 候选里**不可黑盒化**的逐条处置。每条给原因与补救条件；套件不覆盖它们不是遗漏，是这类断言不在 HTTP 面上。租户隔离（原 second-token 类 8 条）已搬进 cases/140-owner-scope.json，不再列在这里。",
+  "source": "conformance/extraction-map.json",
+  "pool_size": 227,
+  "entries": [
+    {
+      "test": "test_missing_required_variable_refuses_startup",
+      "file": "test_m1_public_api.py",
+      "category": "startup",
+      "reason": "断言发生在进程启动阶段（退出码/日志），HTTP 面看不到",
+      "remedy": "用进程级装置（起子进程、看退出码）而不是 HTTP 套件；已有 tests/deploy 覆盖"
+    },
+    {
+      "test": "test_illegal_value_refuses_startup",
+      "file": "test_m1_public_api.py",
+      "category": "startup",
+      "reason": "断言发生在进程启动阶段（退出码/日志），HTTP 面看不到",
+      "remedy": "用进程级装置（起子进程、看退出码）而不是 HTTP 套件；已有 tests/deploy 覆盖"
+    },
+    {
+      "test": "test_single_process_must_be_explicitly_true",
+      "file": "test_m1_public_api.py",
+      "category": "startup",
+      "reason": "断言发生在进程启动阶段（退出码/日志），HTTP 面看不到",
+      "remedy": "用进程级装置（起子进程、看退出码）而不是 HTTP 套件；已有 tests/deploy 覆盖"
+    },
+    {
+      "test": "test_single_process_true_is_accepted",
+      "file": "test_m1_public_api.py",
+      "category": "startup",
+      "reason": "断言发生在进程启动阶段（退出码/日志），HTTP 面看不到",
+      "remedy": "用进程级装置（起子进程、看退出码）而不是 HTTP 套件；已有 tests/deploy 覆盖"
+    },
+    {
+      "test": "test_multiple_workers_are_refused",
+      "file": "test_m1_public_api.py",
+      "category": "startup",
+      "reason": "断言发生在进程启动阶段（退出码/日志），HTTP 面看不到",
+      "remedy": "用进程级装置（起子进程、看退出码）而不是 HTTP 套件；已有 tests/deploy 覆盖"
+    },
+    {
+      "test": "test_single_worker_environment_is_accepted",
+      "file": "test_m1_public_api.py",
+      "category": "startup",
+      "reason": "断言发生在进程启动阶段（退出码/日志），HTTP 面看不到",
+      "remedy": "用进程级装置（起子进程、看退出码）而不是 HTTP 套件；已有 tests/deploy 覆盖"
+    },
+    {
+      "test": "test_a_bogus_sync_switch_refuses_startup",
+      "file": "test_openai_compat.py",
+      "category": "startup",
+      "reason": "断言发生在进程启动阶段（退出码/日志），HTTP 面看不到",
+      "remedy": "用进程级装置（起子进程、看退出码）而不是 HTTP 套件；已有 tests/deploy 覆盖"
+    },
+    {
+      "test": "test_env_injection_is_complete_and_does_not_read_os_environ",
+      "file": "test_m1_public_api.py",
+      "category": "startup",
+      "reason": "断言发生在进程启动阶段（退出码/日志），HTTP 面看不到",
+      "remedy": "用进程级装置（起子进程、看退出码）而不是 HTTP 套件；已有 tests/deploy 覆盖"
+    },
+    {
+      "test": "test_settings_repr_never_contains_a_token",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_settings_repr_hides_paths",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_redacted_reports_secret_presence_without_the_secret",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_absent_optional_secret_redacts_to_none",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_every_registered_secret_field_is_redacted_enumerated",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_defaults_match_the_documented_values",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_garage_mode_accepts_only_the_two_documented_values",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_garage_path_style_and_ttl_are_parsed",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_garage_secrets_are_never_printed",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_allowed_source_hosts_are_parsed_and_normalised",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_a_garage_deployment_requires_the_endpoint_the_bucket_and_both_credential_halves",
+      "file": "test_m1_public_api.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_the_sync_switch_defaults_to_false",
+      "file": "test_openai_compat.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_the_sync_switch_reads_from_the_environment",
+      "file": "test_openai_compat.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_the_public_contract_vocabulary_is_unchanged",
+      "file": "test_j5_public_columns.py",
+      "category": "config",
+      "reason": "断言 Settings 对象的 repr/redacted/默认值，不是 HTTP 响应",
+      "remedy": "进程内测试已覆盖；若要黑盒化需新增「配置摘要」端点——那是契约变更，不做"
+    },
+    {
+      "test": "test_pydantic_and_multipart_are_not_runtime_dependencies_of_this_package",
+      "file": "test_m1_public_api.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_this_module_contains_no_obvious_secret_material",
+      "file": "test_m1_public_api.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_no_module_hardcodes_a_provider_constant",
+      "file": "test_j5_public_columns.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_upstream_is_rendered_from_the_row_not_a_constant",
+      "file": "test_j5_public_columns.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_route_table_contains_no_worker_module",
+      "file": "test_m1_public_api.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_scan_would_fail_if_a_worker_route_were_added",
+      "file": "test_m1_public_api.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_every_facade_route_is_a_sync_endpoint",
+      "file": "test_m1_public_api.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_the_response_format_subset_matches_the_module_constant",
+      "file": "test_openai_compat.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_the_granularity_subset_matches_the_module_constant",
+      "file": "test_openai_compat.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_the_repository_holds_no_runtime_artifact_for_these_tests",
+      "file": "test_openai_compat.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_the_artifact_preference_always_keeps_the_canonical_json",
+      "file": "test_openai_compat.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_an_unknown_error_code_cannot_be_constructed",
+      "file": "test_openai_compat.py",
+      "category": "static",
+      "reason": "断言模块里不出现某常量/依赖/密钥，属仓库卫生",
+      "remedy": "保留在 tests/ 做静态检查；契约套件只验行为"
+    },
+    {
+      "test": "test_render_prometheus_escapes_label_values",
+      "file": "test_m1_public_api.py",
+      "category": "internal",
+      "reason": "直接调用 render_prometheus / log_event / route_label",
+      "remedy": "部分可黑盒（/metrics 文本），但 bucket 累加与标签转义要构造精确序列，价值低于成本"
+    },
+    {
+      "test": "test_render_prometheus_buckets_are_cumulative",
+      "file": "test_m1_public_api.py",
+      "category": "internal",
+      "reason": "直接调用 render_prometheus / log_event / route_label",
+      "remedy": "部分可黑盒（/metrics 文本），但 bucket 累加与标签转义要构造精确序列，价值低于成本"
+    },
+    {
+      "test": "test_route_label_helper_collapses_unmatched_requests",
+      "file": "test_m1_public_api.py",
+      "category": "internal",
+      "reason": "直接调用 render_prometheus / log_event / route_label",
+      "remedy": "部分可黑盒（/metrics 文本），但 bucket 累加与标签转义要构造精确序列，价值低于成本"
+    },
+    {
+      "test": "test_log_event_drops_disallowed_fields",
+      "file": "test_m1_public_api.py",
+      "category": "internal",
+      "reason": "直接调用 render_prometheus / log_event / route_label",
+      "remedy": "部分可黑盒（/metrics 文本），但 bucket 累加与标签转义要构造精确序列，价值低于成本"
+    },
+    {
+      "test": "test_a_raising_recorder_logs_a_class_name_not_the_document",
+      "file": "test_openai_compat.py",
+      "category": "internal",
+      "reason": "直接调用 render_prometheus / log_event / route_label",
+      "remedy": "部分可黑盒（/metrics 文本），但 bucket 累加与标签转义要构造精确序列，价值低于成本"
+    },
+    {
+      "test": "test_the_logging_helper_rejects_a_transcript_body",
+      "file": "test_openai_compat.py",
+      "category": "internal",
+      "reason": "直接调用 render_prometheus / log_event / route_label",
+      "remedy": "部分可黑盒（/metrics 文本），但 bucket 累加与标签转义要构造精确序列，价值低于成本"
+    },
+    {
+      "test": "test_request_logging_carries_no_secret",
+      "file": "test_m1_public_api.py",
+      "category": "logs",
+      "reason": "需要读服务端日志文件，runner 只有 HTTP",
+      "remedy": "需要日志采集通道（部署级）；或给 /metrics 加「最近一次请求」摘要——契约变更，不做"
+    },
+    {
+      "test": "test_upload_request_logging_carries_no_secret",
+      "file": "test_m1_public_api.py",
+      "category": "logs",
+      "reason": "需要读服务端日志文件，runner 只有 HTTP",
+      "remedy": "需要日志采集通道（部署级）；或给 /metrics 加「最近一次请求」摘要——契约变更，不做"
+    },
+    {
+      "test": "test_failed_upload_request_logging_carries_no_secret",
+      "file": "test_m1_public_api.py",
+      "category": "logs",
+      "reason": "需要读服务端日志文件，runner 只有 HTTP",
+      "remedy": "需要日志采集通道（部署级）；或给 /metrics 加「最近一次请求」摘要——契约变更，不做"
+    },
+    {
+      "test": "test_upload_input_bytes_never_reach_a_log_record",
+      "file": "test_m1_public_api.py",
+      "category": "logs",
+      "reason": "需要读服务端日志文件，runner 只有 HTTP",
+      "remedy": "需要日志采集通道（部署级）；或给 /metrics 加「最近一次请求」摘要——契约变更，不做"
+    },
+    {
+      "test": "test_health_and_metrics_do_not_log_secrets",
+      "file": "test_m1_public_api.py",
+      "category": "logs",
+      "reason": "需要读服务端日志文件，runner 只有 HTTP",
+      "remedy": "需要日志采集通道（部署级）；或给 /metrics 加「最近一次请求」摘要——契约变更，不做"
+    },
+    {
+      "test": "test_the_url_source_logging_and_metrics_carry_no_url",
+      "file": "test_m1_public_api.py",
+      "category": "logs",
+      "reason": "需要读服务端日志文件，runner 只有 HTTP",
+      "remedy": "需要日志采集通道（部署级）；或给 /metrics 加「最近一次请求」摘要——契约变更，不做"
+    },
+    {
+      "test": "test_the_log_records_carry_no_body_token_or_path",
+      "file": "test_openai_compat.py",
+      "category": "logs",
+      "reason": "需要读服务端日志文件，runner 只有 HTTP",
+      "remedy": "需要日志采集通道（部署级）；或给 /metrics 加「最近一次请求」摘要——契约变更，不做"
+    },
+    {
+      "test": "test_the_refusal_path_logs_nothing_from_the_document",
+      "file": "test_openai_compat.py",
+      "category": "logs",
+      "reason": "需要读服务端日志文件，runner 只有 HTTP",
+      "remedy": "需要日志采集通道（部署级）；或给 /metrics 加「最近一次请求」摘要——契约变更，不做"
+    },
+    {
+      "test": "test_upload_with_an_unwritable_storage_is_507",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_readyz_is_503_when_storage_is_not_writable",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_readyz_is_503_when_migrations_are_not_applied",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_readyz_is_503_when_upstream_configuration_is_missing",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_missing_artifact_file_is_500",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_result_with_mismatched_hash_is_500",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_a_completed_job_without_a_locator_is_500",
+      "file": "test_openai_compat.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_completed_job_without_locator_is_500",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_locator_escape_is_refused",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_absolute_locator_is_refused",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_traversal_to_a_real_outside_file_is_refused",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_symlink_escape_is_refused",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_symlinked_file_escape_is_refused",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_valid_locator_inside_a_subdirectory_still_works",
+      "file": "test_m1_public_api.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_a_historical_job_keeps_reading_the_legacy_column",
+      "file": "test_j5_public_columns.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_the_progress_read_path_never_falls_back_for_a_new_plane_job",
+      "file": "test_j5_public_columns.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_a_real_zero_and_a_real_half_are_both_visible",
+      "file": "test_j5_public_columns.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    },
+    {
+      "test": "test_a_new_plane_job_reports_unknown_progress_as_null",
+      "file": "test_j5_public_columns.py",
+      "category": "fault",
+      "reason": "要在实例上改权限/删产物/改 DB，套件不能自己造成故障",
+      "remedy": "定义故障注入步骤（脚本化）后可承载为 profile；属运维脚本，不属契约套件"
+    }
+  ]
+}

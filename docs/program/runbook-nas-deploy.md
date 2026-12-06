@@ -1,5 +1,9 @@
 # Runbook — stt-hub on the NAS (J8)
 
+> 历史手册：本文件记录 2026-09-13 的 Python Server/J8 现场部署，保留作证据与回滚参考。
+> 2026-12-07 起 Rust Server 是主线正式实现；当前构建、部署、切流与回滚以
+> [`docs/deploy-playbook.md`](../deploy-playbook.md) 为准。
+
 Deploy, verify, upgrade, roll back and troubleshoot the stt-hub Server and its
 JetStream broker on the Synology NAS. Everything below was executed on the real
 host; the measured results are in

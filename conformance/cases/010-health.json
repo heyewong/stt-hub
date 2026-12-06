@@ -1,0 +1,23 @@
+[
+  {
+    "id": "healthz-ok",
+    "title": "/healthz 返回 status=ok",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/healthz", "auth": "none" },
+    "expect": { "status": 200, "json": { "status": { "equals": "ok" } } }
+  },
+  {
+    "id": "readyz-ready",
+    "title": "/readyz 声明就绪且 checks 为非空数组",
+    "comment": "前置条件：被测部署本身健康。503 是合法实现行为，但那时不该跑一致性套件。",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/readyz", "auth": "none" },
+    "expect": {
+      "status": 200,
+      "json": {
+        "ready": { "equals": true },
+        "checks": { "type": "array", "len_gte": 1, "each_path": { "paths": ["check", "ok"], "assert": { "not_null": true } } }
+      }
+    }
+  }
+]

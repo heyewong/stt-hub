@@ -1,0 +1,91 @@
+[
+  {
+    "id": "forbidden-operator-surface",
+    "title": "client token 访问 /operator 系列：403 forbidden",
+    "comment": "凭证有效但主体无权——这是 401 与 403 的分界，重写时最容易合并成一个。",
+    "mutates": false,
+    "variants": [
+      { "p": "/operator" },
+      { "p": "/operator.json" },
+      { "p": "/operator/jobs/tr_00000000000000000000000000000000" }
+    ],
+    "request": { "method": "GET", "path": "{{p}}", "auth": "client" },
+    "expect": {
+      "status": 403,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": { "equals": "forbidden" },
+        "error.retryable": { "equals": false }
+      }
+    }
+  },
+  {
+    "id": "not-found-unknown-route",
+    "title": "未知路由：404 not_found（不是 400）",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/v1/definitely-not-a-route", "auth": "client" },
+    "expect": {
+      "status": 404,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "not_found" } }
+    }
+  },
+  {
+    "id": "not-found-unshaped-job-id",
+    "title": "不合 tr_ 形状的任务 id 也按 404 处理，不报 400",
+    "comment": "id 形状不在入口校验，直接落到「查不到」——这决定了重写时能不能省掉 id 格式校验。",
+    "mutates": false,
+    "request": { "method": "GET", "path": "/v1/transcriptions/not-a-job", "auth": "client" },
+    "expect": {
+      "status": 404,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "not_found" } }
+    }
+  },
+  {
+    "id": "not-found-artifact-of-unknown-job",
+    "title": "未知任务的产物：404",
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/tr_00000000000000000000000000000000/artifact/json",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 404,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "not_found" } }
+    }
+  },
+  {
+    "id": "not-found-cancel-unknown-job",
+    "title": "取消未知任务：404",
+    "mutates": false,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/tr_00000000000000000000000000000000/cancel",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 404,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "not_found" } }
+    }
+  },
+  {
+    "id": "method-not-allowed-maps-invalid-request",
+    "title": "方法不允许：405 + code invalid_request",
+    "comment": "STATUS_TO_CODE 把 405 映射成 invalid_request，不是 not_found 也不是 405 专属码。重写时若给 405 单独造码，套件立刻红。",
+    "mutates": false,
+    "variants": [
+      { "m": "DELETE" },
+      { "m": "PUT" }
+    ],
+    "request": { "method": "{{m}}", "path": "/v1/transcriptions", "auth": "client" },
+    "expect": {
+      "status": 405,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  }
+]

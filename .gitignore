@@ -51,10 +51,15 @@ private-data/
 # tests/contracts/fixtures/program/result-v1*.json would be dropped silently.
 !tests/contracts/fixtures/*.json
 !tests/contracts/fixtures/program/*.json
+# The conformance schema is a hand-written contract, not a runtime result.
+!conformance/spec/result.schema.json
 
 # Tooling
 .idea/
 .vscode/
+
+# Rust build output
+rust-server/target/
 
 # Local agent access index: paths and credential pointers, never commit it.
 docs/agents/private-context.local.md

@@ -1,6 +1,7 @@
 # STT-Hub 部署手册（可复制）
 
-三件东西：**NAS 服务端（Rust）**、**GPU worker（Windows 服务）**、**客户端**。
+四件东西：**NAS 服务端（Rust）**、**GPU worker（Windows，默认 Desktop+Tray）**、
+**CPU worker（Mac，可选）**、**客户端**。
 本手册只写「怎么从零装出一套能跑的系统」，不写历史；决策依据在 `docs/evidence/m1/`。
 
 ```
@@ -8,6 +9,9 @@
                                     ▲                                │
                                     └──────────── 结果回传 ───────────┘
 ```
+
+Mac CPU worker 走独立的 `stt-worker-cpu` / `stt.tasks.cpu` lane，不改变上面的默认
+GPU 路径；配置见「二之二」。
 
 ---
 
@@ -22,9 +26,23 @@
 
 ```
 /volume1/docker/stt-hub-rs/
-├── src/                # 构建上下文：bin/stt-rust-ref + deploy/rust-server/Dockerfile*
-├── data-prod/          # jobs.db + storage/（挂到容器 /data-prod）
-└── server.env          # 运行时环境变量
+├── src/                         # 仓库 checkout（构建上下文）
+├── data-prod/                   # jobs.db + storage/（挂到容器 /data-prod）
+└── server.env                   # 运行时环境变量
+```
+
+构建不要在 NAS 上现编译。先在能访问 Docker 的开发机执行：
+
+```bash
+scripts/build_rust_server.sh              # 默认 linux/amd64
+# 输出 dist/rust-server/stt-hub-server-linux-amd64
+```
+
+把仓库与制品同步到 NAS 后，用预编译 Dockerfile 构建：
+
+```bash
+cd /volume1/docker/stt-hub-rs/src
+docker build -f deploy/rust-server/Dockerfile.prebuilt -t stt-hub-server:0.2.0 .
 ```
 
 ### 1.3 `server.env` 必填项
@@ -37,30 +55,31 @@ STT_RUST_NATS_URL=nats://stt-hub-nats:4222
 STT_RUST_NATS_STREAM=STT_TASKS
 STT_RUST_NATS_CONSUMER=stt-worker
 STT_RUST_NATS_SUBJECT=stt.tasks.command
+STT_RUST_NATS_CPU_CONSUMER=stt-worker-cpu
+STT_RUST_NATS_CPU_SUBJECT=stt.tasks.cpu
 STT_RUST_TOKEN_SECOND=<第二租户 token>
 STT_RUST_BYPASS_CLIENTS=<逗号分隔的 bypass client id>
-STT_RUST_WORKER_TOKEN=<worker token>
+# 多 Worker 身份：JSON 最稳，token 可含逗号/冒号
+STT_RUST_WORKERS={"w1":"<4070 token>","mac-cpu":"<mac token>"}
+# 兼容旧配置：只配单 token 时绑定到 STT_RUST_WORKER_ID（缺省 w1）
+# STT_RUST_WORKER_TOKEN=<worker token>
 STT_RUST_GRANT_KEY_FILE=/run/secrets/grant_key      # 或 STT_RUST_GRANT_KEY
 # 可选
 STT_RUST_INLINE_RESULT_MAX_BYTES=1048576            # 内联结果上限
 STT_RUST_STORAGE_HIGH_WATER_BYTES=0                 # 0=不限
+STT_RUST_SPEECH_SYNC_WAIT_SECONDS=30                # /v1/speech_to_text 有界等待
 STT_RUST_ADMIN=1                                    # 仅测试用
 STT_RUST_SIMULATED_WORKER=1                          # 仅测试用（无 GPU 时）
 ```
 
-### 1.4 构建与启动
+### 1.4 启动与切流
 
 ```bash
-# 预编译二进制路径（NAS 上不要现编译，会卡在拉镜像）
-docker build -f deploy/rust-server/Dockerfile.prebuilt -t stt-hub-rs:dev .
-
-docker run -d --name stt-hub-rs --restart unless-stopped \
-  --network stt-hub_default \
-  -p 8188:8080 \
-  -v /volume1/docker/stt-hub-rs/data-prod:/data-prod \
-  --env-file /volume1/docker/stt-hub-rs/server.env \
-  stt-hub-rs:dev
+CONFIRM_CUTOVER=1 sudo bash deploy/rust-server/deploy.sh
 ```
+
+脚本会把旧容器改名为 `stt-hub-rs.previous`，不删除；回滚命令在脚本末尾打印。
+切流前先备份 `data-prod/jobs.db` 与 `server.env`。
 
 ### 1.5 验收
 
@@ -72,7 +91,9 @@ docker logs stt-hub-rs | grep -E 'stream|consumer|advisory'
 # 期望：
 #   dispatch: stream STT_TASKS 已存在且参数一致
 #   dispatch: consumer stt-worker 已存在且参数一致
+#   dispatch: consumer stt-worker-cpu 已存在且参数一致
 #   dispatch: 已订阅投递耗尽 advisory: $JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.STT_TASKS.stt-worker
+#   dispatch: 已订阅投递耗尽 advisory: $JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.STT_TASKS.stt-worker-cpu
 ```
 
 契约套件（需要三个 token 文件）：
@@ -87,12 +108,21 @@ python conformance/check.py --base-url http://<nas>:8188 \
 ### 1.6 回滚
 
 ```bash
-docker stop stt-hub-rs && docker start stt-hub-server   # 旧 Python 容器若仍保留
+# 回滚到上一版 Rust 容器（deploy.sh 已保留 stt-hub-rs.previous）
+docker rm -f stt-hub-rs && docker rename stt-hub-rs.previous stt-hub-rs && docker start stt-hub-rs
+
+# 仅当旧 Python 容器仍保留、且明确要回退到 Python 参考实现时：
+docker stop stt-hub-rs && docker start stt-hub-server
 ```
 
 ---
 
-## 二、GPU worker（Windows 服务）
+## 二、GPU worker（Windows，Desktop+Tray；Service 可选）
+
+当前 <dev-pc> 生产形态是 **Desktop + Tray**：登录后由 Startup/计划任务拉起 Worker、
+Gate 与托盘，托盘负责 pause/resume/stop 与状态颜色。Service 形态仍保留，适合
+无头机器或明确要求开机即跑的部署；两种形态共用同一套 venv、`worker.env` 与
+模型缓存。下面的 WinSW 步骤是 **Service 可选路径**，不是唯一安装方式。
 
 ### 2.1 前置
 
@@ -179,6 +209,9 @@ HF_HUB_OFFLINE=1
 TRANSFORMERS_OFFLINE=1
 ```
 
+这是默认 GPU lane。Worker 身份 `w1` 与 token 必须出现在 Server 的
+`STT_RUST_WORKERS` 里；Server 不再只接受一个全局 worker token。
+
 ### 2.5 注册成 Windows 服务（WinSW）
 
 目录 `C:\Users\<user>\winsw\`：
@@ -245,6 +278,50 @@ C:\Users\<user>\winsw\stt-hub-worker.exe stop
 ```
 
 ---
+
+## 二之二、CPU worker（Mac，可选）
+
+第一档多 Worker 里，Mac 走独立 CPU lane，不是“Windows 关机后的备胎”：
+
+```dotenv
+STT_HUB_WORKER_BACKEND=whisperx
+STT_HUB_WORKER_ID=mac-cpu
+STT_HUB_WORKER_TOKEN=<mac token>
+STT_HUB_SERVER_URL=http://<nas>:8188
+STT_HUB_NATS_URL=nats://<nas>:4222
+STT_HUB_NATS_STREAM=STT_TASKS
+STT_HUB_NATS_CONSUMER=stt-worker-cpu
+STT_HUB_NATS_SUBJECT=stt.tasks.cpu
+STT_HUB_WORKER_MODELS=whisperx-large-v3
+STT_HUB_WORKER_IDLE_EXIT_SECONDS=0
+STT_HUB_WHISPERX_ASR_MODEL=large-v3
+STT_HUB_WHISPERX_DEVICE=cpu
+STT_HUB_WHISPERX_COMPUTE_TYPE=int8
+STT_HUB_WHISPERX_LANGUAGE=zh
+STT_HUB_WHISPERX_ALIGNMENT_MODELS=zh=jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn
+STT_HUB_WHISPERX_DIARIZATION_ENABLED=true
+STT_HUB_WHISPERX_DIARIZATION_MODEL=pyannote/speaker-diarization-community-1
+STT_HUB_WHISPERX_LOCAL_FILES_ONLY=true
+```
+
+Mac 依赖 `deploy/worker/requirements-whisperx-macos-arm64.txt` 的 pin 组合，
+并用 `HF_HOME` 指向已有模型缓存；没有 HF token 时，pyannote 会从本地缓存加载。
+ASR 在 macOS 走 CPU（ctranslate2 没有 MPS/Core ML 后端），不是 GPU/ANE 加速；
+MLX backend 是单独调查，不在本手册的已验收范围。
+
+提交到 CPU lane：
+
+```bash
+curl -sS -X POST http://<nas>:8188/v1/transcriptions \
+  -H 'Authorization: Bearer <client-token>' \
+  -F 'file=@sample.wav' \
+  -F 'model=whisperx-large-v3' \
+  -F 'lane=cpu' \
+  -F 'diarize=true'
+```
+
+不传 `lane` 时仍走 GPU lane；`lane` 是路由提示，不会让没有 diarization 能力的
+Worker 变得能接。
 
 ## 三、客户端
 

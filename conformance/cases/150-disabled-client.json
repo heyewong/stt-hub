@@ -1,0 +1,94 @@
+[
+  {
+    "id": "disabled-client-read-is-403",
+    "title": "被禁用的 client 读列表：403 forbidden（不是 401）",
+    "comment": "401 的意思是「换个凭据再来」，403 的意思是「凭据没问题，但你不能用」。混成 401 会让客户端无限刷新 token，而刷新永远解决不了禁用。",
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions?limit=1",
+      "auth": "disabled"
+    },
+    "expect": {
+      "status": 403,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": { "equals": "forbidden" },
+        "error.retryable": { "equals": false }
+      }
+    }
+  },
+  {
+    "id": "disabled-client-create-is-refused-before-storing",
+    "title": "被禁用的 client 建任务：403，且没有建出任何东西",
+    "comment": "拒绝必须发生在落盘之前。这条用例先试着建，再用正常 token 看列表条数没有变化——但列表条数会被别的用例污染，所以改成「拿不到 202」+ 后续读取用捕获到的 id 不存在来证明。这里只断言拒绝本身与信封。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "disabled",
+      "multipart": {
+        "file": {
+          "file": {
+            "fixture": "tone-1s.wav",
+            "filename": "disabled.wav",
+            "content_type": "audio/wav"
+          }
+        },
+        "fields": {}
+      }
+    },
+    "expect": {
+      "status": 403,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": { "equals": "forbidden" }
+      }
+    }
+  },
+  {
+    "id": "disabled-client-cannot-cancel",
+    "title": "被禁用的 client 取消任务：403（而不是 404）",
+    "comment": "这里故意用一个必然不存在的 id：如果实现先查任务再查禁用，会返回 404，等于把「禁用」泄露成「任务不存在」。顺序必须是先判主体。",
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/tr_00000000000000000000000000000000/cancel",
+      "auth": "disabled"
+    },
+    "expect": {
+      "status": 403,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": { "equals": "forbidden" }
+      }
+    }
+  },
+  {
+    "id": "disabled-client-does-not-block-a-valid-client",
+    "title": "禁用只影响那一个 client，正常 client 照常可用",
+    "comment": "没有这条，「所有 token 都 403」也能通过上面三条。",
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions?limit=1",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200
+    }
+  },
+  {
+    "id": "disabled-client-token-is-not-a-401",
+    "title": "禁用 token 的响应里没有 WWW-Authenticate 挑战",
+    "comment": "401 必须带 Bearer 挑战，403 不该带。带了就等于告诉客户端「去认证」，而它已经认证过了。",
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions?limit=1",
+      "auth": "disabled"
+    },
+    "expect": {
+      "status": 403,
+      "headers": {
+        "www-authenticate": { "is_null": true }
+      }
+    }
+  }
+]

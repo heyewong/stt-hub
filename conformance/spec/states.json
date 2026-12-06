@@ -1,0 +1,19 @@
+{
+  "$comment": "从 src/stt_hub/contracts.py 提取的语言无关副本。改一处必须同时改另一处，否则套件与实现会漂移。",
+  "source": "src/stt_hub/contracts.py",
+  "states": ["queued", "submitting", "processing", "completed", "failed", "cancelled"],
+  "terminal": ["completed", "failed", "cancelled"],
+  "legal_transitions": {
+    "queued": ["submitting", "cancelled"],
+    "submitting": ["queued", "processing", "failed", "cancelled"],
+    "processing": ["processing", "completed", "failed", "cancelled"],
+    "completed": [],
+    "failed": [],
+    "cancelled": []
+  },
+  "rules": {
+    "terminal_is_absorbing": true,
+    "self_loop_allowed_only_for": ["processing"],
+    "no_resurrection": "终态任务不可复活；重试必须是新 job + 新 Idempotency-Key"
+  }
+}

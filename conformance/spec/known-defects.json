@@ -1,0 +1,27 @@
+{
+  "$comment": "已知缺陷登记表。契约套件里带 known_defect 标记的用例指向这里的编号；缺陷修复后用例会报 XPASS，提示撤掉标记。",
+  "defects": {},
+  "resolved": {
+    "DEF-001": {
+      "title": "任务文档声明的 txt / srt 链接指向不存在的路由",
+      "severity": "client-breaking",
+      "observed": "2026-11-03，NAS M1 部署，实测",
+      "detail": "GET /v1/transcriptions/{id} 的 result 字段里，txt 与 srt 都是 /v1/transcriptions/{id}/result/artifact/{fmt}，该路径返回 404 not_found；实际可用路径是 /v1/transcriptions/{id}/artifact/{fmt}。result.json 指向 /result，有效。",
+      "repro": [
+        "GET /v1/transcriptions/{已在 completed 的任务}",
+        "读 result.txt / result.srt",
+        "按该链接 GET → 404"
+      ],
+      "impact": "任何按文档跟随链接的客户端，取 txt/srt 都会失败。PlugScribe 目前直连 /artifact/{fmt}，所以线上没暴露。",
+      "why_tests_missed_it": "e2e 只断言字符串形态（test_m1_public_api.py:2696-2697、test_openai_compat.py:1012），从没真正请求过这两个链接。",
+      "options": [
+        "A 改链接生成：txt/srt 输出 /v1/transcriptions/{id}/artifact/{fmt}，与 api.md 路由表一致（推荐，改一行 + 改三处测试断言）",
+        "B 保留链接形态，补 /result/artifact/{fmt} 路由作为别名（向后兼容，但多一套路由要维护）"
+      ],
+      "decision": "A：改链接生成，与路由表一致（最小改动，一个函数 + 三处断言）",
+      "fixed": "2026-11-03",
+      "fix": "src/stt_hub/server/app.py 的 _relative_locator 返回 job 前缀（不再返回 /result），_result_block 自行拼 /result 与 /artifact/{fmt}；Rust 参考实现同步。",
+      "verification": "套件 declared-txt-link-resolves/follows、declared-srt-link-resolves/follows 四条 PASS（Rust 参考实现）；Python 侧 _result_block 直接断言 + 两条 e2e 断言已更新。"
+    }
+  }
+}

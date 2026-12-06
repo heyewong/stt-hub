@@ -1,0 +1,39 @@
+[
+  {
+    "id": "create-job-upload",
+    "title": "multipart 上传创建任务：202 + queued + 源指纹",
+    "comment": "唯一真正创建任务的 case。它捕获 job_id，后续只读 case 复用同一个任务，避免污染环境。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": {
+          "file": { "fixture": "tone-1s.wav", "filename": "tone-1s.wav", "content_type": "audio/wav" }
+        },
+        "fields": { "language": "zh", "model": "whisperx-large-v3" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "id": { "matches": "^tr_[0-9a-f]{32}$" },
+        "object": { "equals": "transcription" },
+        "status": { "enum_from": "states" },
+        "source.type": { "equals": "upload" },
+        "source.filename": { "equals": "tone-1s.wav" },
+        "source.size_bytes": { "gte": 1 },
+        "source.sha256": { "matches": "^[0-9a-f]{64}$" },
+        "model": { "equals": "whisperx-large-v3" },
+        "language": { "equals": "zh" },
+        "diarize": { "equals": false },
+        "error": { "is_null": true },
+        "metadata": { "type": "object" },
+        "created_at": { "matches": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" },
+        "updated_at": { "matches": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
+      }
+    },
+    "capture": { "job_id": "id" }
+  }
+]

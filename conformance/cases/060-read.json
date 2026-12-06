@@ -1,0 +1,262 @@
+[
+  {
+    "id": "job-reaches-completed",
+    "title": "任务最终进入 completed",
+    "depends_on": [
+      "create-job-upload"
+    ],
+    "mutates": false,
+    "poll": {
+      "path": "/v1/transcriptions/{{job_id}}",
+      "until": {
+        "status": {
+          "equals": "completed"
+        }
+      },
+      "timeout_s": 180,
+      "interval_s": 2
+    },
+    "expect_after": {
+      "json": {
+        "status": {
+          "equals": "completed"
+        }
+      }
+    }
+  },
+  {
+    "id": "job-object-complete",
+    "title": "完成态的任务对象具备稳定 result locator 与时间戳",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "id": {
+          "equals_var": "job_id"
+        },
+        "status": {
+          "equals": "completed"
+        },
+        "error": {
+          "is_null": true
+        },
+        "result.json": {
+          "matches": "^/v1/transcriptions/tr_[0-9a-f]{32}/result$"
+        },
+        "result.txt": {
+          "matches": "/artifact/txt$"
+        },
+        "result.srt": {
+          "matches": "/artifact/srt$"
+        },
+        "started_at": {
+          "matches": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "completed_at": {
+          "matches": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "cancelled_at": {
+          "is_null": true
+        }
+      }
+    }
+  },
+  {
+    "id": "result-document-canonical",
+    "title": "结果文档符合 canonical result schema",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/result",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "$schema": {
+          "schema": "result"
+        }
+      }
+    }
+  },
+  {
+    "id": "artifact-canonical-json",
+    "title": "artifact/json 与 result 同一份 canonical 文档",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/artifact/json",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "$schema": {
+          "schema": "result"
+        }
+      }
+    }
+  },
+  {
+    "id": "artifact-media-type",
+    "title": "每种产物返回正确的 media type",
+    "comment": "配对取值用 variants 的列表形式；笛卡尔积会把 txt 配成 application/json。",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "variants": [
+      {
+        "artifact": "json",
+        "media": "application/json"
+      },
+      {
+        "artifact": "txt",
+        "media": "text/plain"
+      },
+      {
+        "artifact": "srt",
+        "media": "application/x-subrip"
+      }
+    ],
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/artifact/{{artifact}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "headers": {
+        "content-type": {
+          "contains": "{{media}}"
+        }
+      }
+    }
+  },
+  {
+    "id": "artifact-srt-structure",
+    "title": "SRT 是可解析的字幕结构，不是纯文本",
+    "comment": "只断言结构（序号 + 时间轴 + 箭头），不断言识别内容：1 秒正弦波的文字是模型自由发挥。",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/artifact/srt",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "text": {
+        "contains": "-->",
+        "matches": "^1\\r?\\n\\d{2}:\\d{2}:\\d{2},\\d{3} --> \\d{2}:\\d{2}:\\d{2},\\d{3}"
+      }
+    }
+  },
+  {
+    "id": "artifact-txt-not-json",
+    "title": "TXT 是纯文本正文，不是 JSON 包装",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}/artifact/txt",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "text": {
+        "type": "string",
+        "len_gte": 1,
+        "not_contains": "{\"text\""
+      }
+    }
+  },
+  {
+    "id": "cancel-completed-is-rejected",
+    "title": "终态不可逆：取消已完成任务返回 409 invalid_state",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/{{job_id}}/cancel",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 409,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": {
+          "equals": "invalid_state"
+        }
+      }
+    }
+  },
+  {
+    "id": "completed-job-progress-is-unknown-or-bounded",
+    "title": "完成任务的 progress 要么是 null（未知），要么是 0..1 的数",
+    "comment": "进度是 nullable 的：NATS 形态下 worker 不上报进度，就如实给 null，而不是伪造成 0 或 1（A 类：不编造）。所以断言是「null 或 number」，不是「必须在区间内」——后者会逼实现编一个数。",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "progress": {
+          "nullable_type": "number"
+        }
+      }
+    }
+  },
+  {
+    "id": "completed-status-is-not-in-flight",
+    "title": "完成任务的状态不属于在途集合",
+    "comment": "`not_in` 算子此前没有用例。终态是吸收态：完成之后还在 in-flight 里，说明状态机退化了。",
+    "depends_on": [
+      "job-reaches-completed"
+    ],
+    "mutates": false,
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{job_id}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "status": {
+          "not_in": [
+            "queued",
+            "submitting",
+            "processing"
+          ]
+        }
+      }
+    }
+  }
+]

@@ -1,0 +1,233 @@
+[
+  {
+    "id": "diarize-true-spellings",
+    "title": "diarize 的真值写法：true / 1 / yes / on / TRUE 都算真",
+    "mutates": true,
+    "variants": [
+      { "v": "true" },
+      { "v": "1" },
+      { "v": "yes" },
+      { "v": "on" },
+      { "v": "TRUE" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "diarize": "{{v}}" }
+      }
+    },
+    "expect": { "status": 202, "json": { "diarize": { "equals": true } } }
+  },
+  {
+    "id": "diarize-false-spellings",
+    "title": "diarize 的假值写法：false / 0 / no / off / FALSE / 空",
+    "mutates": true,
+    "variants": [
+      { "v": "false" },
+      { "v": "0" },
+      { "v": "no" },
+      { "v": "off" },
+      { "v": "FALSE" },
+      { "v": "" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "diarize": "{{v}}" }
+      }
+    },
+    "expect": { "status": 202, "json": { "diarize": { "equals": false } } }
+  },
+  {
+    "id": "diarize-rejected-values",
+    "title": "diarize 只接受上述真值/假值，其余 400",
+    "mutates": true,
+    "variants": [{ "v": "maybe" }, { "v": "2" }, { "v": "tru" }],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "diarize": "{{v}}" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "speakers-echoed",
+    "title": "min_speakers / max_speakers 原样回显",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "min_speakers": "2", "max_speakers": "3" }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "min_speakers": { "equals": 2 },
+        "max_speakers": { "equals": 3 }
+      }
+    }
+  },
+  {
+    "id": "speakers-out-of-range",
+    "title": "说话人数越界或非整数：400",
+    "mutates": true,
+    "variants": [
+      { "k": "min_speakers", "v": "0" },
+      { "k": "min_speakers", "v": "1001" },
+      { "k": "max_speakers", "v": "1001" },
+      { "k": "min_speakers", "v": "abc" },
+      { "k": "max_speakers", "v": "-1" }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "{{k}}": "{{v}}" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "speakers-order-violated",
+    "title": "min > max：400",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "min_speakers": "5", "max_speakers": "2" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "language-too-long",
+    "title": "language 超过 32 字符：400",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "language": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "upload-empty-file",
+    "title": "0 字节文件：400「uploaded file is empty」",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture_bytes": 0, "filename": "empty.wav", "content_type": "audio/wav" } }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": { "equals": "invalid_request" },
+        "error.message": { "contains": "empty" }
+      }
+    }
+  },
+  {
+    "id": "upload-content-type-not-inspected",
+    "title": "content-type 不被检查：text/plain 也接受",
+    "comment": "服务端不看 MIME，也不做魔数嗅探。重写时若加类型校验，这里会红——需要产品决定是否要加。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "text/plain" } }
+      }
+    },
+    "expect": { "status": 202 }
+  },
+  {
+    "id": "upload-filename-required",
+    "title": "缺 filename 的 file part：400",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "filename": "", "content_type": "audio/wav" } }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "upload-filename-echoed-verbatim",
+    "title": "文件名原样回显，不做路径规范化",
+    "comment": "传 ../../etc/passwd 会被照抄进 source.filename。当前实现不拿它做落盘路径，但这个回显本身是契约；改动前先想清楚用途。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": {
+          "file": {
+            "fixture": "tone-1s.wav",
+            "filename": "../../etc/passwd",
+            "content_type": "audio/wav"
+          }
+        }
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "source.type": { "equals": "upload" },
+        "source.filename": { "equals": "../../etc/passwd" }
+      }
+    }
+  }
+]

@@ -1,0 +1,108 @@
+{
+  "$comment": "14 个公开错误码在本部署上的可触达性。status/retryable 抄自 src/stt_hub/server/errors.py 的 ERROR_SPECS；reachable 是实测结论，不是推断。",
+  "source": "src/stt_hub/server/errors.py",
+  "deployment": "NAS M1（client token 可用，operator token 未持有，URL 源白名单未放开，storage 无上限）",
+  "codes": {
+    "unauthorized": {
+      "status": 401,
+      "retryable": false,
+      "reachable": true,
+      "how": "无 Authorization / 错 token / Basic 方案 / 空 Bearer",
+      "cases": ["unauthorized-missing-token", "unauthorized-bad-token"]
+    },
+    "forbidden": {
+      "status": 403,
+      "retryable": false,
+      "reachable": true,
+      "how": "用 client token 访问 /operator 系列（凭证有效但无权）",
+      "note": "默认 message 是「client is disabled」，与 /operator 场景的语义不完全吻合；message 属安全摘要，只断言 code。",
+      "cases": ["forbidden-operator-surface"]
+    },
+    "not_found": {
+      "status": 404,
+      "retryable": false,
+      "reachable": true,
+      "how": "未知路由、未知任务 id、未知任务的产物/取消",
+      "cases": ["not-found-job", "not-found-unknown-route", "not-found-unshaped-job-id", "not-found-artifact-of-unknown-job", "not-found-cancel-unknown-job"]
+    },
+    "invalid_request": {
+      "status": 400,
+      "retryable": false,
+      "reachable": true,
+      "how": "字段校验失败、URL 源被拒、端点与 source.type 不匹配",
+      "note": "405/415/422 也映射到本码（STATUS_TO_CODE），所以「方法不允许」拿到的是 405 + invalid_request。",
+      "cases": ["validation-missing-file", "url-source-invalid-scheme", "method-not-allowed-maps-invalid-request"]
+    },
+    "unsupported_option": {
+      "status": 400,
+      "retryable": false,
+      "reachable": true,
+      "how": "timestamp_granularities[] 取值非法（characters/phoneme/大写等）",
+      "cases": ["openai-granularity-invalid"]
+    },
+    "payload_too_large": {
+      "status": 413,
+      "retryable": false,
+      "reachable": true,
+      "how": "上传 262,144,001 字节（上限 262,144,000）",
+      "note": "本部署实测耗时约 33 秒（先把 256MB 传完才拒绝），所以放在 cases-slow/，不进默认批次。",
+      "cases": ["payload-too-large-upload"]
+    },
+    "idempotency_conflict": {
+      "status": 409,
+      "retryable": false,
+      "reachable": true,
+      "how": "同 Idempotency-Key 配不同内容",
+      "cases": ["idempotency-conflict"]
+    },
+    "invalid_state": {
+      "status": 409,
+      "retryable": false,
+      "reachable": true,
+      "how": "取消一个已完成任务",
+      "cases": ["cancel-completed-conflict"]
+    },
+    "upstream_unavailable": {
+      "status": 502,
+      "retryable": true,
+      "reachable": false,
+      "why_not": "M1 走 NATS + GPU worker，转写不经过 HTTP 上游；/readyz 的 nyralei 检查即使不通过也不影响出结果（实测如此）。",
+      "remedy": "需要构造上游 HTTP 故障（把 dispatcher 切到同步上游并停掉它），或按下发的 worker 失败码走任务级断言。"
+    },
+    "upstream_timeout": {
+      "status": 504,
+      "retryable": true,
+      "reachable": false,
+      "why_not": "同上：没有可超时的 HTTP 上游路径。",
+      "remedy": "需要上游故障注入（可控延迟服务）。"
+    },
+    "upstream_failed": {
+      "status": 502,
+      "retryable": false,
+      "reachable": false,
+      "why_not": "worker 失败体现为任务 status=failed 与任务内错误，而不是 HTTP 502。",
+      "remedy": "需要一批「任务级失败」的用例：让它真的转写坏音频，再断言 job.error.code。属任务模型契约，另立一批。"
+    },
+    "source_unreachable": {
+      "status": 502,
+      "retryable": true,
+      "reachable": false,
+      "why_not": "URL 源需 STT_HUB_ALLOWED_SOURCE_HOSTS 放行；本部署未放行，请求在 SSRF 阶段就被 400 拒绝，走不到抓取。",
+      "remedy": "放行一个可控且不可达的主机（如白名单指向一个黑洞端口），再断言 502 source_unreachable。"
+    },
+    "storage_full": {
+      "status": 507,
+      "retryable": false,
+      "reachable": false,
+      "why_not": "STT_HUB_STORAGE_HIGH_WATER_BYTES=0 表示无上限，永远不会触发。",
+      "remedy": "单独起一个实例把 high water 设为极小值（如 1 字节），断言 507。"
+    },
+    "internal_error": {
+      "status": 500,
+      "retryable": false,
+      "reachable": false,
+      "why_not": "故意触发 500 需要先制造未捕获异常，属于「为了测试而破坏服务」。",
+      "remedy": "不放黑盒套件；交给结构化单测与故障注入。若需要，可用非 UTF-8 边界输入做温和探测。"
+    }
+  }
+}

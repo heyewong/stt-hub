@@ -1,0 +1,38 @@
+[
+  {
+    "id": "create-without-file",
+    "title": "缺少 file 字段：400 invalid_request，且不建任务",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": { "fields": { "language": "zh" } }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  },
+  {
+    "id": "create-invalid-option",
+    "title": "布尔选项取值非法：400 invalid_request",
+    "comment": "diarize 只接受布尔字面量；非法值不得被静默当成 false。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": { "file": { "fixture": "tone-1s.wav", "content_type": "audio/wav" } },
+        "fields": { "diarize": "maybe" }
+      }
+    },
+    "expect": {
+      "status": 400,
+      "validate_error_envelope": true,
+      "json": { "error.code": { "equals": "invalid_request" } }
+    }
+  }
+]

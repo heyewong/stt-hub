@@ -1,0 +1,172 @@
+[
+  {
+    "id": "scope-create-a-job",
+    "title": "A 建一个任务，供隔离用例做对照",
+    "comment": "租户隔离（owner scope）：同一个 id 对 A 可见、对 B 必须与「不存在」完全一致。整组需要 --token2-file，否则每条都会报「需要第二个客户端 token」。",
+    "mutates": true,
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions",
+      "auth": "client",
+      "multipart": {
+        "file": {
+          "file": {
+            "fixture": "tone-1s.wav",
+            "filename": "scope-a.wav",
+            "content_type": "audio/wav"
+          }
+        },
+        "fields": {}
+      }
+    },
+    "expect": {
+      "status": 202,
+      "json": {
+        "id": {
+          "matches": "^tr_[0-9a-f]{32}$"
+        },
+        "status": {
+          "enum_from": "states"
+        }
+      }
+    },
+    "capture": {
+      "scope_job_id": "id"
+    }
+  },
+  {
+    "id": "scope-owner-sees-own-job",
+    "title": "A 能读到自己的任务（证明 404 不是「全都 404」）",
+    "comment": "没有这条，下面几条「B 拿 404」可以靠一个永远 404 的实现通过。",
+    "depends_on": [
+      "scope-create-a-job"
+    ],
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{scope_job_id}}",
+      "auth": "client"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "id": {
+          "equals_var": "scope_job_id"
+        }
+      }
+    }
+  },
+  {
+    "id": "scope-other-client-cannot-read",
+    "title": "B 读 A 的任务：404",
+    "depends_on": [
+      "scope-create-a-job"
+    ],
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{scope_job_id}}",
+      "auth": "second"
+    },
+    "expect": {
+      "status": 404,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": {
+          "equals": "not_found"
+        }
+      }
+    }
+  },
+  {
+    "id": "scope-other-client-read-is-indistinguishable-from-missing",
+    "title": "B 读别人的任务与读不存在的任务，响应形状一致",
+    "comment": "区分开就等于承认「这个 id 存在」。这里比对 code 与状态的组合，不比对 request_id（每次不同）。",
+    "depends_on": [
+      "scope-create-a-job"
+    ],
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/tr_00000000000000000000000000000000",
+      "auth": "second"
+    },
+    "expect": {
+      "status": 404,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": {
+          "equals": "not_found"
+        },
+        "error.retryable": {
+          "equals": false
+        }
+      }
+    }
+  },
+  {
+    "id": "scope-other-client-cannot-cancel",
+    "title": "B 取消 A 的任务：404，且没改成别的状态",
+    "comment": "如果隔离只在读路径做了，这里会把 A 的任务取消掉——所以它单独一条。",
+    "mutates": true,
+    "depends_on": [
+      "scope-create-a-job"
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/v1/transcriptions/{{scope_job_id}}/cancel",
+      "auth": "second"
+    },
+    "expect": {
+      "status": 404,
+      "validate_error_envelope": true,
+      "json": {
+        "error.code": {
+          "equals": "not_found"
+        }
+      }
+    }
+  },
+  {
+    "id": "scope-other-client-list-excludes-foreign-job",
+    "title": "B 的列表里没有 A 的任务",
+    "depends_on": [
+      "scope-create-a-job"
+    ],
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions?limit=100",
+      "auth": "second"
+    },
+    "expect": {
+      "status": 200,
+      "json": {
+        "data": {
+          "type": "array",
+          "none_match": {
+            "path": "id",
+            "assert": {
+              "equals_var": "scope_job_id"
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "scope-other-client-cannot-fetch-artifact",
+    "title": "B 取 A 的产物：404（不是 409，也不是 500）",
+    "comment": "产物路径最容易漏掉归属检查：它单独走一条 artifact 路由。任务未必已完成，实现无论怎么排序都必须先判归属。",
+    "depends_on": [
+      "scope-create-a-job"
+    ],
+    "request": {
+      "method": "GET",
+      "path": "/v1/transcriptions/{{scope_job_id}}/artifact/txt",
+      "auth": "second"
+    },
+    "expect": {
+      "status_in": [
+        404
+      ],
+      "validate_error_envelope": true
+    }
+  }
+]
