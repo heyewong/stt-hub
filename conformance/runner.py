@@ -526,8 +526,15 @@ def run_case(case: dict, ctx: Context, args) -> dict:
             check(parsed if parsed is not None else MISSING,
                   {"has_keys": expect["has_keys"]}, ctx, "$", problems)
         if "headers" in expect:
+            actual_headers = {name.lower(): value for name, value in _hdrs.items()}
             for hname, hassert in expect["headers"].items():
-                check(_hdrs.get(hname, MISSING), hassert, ctx, f"header:{hname}", problems)
+                check(
+                    actual_headers.get(hname.lower(), MISSING),
+                    hassert,
+                    ctx,
+                    f"header:{hname}",
+                    problems,
+                )
 
         details.append(f"{method} {case['request']['path']} -> {status}")
 
