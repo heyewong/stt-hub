@@ -37,19 +37,40 @@ if [[ "${1:-}" == "--build" ]]; then
 fi
 
 OLD="$NAME.previous"
+rollback() {
+  echo "== 切流失败，回滚到 $OLD ==" >&2
+  "$DOCKER" logs --tail 80 "$NAME" >&2 || true
+  "$DOCKER" rm -f "$NAME" >/dev/null 2>&1 || true
+  if "$DOCKER" inspect "$OLD" >/dev/null 2>&1; then
+    "$DOCKER" rename "$OLD" "$NAME"
+    "$DOCKER" start "$NAME" >/dev/null
+    echo "== 已回滚到旧容器 $NAME ==" >&2
+  else
+    echo "== 没有可回滚的 $OLD ==" >&2
+  fi
+}
+
 if "$DOCKER" inspect "$NAME" >/dev/null 2>&1; then
   echo "== 保留上一容器为 $OLD（不删除，便于回滚） =="
+  if [[ "$("$DOCKER" inspect -f '{{.State.Running}}' "$NAME")" == "true" ]]; then
+    echo "== 停止旧容器，释放端口 $PORT =="
+    "$DOCKER" stop --time 15 "$NAME" >/dev/null
+  fi
   "$DOCKER" rm -f "$OLD" >/dev/null 2>&1 || true
   "$DOCKER" rename "$NAME" "$OLD"
 fi
 
+"$DOCKER" rm -f "$NAME" >/dev/null 2>&1 || true
 echo "== 启动 $NAME（端口 $PORT） =="
-"$DOCKER" run -d --name "$NAME" --restart unless-stopped \
-  --network stt-hub_default \
-  -p "$PORT:8080" \
-  -v "$DATA:/data-prod" \
-  --env-file "$ENV_FILE" \
-  "$IMAGE"
+if ! "$DOCKER" run -d --name "$NAME" --restart unless-stopped \
+    --network stt-hub_default \
+    -p "$PORT:8080" \
+    -v "$DATA:/data-prod" \
+    --env-file "$ENV_FILE" \
+    "$IMAGE"; then
+  rollback
+  exit 1
+fi
 
 echo "== 等待健康 =="
 HEALTHY=0
@@ -72,7 +93,7 @@ done
 
 if [[ "$HEALTHY" == "0" ]]; then
   echo "60 秒内 /healthz 未通过，保留容器日志供排查：" >&2
-  "$DOCKER" logs --tail 80 "$NAME" >&2 || true
+  rollback
   exit 1
 fi
 
