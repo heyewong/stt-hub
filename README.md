@@ -119,11 +119,13 @@ CLIProxyAPI 没有批量音频转录路由，只有 `/v1/audio/speech` 与 realt
   <dev-pc> 以 120 秒阈值实测：显存从 8147 MiB 降到 3047 MiB，休眠期间提交任务
   24.9 秒 completed，投递 `delivery_count=1`。
 - 版本：`v0.1.0-alpha.1` 已冻结，J0–J11 完成其声明范围。2026-12-07 起 Rust
-  Server（`0.2.0`）转正，并完成多 Worker 第一档的隔离 LAN 真机验证：
-  4070 与 Mac 同时 active（并发 2），两条真实中文语音均 completed；Mac 无 HF
-  token 使用本地缓存完成说话人分离。证据见
+  Server（`0.2.0`）转正，并已在 NAS 生产切流：三 token 契约 **195/195 PASS**，
+  真实 4070 Worker 已在新 Server 完成 `begin → source → complete → ACK`。
+  生产侧也已用真实 4070 与 Mac 验证同一秒并行接单：GPU 4 秒完成时 CPU 仍在
+  processing，CPU 随后返回 `SPEAKER_00/SPEAKER_01` 两个说话人；Mac 无 HF token
+  使用本地缓存完成 diarization。证据见
   [Rust 转正与多 Worker 第一档](docs/program/20261207-rust-promotion-and-worker-lanes.md)。
-  **NAS 切流仍 pending**：NAS SSH 公钥当前不可用，NAS 仍运行旧 Spike 二进制。
+  独立隔离复审仍 pending，不写成 accepted。
   Tray 的 IPC/CLI 已在真实 Windows 验证；Tray GUI 已在 2026-12-05 的隔离实机会话
   通过（含高 DPI 菜单清晰度与 Pause/Resume/Stop/Quit UI 点击审计）。图标颜色按
   idle=绿、working=蓝、loading=橙、paused=灰、asleep=浅灰、stop_requested=红；

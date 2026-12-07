@@ -1,7 +1,8 @@
 # Rust Server 转正与多 Worker 第一档
 
-状态：candidate（`891cd38`，2026-12-07）；真机并行实验室验证 PASS，独立复审与
-NAS 切流 pending。候选证据见
+状态：candidate（实现 `891cd38`，运维修复 `ffe5700`、`5494629`，2026-12-07）；
+NAS 生产切流 PASS，真实 4070 与 Mac 已在生产并行接单；独立隔离复审仍
+pending。证据见
 [`20261207-rust-promotion-worker-lanes.md`](../evidence/program/20261207-rust-promotion-worker-lanes.md)。
 
 ## 目标
@@ -20,7 +21,7 @@ NAS 切流 pending。候选证据见
 - 不把 Python Worker 重写成 Rust；推理仍由 WhisperX/pyannote 承担。
 - 不删除 Python Server 参考实现；清理必须另立包并证明测试不再依赖。
 - 不在本轮完成 new-api/CLIProxyAPI 插件；它们保留为触发式 WI。
-- 不把 NAS 切流写成 PASS，除非实际部署、重启、契约与真实 Worker 都跑过。
+- 不把 NAS 切流扩大成 clean-machine、重启断电或多机 GPU fencing 的 PASS。
 
 ## 实现摘要
 
@@ -73,11 +74,64 @@ NAS 切流 pending。候选证据见
 注意：该实验通过 SSH 反向隧道访问 Mac 回环地址，原因是 macOS 应用防火墙拦截
 局域网入站 HTTP；NATS 直连可用。该限制属于实验环境，不是 Server 行为。
 
+### NAS 生产切流（2026-12-07）
+
+目标机：`HHPORT`（Synology DS216，Tailscale `hhport` / `<forgejo-host>`），部署目录
+`/volume1/docker/stt-hub-rs`，数据为 `data-prod/jobs.db` 与 `data-prod/storage`。
+切流前已备份数据库与 `server.env`，备份时间由 `.last-cutover-backup` 记录。
+
+- 镜像：`stt-hub-server:0.2.0`，linux/amd64，导入后 NAS 镜像 ID
+  `0d1586020474`，约 93.6 MB；导入 tar 的 SHA-256 为
+  `6f2c595c91d7ce86a5efb5658cf40e737b9bec50402c8fc523051070696034e9`。
+- 生产容器：`stt-hub-rs`，端口 `8188->8080`，`/healthz` 返回
+  `{"status":"ok"}`。
+- 旧容器保留为 `stt-hub-rs.previous`（`Exited (137)`），回滚路径未删除。
+- 启动日志确认：SQLite `/data-prod/jobs.db`；`internal: 2 worker identity(ies)
+  configured`；stream 以加法方式补 `stt.tasks.cpu`；`stt-worker` 与
+  `stt-worker-cpu` 两个 durable consumer 建立；两条 advisory 均已订阅。
+- NAS 三 token 完整契约：**195/195 PASS，0 失败，0 跳过**。
+- 真实 4070 生产 Worker（`w1`）已在新 Server 上完成
+  command fetch → `begin 200` → `source 200` → `complete 200` → ACK；
+  后续 `worker/status 200` 持续。
+
+第一次切流失败并已恢复：旧版 `deploy.sh` 只把运行中的旧容器 `rename` 成
+`.previous`，没有先停止，8188 仍被占用，新容器绑定端口失败；旧容器继续在
+`.previous` 中运行，服务未中断。随后修复 `deploy.sh`：切流前停止旧容器释放端口，
+启动前清理同名目标容器，`docker run` 或健康检查失败时自动回滚 `.previous`。
+修复后第二次切流成功。该失败与恢复过程保留在这里，不改写为一次通过。
+
+契约套件同时暴露并修复了一个真实可移植性问题：NAS 前置 HTTP 栈返回
+`Content-Type`（首字母大写），而 `conformance/runner.py` 原实现按大小写敏感
+查找响应头，导致 6 个 header 断言误报。修复为大小写不敏感后复跑 195/195。
+
+`internal_sim` 与 `lane_probe` 没有对生产运行：前者依赖未开启的 admin endpoint，
+后者会与真实 Worker 抢消息。两者的本地证据仍有效，不能用生产 195/195 代替。
+
+### Mac 生产侧与双 Worker 并行（2026-12-07）
+
+Mac（Apple M1 Pro / 16 GB）用独立 `/tmp` venv、Python 3.12.16 与
+whisperx 3.8.5 / pyannote-audio 4.0.4 / torch 2.8.0，以 `mac-cpu` 身份连接
+生产 Server 与 NATS；`HF_HOME` 指向本机缓存，无 HF token。Worker 启动日志确认
+`whisperx.diarization_no_token_using_local_cache` 与 `worker.started`。
+
+- 双人样本 `tr_83eae4cab5065d227c2eb26f339cfcf6` completed，3 segments：
+  `SPEAKER_01` 0.03–12.79s（含“测试甲”），`SPEAKER_00` 14.00–24.90s
+  （含“另一段话/说话人分离”）。
+- 生产并行：GPU `tr_975d03605e70050450062e18b287e9f8` 与 CPU
+  `tr_a563a851c4ea7f519a3cab6a8cc3f672` 的 `started_at` 同为
+  `2026-12-07T03:40:55Z`；GPU `03:40:59Z` completed 时 CPU 仍在 processing，
+  CPU 于 `03:41:52Z` completed，结果仍含两个 speaker。
+- <dev-pc> `w1` 与 Mac `mac-cpu` 日志各自出现 `begin 200`、`source 200`、
+  `complete 200`、ACK，`delivery_count=1`。
+
+边界：这是手动 Worker 进程，不是 launchd/托盘；ASR 在 macOS 走 CPU。
+本机 `torchcodec` 因 ffmpeg 库版本不匹配告警，但该路径把内存波形交给
+pyannote，未使用 torchcodec 解码。
+
 ## 未完成 / 后续
 
-- NAS 上新二进制切流：当前 NAS 仍运行旧 Spike Rust 二进制；NAS SSH 公钥当前
-  被拒绝，无法在本次会话内替换。需要一次明确授权的 NAS 部署窗口。
-- NAS 切流后需重跑：三 token conformance、`internal_sim`、真实 4070 + Mac
-  并行、重启恢复与回滚。
+- 独立隔离复审：本会话没有独立 reviewer，状态保持 candidate，不写 accepted。
+- NAS 二次重启恢复与积压恢复：新容器启动和 Worker 重连已发生，但没有单独制造
+  带积压的重启场景；该项保持未单独验证。
 - Mac 的生产生命周期（launchd/托盘/自启）仍不在本包；当前只验证 Worker 进程。
 - Python Server 清理、new-api/CLIProxyAPI 插件、MLX backend 各自另立 WI。

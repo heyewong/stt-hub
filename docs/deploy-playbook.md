@@ -86,8 +86,10 @@ sudo bash deploy/rust-server/preflight.sh
 CONFIRM_CUTOVER=1 sudo bash deploy/rust-server/deploy.sh
 ```
 
-脚本会把旧容器改名为 `stt-hub-rs.previous`，不删除；回滚命令在脚本末尾打印。
-切流前先备份 `data-prod/jobs.db` 与 `server.env`。
+脚本会先停止旧容器释放端口，再改名为 `stt-hub-rs.previous` 且不删除；新容器
+`docker run` 失败或 60 秒内 `/healthz` 不通过时，会自动清理目标容器并把
+`.previous` 改回 `stt-hub-rs` 启动。切流前先备份 `data-prod/jobs.db` 与
+`server.env`。2026-12-07 已在 HHPORT 生产切流到 `stt-hub-server:0.2.0`。
 
 ### 1.5 验收
 
