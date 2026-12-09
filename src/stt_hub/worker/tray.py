@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,9 @@ __all__ = ["main"]
 _STATE_COLORS = {
     "idle": "#16a34a",
     "working": "#2563eb",
+    "running": "#2563eb",
     "loading": "#f59e0b",
+    "error": "#dc2626",
     "paused": "#6b7280",
     "draining": "#f97316",
     "stop_requested": "#dc2626",
@@ -34,6 +37,14 @@ _STATE_COLORS = {
     "unavailable": "#9ca3af",
     "unknown": "#9ca3af",
 }
+
+#: A transient local-control failure must not make the menu and the icon
+#: disagree.  Keep the last successful observation for one poll interval, but
+#: never let that cache outlive the gate's own five-second state cadence.
+_FALLBACK_GRACE_SECONDS = 3.0
+_GATE_STALE_AFTER_SECONDS = 30.0
+_IDLE_SETTLE_SECONDS = 3.0
+_ACTIVE_STATES = {"working", "loading", "running"}
 
 
 def _state_color(state: str) -> str:
@@ -59,21 +70,29 @@ def _make_image(color: str) -> Any:
     return image
 
 
-def _status_state(state_file: str) -> str:
-    try:
-        response = _request(state_file, "status")
-    except Exception:
-        return _sleeping_state(state_file)
+def _agent_state(state_file: str) -> str:
+    response = _request(state_file, "status")
     status = response.get("status") or {}
     return str(status.get("lifecycle_state") or "unknown")
 
 
-def _sleeping_state(state_file: str) -> str:
+def _status_state(state_file: str) -> str:
+    try:
+        return _agent_state(state_file)
+    except Exception:
+        return _sleeping_state(state_file)
+
+
+def _sleeping_state(state_file: str, *, now: float | None = None) -> str:
     """Distinguish a deliberately retired Worker from a broken one.
 
     The gate writes ``<worker>.gate.json`` and a ``<worker>.asleep`` marker.
     When the Agent is gone, those files are the only local evidence that the
     absence is expected (idle exit) rather than a crash.
+
+    ``waiting`` alone is not proof of sleep: it can be written while pending
+    work is already present, and ``waking`` means the opposite of asleep.  Only
+    an empty queue plus the marker proves the deliberate idle exit.
     """
     path = Path(state_file)
     if path.with_name(path.stem + ".paused").exists():
@@ -82,33 +101,182 @@ def _sleeping_state(state_file: str) -> str:
     try:
         document = json.loads(gate_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return "asleep" if path.with_name(path.stem + ".asleep").exists() else "unavailable"
+    updated_at = document.get("updated_at")
+    current = time.time() if now is None else now
+    if (
+        isinstance(updated_at, (int, float))
+        and current - float(updated_at) > _GATE_STALE_AFTER_SECONDS
+    ):
         return "unavailable"
     state = str(document.get("state") or "")
-    if state in ("waiting", "waking"):
-        return "asleep"
     if state == "paused":
         return "paused"
+    if state == "running":
+        return "running"
+    if state == "waking":
+        return "loading"
+    if state == "waiting":
+        pending = document.get("pending")
+        marker = path.with_name(path.stem + ".asleep").exists()
+        if marker and pending == 0:
+            return "asleep"
+        if pending is None or (isinstance(pending, (int, float)) and pending > 0):
+            return "loading"
+        return "unavailable"
     return "unavailable"
 
 
-def _refresh_icon(icon: Any, state_file: str, last_state: str | None = None) -> str:
+class _StatusProjector:
+    """One fresh status projection shared by the icon, title and menu.
+
+    The Windows named-pipe listener accepts one local client at a time.  A
+    menu read and the two-second icon poll can therefore race, and the loser
+    used to fall through to ``_sleeping_state`` and display ``asleep`` while
+    the icon still showed ``working``.  A short, last-known-good grace keeps
+    both surfaces on the same observation without hiding a real idle exit for
+    longer than the gate's own update cadence.
+    """
+
+    def __init__(
+        self,
+        state_file: str,
+        *,
+        clock: Any = time.monotonic,
+        grace_seconds: float = _FALLBACK_GRACE_SECONDS,
+        idle_settle_seconds: float = _IDLE_SETTLE_SECONDS,
+    ) -> None:
+        self._state_file = state_file
+        self._clock = clock
+        self._grace_seconds = grace_seconds
+        self._idle_settle_seconds = idle_settle_seconds
+        self._lock = threading.Lock()
+        self._last_state: str | None = None
+        self._last_success_at: float | None = None
+        self._idle_since: float | None = None
+
+    def read(self) -> str:
+        with self._lock:
+            try:
+                state = _agent_state(self._state_file)
+            except Exception:
+                fallback = _sleeping_state(self._state_file)
+                # An explicit pause marker is operator intent and outranks any
+                # cached process observation.
+                if fallback == "paused":
+                    return fallback
+                if self._last_state is not None and self._last_success_at is not None:
+                    if self._clock() - self._last_success_at <= self._grace_seconds:
+                        return self._last_state
+                return fallback
+            now = self._clock()
+            self._last_success_at = now
+            if state == "idle" and self._last_state in _ACTIVE_STATES:
+                # Back-to-back chunks leave a sub-second idle gap.  Repainting
+                # green for that gap makes a busy Worker look intermittent.
+                if self._idle_since is None:
+                    self._idle_since = now
+                if now - self._idle_since < self._idle_settle_seconds:
+                    return self._last_state
+            self._idle_since = None
+            self._last_state = state
+            return state
+
+
+def _refresh_icon(
+    icon: Any,
+    state_file: str,
+    last_state: str | None = None,
+    projector: _StatusProjector | None = None,
+) -> str:
     """Query the Agent once and repaint the icon; returns the observed state.
 
     Repainting only when the state changes keeps the shell from receiving a
     NIM_MODIFY every two seconds for hours.
     """
-    state = _status_state(state_file)
+    state = projector.read() if projector is not None else _status_state(state_file)
     if state == last_state:
         return state
-    try:
-        icon.icon = _make_image(_state_color(state))
-        icon.title = f"stt-hub Worker: {state}"
-    except Exception:
-        pass
+    if not _paint_icon(icon, state):
+        # Never publish a state the shell did not receive: the menu would move
+        # while the icon/tooltip stayed on the previous observation.
+        return last_state if last_state is not None else state
     return state
 
 
-def _show_icon(icon: Any, state_file: str, last_state: str | None = None) -> str:
+def _paint_icon(icon: Any, state: str) -> bool:
+    """Repaint one icon/tooltip pair; return whether both were applied."""
+    try:
+        image = _make_image(_state_color(state))
+        icon.icon = image
+        icon.title = f"stt-hub Worker: {state}"
+    except Exception:
+        return False
+    return True
+
+
+def _mark_menu_dirty(icon: Any) -> None:
+    """Ask for a menu rebuild before the next right-click.
+
+    The Windows backend builds the popup menu once and only rebuilds it on
+    ``update_menu()``.  A callable item text is therefore frozen at build
+    time: the icon/tooltip can say ``working`` while the cached menu still
+    says whatever the state was when the icon was created.
+    """
+    try:
+        icon._stt_hub_menu_dirty = True
+    except Exception:
+        pass
+
+
+def _refresh_menu_before_open(icon: Any) -> None:
+    """Rebuild the cached menu on the GUI thread, never while it is open.
+
+    Rebuilding from the watch thread would ``DestroyMenu`` a handle that
+    ``TrackPopupMenuEx`` may be displaying.  Doing it inside the notify
+    handler, immediately before the popup is shown, keeps the text fresh and
+    only touches an unused handle.
+    """
+    if not getattr(icon, "_stt_hub_menu_dirty", False):
+        return
+    icon._stt_hub_menu_dirty = False
+    try:
+        icon.update_menu()
+    except Exception:
+        icon._stt_hub_menu_dirty = True
+
+
+def _watch_once(
+    icon: Any,
+    state_file: str,
+    last_state: list[str],
+    state_lock: Any,
+    projector: "_StatusProjector",
+    logger: logging.Logger | None = None,
+) -> str:
+    """Poll, paint and publish one observation as a single critical section.
+
+    The popup menu reads ``last_state`` from the GUI thread.  Painting the
+    icon outside the lock would let a right-click observe the previous state
+    while the tooltip already shows the new one.
+    """
+    with state_lock:
+        previous = last_state[0]
+        observed = _refresh_icon(icon, state_file, previous, projector)
+        if observed != previous:
+            last_state[0] = observed
+            _mark_menu_dirty(icon)
+            if logger is not None:
+                logger.info("tray state changed %s -> %s", previous, observed)
+        return observed
+
+
+def _show_icon(
+    icon: Any,
+    state_file: str,
+    last_state: str | None = None,
+    projector: _StatusProjector | None = None,
+) -> str:
     """Paint the current state, then register the icon with the shell.
 
     pystray only auto-shows the icon when it installs its own default setup
@@ -116,7 +284,7 @@ def _show_icon(icon: Any, state_file: str, last_state: str | None = None) -> str
     unregistered (and ``notify()`` silently does nothing) unless ``visible``
     is set explicitly.
     """
-    state = _refresh_icon(icon, state_file, last_state)
+    state = _refresh_icon(icon, state_file, last_state, projector)
     icon.visible = True
     return state
 
@@ -269,6 +437,17 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
         rectangle lookups and any shell tooling that keys icons by ID.
         """
 
+        def _on_notify(self, wparam: Any, lparam: Any) -> Any:
+            try:
+                from pystray._util import win32
+
+                right_click = lparam == win32.WM_RBUTTONUP
+            except Exception:  # pragma: no cover - non-Windows backend
+                right_click = False
+            if right_click:
+                _refresh_menu_before_open(self)
+            return super()._on_notify(wparam, lparam)
+
         def _message(self, code: Any, flags: Any, **kwargs: Any) -> Any:
             try:
                 import ctypes
@@ -314,9 +493,16 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
     image = _make_image(_STATE_COLORS["loading"])
     stop_watch = threading.Event()
     last_state = ["loading"]
+    state_lock = threading.RLock()
+    projector = _StatusProjector(state_file)
 
     def status_text(_item: Any) -> str:
-        return f"Worker: {_status_state(state_file)}"
+        # The watch thread is the single poller and painter.  Querying again
+        # while the shell menu is opening makes the menu outrun the icon, and
+        # Windows may defer the icon repaint until the menu closes.  The lock
+        # keeps the popup's snapshot atomic with the icon/tooltip pair.
+        with state_lock:
+            return f"Worker: {last_state[0]}"
 
     def action(name: str):
         def invoke(_icon: Any, _item: Any) -> None:
@@ -344,7 +530,11 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
         icon.stop()
 
     def setup(icon_to_watch: Any) -> None:
-        last_state[0] = _show_icon(icon_to_watch, state_file, last_state[0])
+        with state_lock:
+            last_state[0] = _show_icon(
+                icon_to_watch, state_file, last_state[0], projector
+            )
+            _mark_menu_dirty(icon_to_watch)
         logger.info(
             "tray icon registered with title %r (hIcon=%s, hWnd=%s)",
             getattr(icon_to_watch, "title", ""),
@@ -363,9 +553,15 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
                         )
                     except Exception:
                         logger.exception("tray notification failed")
-                observed = _refresh_icon(icon_to_watch, state_file, last_state[0])
-                last_state[0] = observed
-                stop_watch.wait(2.0)
+                _watch_once(
+                    icon_to_watch,
+                    state_file,
+                    last_state,
+                    state_lock,
+                    projector,
+                    logger,
+                )
+                stop_watch.wait(1.0)
 
         threading.Thread(
             target=watch, name="stt-hub-tray-status", daemon=True
@@ -378,7 +574,12 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
         pystray.MenuItem("Stop Worker (drain)", action("stop")),
         pystray.MenuItem("Quit UI", quit_ui),
     )
-    icon = _LoggedIcon("stt-hub-worker", image, "stt-hub Worker", menu)
+    # The constructor title must already carry the assumed state: ``setup``
+    # skips the first paint when the Agent really is ``loading``, and a
+    # state-less tooltip would then disagree with the menu.
+    icon = _LoggedIcon(
+        "stt-hub-worker", image, f"stt-hub Worker: {last_state[0]}", menu
+    )
     icon.run(setup=setup)
     return 0
 

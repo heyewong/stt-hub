@@ -6,11 +6,13 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
+from stt_hub.worker import gate as gate_module
 from stt_hub.worker.gate import GateConfig, WakeGate
 from stt_hub.worker.heartbeat import write_once
 from stt_hub.worker.single_instance import SingleInstanceLock
@@ -73,6 +75,54 @@ def test_gate_reads_only_the_non_secret_wake_inputs(tmp_path: Path) -> None:
     assert config.startup_timeout_seconds == 90.0
     assert config.paused_marker.name == "w1.paused"
     assert config.asleep_marker.name == "w1.asleep"
+
+
+def test_windows_console_children_get_create_no_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gate_module.os, "name", "nt")
+
+    flags = gate_module._windows_creationflags(new_process_group=True)
+
+    assert flags is not None
+    assert flags & gate_module._WIN32_CREATE_NO_WINDOW
+    assert flags & gate_module._WIN32_CREATE_NEW_PROCESS_GROUP
+
+
+def test_windows_launcher_does_not_open_a_console_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    gate = WakeGate(config)
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class _LauncherPath:
+        def __init__(self, value: object) -> None:
+            self.value = str(value)
+            self.parent = "/tmp"
+
+        def __str__(self) -> str:
+            return self.value
+
+    monkeypatch.setattr(gate_module, "Path", _LauncherPath)
+    monkeypatch.setattr(gate_module.os, "name", "nt")
+    monkeypatch.setattr(
+        gate_module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    gate._launch()
+
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[0][0].lower().endswith("cmd.exe")
+    assert kwargs["creationflags"] == (
+        gate_module._WIN32_CREATE_NO_WINDOW
+        | gate_module._WIN32_CREATE_NEW_PROCESS_GROUP
+    )
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.DEVNULL
 
 
 def test_the_gate_sees_a_worker_that_holds_the_lock(tmp_path: Path) -> None:

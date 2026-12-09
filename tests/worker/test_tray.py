@@ -8,8 +8,11 @@ session.
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -44,16 +47,30 @@ class _FakeIcon:
         self.stopped = False
         self.visible = False
         self.notifications: list[tuple[str, str]] = []
+        #: pystray's Win32 backend builds the HMENU once and only rebuilds it
+        #: from ``update_menu()``.  Snapshotting here reproduces that cache.
+        self.update_menu_calls = 0
+        self.rendered_menu_texts: list[Any] = []
+        self.update_menu()
         _FakeIcon.instances.append(self)
 
     def run(self, setup: Callable[..., Any] | None = None) -> None:
         self.ran = True
+        if setup is not None:
+            setup(self)
 
     def stop(self) -> None:
         self.stopped = True
 
     def notify(self, message: str, title: str) -> None:
         self.notifications.append((message, title))
+
+    def update_menu(self) -> None:
+        self.update_menu_calls += 1
+        self.rendered_menu_texts = [
+            item.text(None) if callable(item.text) else item.text
+            for item in self.menu.items
+        ]
 
 
 def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,6 +104,16 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "PIL", pil)
     monkeypatch.setitem(sys.modules, "PIL.Image", image_module)
     monkeypatch.setitem(sys.modules, "PIL.ImageDraw", draw_module)
+
+    class _FakeThread:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.args = args
+            self.kwargs = kwargs
+
+        def start(self) -> None:
+            pass
+
+    monkeypatch.setattr(tray.threading, "Thread", _FakeThread)
     _FakeIcon.instances.clear()
 
 
@@ -134,7 +161,7 @@ def test_pause_resume_and_stop_send_their_own_action(monkeypatch: pytest.MonkeyP
     resume.action(icon, resume)
     stop.action(icon, stop)
 
-    assert calls == ["pause", "resume", "stop"]
+    assert calls == ["status", "pause", "resume", "stop"]
 
 
 def test_a_second_tray_exits_before_importing_the_ui(
@@ -186,7 +213,7 @@ def test_quit_ui_stops_the_icon_without_stopping_the_agent(
     _item(icon, "Quit UI").action(icon, None)
 
     assert icon.stopped is True
-    assert calls == []
+    assert calls == ["status"]
 
 
 def test_status_text_reports_the_agent_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,7 +244,421 @@ def test_state_colors_distinguish_the_lifecycle() -> None:
     assert tray._state_color("idle") != tray._state_color("working")
     assert tray._state_color("paused") != tray._state_color("idle")
     assert tray._state_color("loading") != tray._state_color("idle")
+    assert tray._state_color("running") != tray._state_color("idle")
     assert tray._state_color("nonsense") == tray._state_color("unknown")
+
+
+def _write_gate(
+    root: Path,
+    state: str,
+    pending: int | None,
+    *,
+    marker: bool = False,
+    updated_at: float | None = None,
+) -> str:
+    state_file = root / "w1.json"
+    state_file.write_text("{}", encoding="utf-8")
+    (root / "w1.gate.json").write_text(
+        json.dumps(
+            {
+                "state": state,
+                "pending": pending,
+                "updated_at": time.time() if updated_at is None else updated_at,
+            }
+        ),
+        encoding="utf-8",
+    )
+    marker_path = root / "w1.asleep"
+    if marker:
+        marker_path.touch()
+    else:
+        marker_path.unlink(missing_ok=True)
+    return str(state_file)
+
+
+def test_gate_fallback_never_calls_waking_as_asleep(tmp_path: Path) -> None:
+    state_file = _write_gate(tmp_path, "waking", 5)
+
+    assert tray._sleeping_state(state_file) == "loading"
+
+
+def test_gate_fallback_requires_an_empty_queue_and_the_asleep_marker(
+    tmp_path: Path,
+) -> None:
+    assert (
+        tray._sleeping_state(_write_gate(tmp_path, "waiting", 5, marker=True))
+        == "loading"
+    )
+    assert tray._sleeping_state(_write_gate(tmp_path, "waiting", 0)) == "unavailable"
+    assert (
+        tray._sleeping_state(_write_gate(tmp_path, "waiting", 0, marker=True))
+        == "asleep"
+    )
+
+
+def test_gate_fallback_reports_a_live_worker_as_running(tmp_path: Path) -> None:
+    assert tray._sleeping_state(_write_gate(tmp_path, "running", None)) == "running"
+
+
+def test_gate_fallback_ignores_a_stale_gate_document(tmp_path: Path) -> None:
+    state_file = _write_gate(
+        tmp_path,
+        "running",
+        None,
+        updated_at=time.time() - tray._GATE_STALE_AFTER_SECONDS - 1,
+    )
+
+    assert tray._sleeping_state(state_file) == "unavailable"
+
+
+def test_icon_and_menu_render_the_same_projector_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        tray,
+        "_request",
+        lambda *_args: {"ok": True, "status": {"lifecycle_state": "working"}},
+    )
+    _install_fakes(monkeypatch)
+
+    class _Icon:
+        icon: Any = None
+        title = ""
+
+    projector = tray._StatusProjector("state.json")
+    icon = _Icon()
+    assert tray._refresh_icon(icon, "state.json", "loading", projector) == "working"
+    assert icon.title == "stt-hub Worker: working"
+    assert f"Worker: {projector.read()}" == "Worker: working"
+
+
+def test_opening_the_menu_does_not_query_or_repaint_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    icon, calls = _run_gui(
+        monkeypatch,
+        responses={"status": {"ok": True, "status": {"lifecycle_state": "working"}}},
+    )
+
+    assert icon.title == "stt-hub Worker: working"
+    assert icon.menu.items[0].text(None) == "Worker: working"
+    assert icon.title == "stt-hub Worker: working"
+    assert calls == ["status"]
+
+
+def test_the_cached_popup_menu_is_rebuilt_before_it_opens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A callable menu text is frozen when pystray builds the HMENU.
+
+    The icon was created while the tray still assumed ``loading``; the first
+    paint already moved the tooltip to ``working``.  Without an explicit
+    rebuild the popup would keep saying ``Worker: loading`` forever.
+    """
+    icon, _ = _run_gui(
+        monkeypatch,
+        responses={"status": {"ok": True, "status": {"lifecycle_state": "working"}}},
+    )
+
+    assert icon.rendered_menu_texts[0] == "Worker: loading"
+
+    tray._refresh_menu_before_open(icon)
+
+    assert icon.rendered_menu_texts[0] == "Worker: working"
+    assert icon.update_menu_calls == 2
+
+    # An unchanged state must not rebuild the menu on every right-click.
+    tray._refresh_menu_before_open(icon)
+    assert icon.update_menu_calls == 2
+
+
+def test_a_worker_that_starts_loading_still_has_a_state_in_the_tooltip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No repaint happens when the first observation equals ``loading``."""
+    icon, _ = _run_gui(
+        monkeypatch,
+        responses={"status": {"ok": True, "status": {"lifecycle_state": "loading"}}},
+    )
+
+    assert icon.title == "stt-hub Worker: loading"
+    tray._refresh_menu_before_open(icon)
+    assert icon.rendered_menu_texts[0] == "Worker: loading"
+
+
+def test_a_state_change_moves_tooltip_menu_and_marker_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses: list[Any] = [
+        {"ok": True, "status": {"lifecycle_state": "paused"}},
+    ]
+
+    def fake_request(_state_file: str, _action: str) -> dict[str, Any]:
+        return responses.pop(0)
+
+    monkeypatch.setattr(tray, "_request", fake_request)
+    _install_fakes(monkeypatch)
+
+    last_state = ["working"]
+    menu = _FakeMenu(
+        _FakeMenuItem(lambda _item: f"Worker: {last_state[0]}", None, enabled=False)
+    )
+    icon = _FakeIcon("stt-hub-worker", object(), "stt-hub Worker", menu)
+    projector = tray._StatusProjector("state.json")
+
+    observed = tray._watch_once(
+        icon, "state.json", last_state, threading.RLock(), projector
+    )
+
+    assert observed == "paused"
+    assert last_state == ["paused"]
+    assert icon.title == "stt-hub Worker: paused"
+    assert getattr(icon, "_stt_hub_menu_dirty") is True
+
+    tray._refresh_menu_before_open(icon)
+    assert icon.rendered_menu_texts == ["Worker: paused"]
+
+
+_TRAY_STATES = [
+    "idle",
+    "working",
+    "running",
+    "loading",
+    "error",
+    "paused",
+    "draining",
+    "stop_requested",
+    "asleep",
+    "unavailable",
+    "unknown",
+]
+
+
+@pytest.mark.parametrize("state", _TRAY_STATES)
+def test_every_state_paints_the_same_state_on_all_three_surfaces(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """Colour, tooltip and popup text must be three views of one value."""
+    colours: list[str] = []
+
+    def fake_image(colour: str) -> object:
+        colours.append(colour)
+        return object()
+
+    monkeypatch.setattr(tray, "_make_image", fake_image)
+    monkeypatch.setattr(
+        tray,
+        "_request",
+        lambda *_args: {"ok": True, "status": {"lifecycle_state": state}},
+    )
+    _install_fakes(monkeypatch)
+
+    last_state = ["initial"]
+    menu = _FakeMenu(
+        _FakeMenuItem(lambda _item: f"Worker: {last_state[0]}", None, enabled=False)
+    )
+    icon = _FakeIcon("stt-hub-worker", object(), "stt-hub Worker", menu)
+
+    tray._watch_once(
+        icon,
+        "state.json",
+        last_state,
+        threading.RLock(),
+        tray._StatusProjector("state.json"),
+    )
+
+    assert last_state == [state]
+    assert icon.title == f"stt-hub Worker: {state}"
+    assert colours == [tray._state_color(state)]
+
+    tray._refresh_menu_before_open(icon)
+    assert icon.rendered_menu_texts == [f"Worker: {state}"]
+
+
+def test_every_worker_phase_has_an_explicit_colour() -> None:
+    from stt_hub.worker.harness import WORKER_PHASES
+
+    covered = WORKER_PHASES | {
+        "running",
+        "paused",
+        "draining",
+        "stop_requested",
+        "asleep",
+        "unavailable",
+    }
+    missing = sorted(state for state in covered if state not in tray._STATE_COLORS)
+
+    assert missing == []
+    assert tray._state_color("error") != tray._state_color("unknown")
+
+
+def test_a_full_transition_sequence_keeps_the_surfaces_in_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    states = ["idle", "working", "paused", "working", "draining", "stop_requested", "asleep"]
+    responses: list[Any] = [
+        {"ok": True, "status": {"lifecycle_state": state}} for state in states
+    ]
+
+    def fake_request(_state_file: str, _action: str) -> dict[str, Any]:
+        return responses.pop(0)
+
+    monkeypatch.setattr(tray, "_request", fake_request)
+    _install_fakes(monkeypatch)
+
+    last_state = ["loading"]
+    menu = _FakeMenu(
+        _FakeMenuItem(lambda _item: f"Worker: {last_state[0]}", None, enabled=False)
+    )
+    icon = _FakeIcon("stt-hub-worker", object(), "stt-hub Worker", menu)
+    projector = tray._StatusProjector("state.json")
+
+    for expected in states:
+        tray._watch_once(
+            icon, "state.json", last_state, threading.RLock(), projector
+        )
+
+        assert last_state == [expected]
+        assert icon.title == f"stt-hub Worker: {expected}"
+        tray._refresh_menu_before_open(icon)
+        assert icon.rendered_menu_texts == [f"Worker: {expected}"]
+
+
+def test_a_failed_repaint_does_not_publish_the_new_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        tray,
+        "_request",
+        lambda *_args: {"ok": True, "status": {"lifecycle_state": "working"}},
+    )
+    monkeypatch.setattr(
+        tray,
+        "_make_image",
+        lambda _colour: (_ for _ in ()).throw(RuntimeError("no image")),
+    )
+    _install_fakes(monkeypatch)
+
+    last_state = ["idle"]
+    icon = _FakeIcon(
+        "stt-hub-worker",
+        object(),
+        "stt-hub Worker: idle",
+        _FakeMenu(_FakeMenuItem(lambda _item: f"Worker: {last_state[0]}", None)),
+    )
+
+    observed = tray._watch_once(
+        icon,
+        "state.json",
+        last_state,
+        threading.RLock(),
+        tray._StatusProjector("state.json"),
+    )
+
+    assert observed == "idle"
+    assert last_state == ["idle"]
+    assert icon.title == "stt-hub Worker: idle"
+
+
+def test_a_short_idle_gap_does_not_flash_green(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    responses: list[Any] = [
+        {"ok": True, "status": {"lifecycle_state": "working"}},
+        {"ok": True, "status": {"lifecycle_state": "idle"}},
+        {"ok": True, "status": {"lifecycle_state": "idle"}},
+        {"ok": True, "status": {"lifecycle_state": "idle"}},
+        {"ok": True, "status": {"lifecycle_state": "working"}},
+    ]
+
+    def fake_request(_state_file: str, _action: str) -> dict[str, Any]:
+        return responses.pop(0)
+
+    monkeypatch.setattr(tray, "_request", fake_request)
+    projector = tray._StatusProjector("state.json", clock=lambda: now[0])
+
+    assert projector.read() == "working"
+    now[0] = 1.0
+    assert projector.read() == "working"
+    now[0] = 3.0
+    assert projector.read() == "working"
+    now[0] = 4.1
+    assert projector.read() == "idle"
+    now[0] = 5.0
+    assert projector.read() == "working"
+
+
+def test_a_transient_status_failure_keeps_the_last_projection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state_file = _write_gate(tmp_path, "waiting", 0, marker=True)
+    responses: list[Any] = [
+        {"ok": True, "status": {"lifecycle_state": "working"}},
+        OSError("named pipe is busy"),
+    ]
+
+    def fake_request(_state_file: str, _action: str) -> dict[str, Any]:
+        value = responses.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    monkeypatch.setattr(tray, "_request", fake_request)
+    projector = tray._StatusProjector(state_file)
+
+    assert projector.read() == "working"
+    assert projector.read() == "working"
+
+
+def test_the_cached_projection_yields_to_idle_exit_after_its_grace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state_file = _write_gate(tmp_path, "waiting", 0, marker=True)
+    now = [0.0]
+    responses: list[Any] = [
+        {"ok": True, "status": {"lifecycle_state": "working"}},
+        OSError("agent is gone"),
+        OSError("agent is gone"),
+    ]
+
+    def fake_request(_state_file: str, _action: str) -> dict[str, Any]:
+        value = responses.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    monkeypatch.setattr(tray, "_request", fake_request)
+    projector = tray._StatusProjector(state_file, clock=lambda: now[0])
+
+    assert projector.read() == "working"
+    now[0] = tray._FALLBACK_GRACE_SECONDS
+    assert projector.read() == "working"
+    now[0] = tray._FALLBACK_GRACE_SECONDS + 0.1
+    assert projector.read() == "asleep"
+
+
+def test_an_explicit_pause_overrides_the_cached_projection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state_file = _write_gate(tmp_path, "running", None)
+    responses: list[Any] = [
+        {"ok": True, "status": {"lifecycle_state": "working"}},
+        OSError("agent is gone"),
+    ]
+
+    def fake_request(_state_file: str, _action: str) -> dict[str, Any]:
+        value = responses.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    monkeypatch.setattr(tray, "_request", fake_request)
+    projector = tray._StatusProjector(state_file)
+    assert projector.read() == "working"
+    (tmp_path / "w1.paused").touch()
+
+    assert projector.read() == "paused"
 
 
 def test_refresh_icon_repaints_from_the_agent_status(

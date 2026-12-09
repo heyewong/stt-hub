@@ -36,6 +36,26 @@ __all__ = ["GateConfig", "WakeGate", "main"]
 
 logger = logging.getLogger("stt_hub.worker.gate")
 
+_WIN32_CREATE_NO_WINDOW = 0x08000000
+_WIN32_CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def _windows_creationflags(*, new_process_group: bool = False) -> int | None:
+    """Keep console children invisible while preserving redirected logs.
+
+    ``DETACHED_PROCESS`` prevents console inheritance but does not stop
+    ``cmd.exe`` from allocating a visible console for the Worker launcher.
+    ``CREATE_NO_WINDOW`` gives the child a console without a window, so
+    ``python.exe`` can still write its redirected launcher log.
+    """
+    if os.name != "nt":
+        return None
+    flags = _WIN32_CREATE_NO_WINDOW
+    if new_process_group:
+        flags |= _WIN32_CREATE_NEW_PROCESS_GROUP
+    return flags
+
+
 ENV_INTERVAL = "STT_HUB_WORKER_GATE_INTERVAL_SECONDS"
 ENV_COOLDOWN = "STT_HUB_WORKER_GATE_LAUNCH_COOLDOWN_SECONDS"
 ENV_LAUNCHER = "STT_HUB_WORKER_LAUNCHER"
@@ -312,6 +332,7 @@ class WakeGate:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    creationflags=_windows_creationflags() or 0,
                     timeout=15,
                     check=False,
                 )
@@ -330,13 +351,19 @@ class WakeGate:
     def _launch(self) -> None:
         command = self._config.wake_command
         if command:
+            kwargs: dict[str, Any] = {
+                "shell": True,
+                "cwd": str(Path.home()),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            flags = _windows_creationflags()
+            if flags is not None:
+                kwargs["creationflags"] = flags
             subprocess.Popen(
                 command,
-                shell=True,
-                cwd=str(Path.home()),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                **kwargs,
             )
             return
         launcher = self._config.launcher
@@ -344,14 +371,13 @@ class WakeGate:
             raise RuntimeError("the wake gate has neither a launcher nor a wake command")
         launcher_path = Path(launcher)
         if os.name == "nt":
-            flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
             subprocess.Popen(
                 [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(launcher_path)],
                 cwd=str(launcher_path.parent),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=flags,
+                creationflags=_windows_creationflags(new_process_group=True) or 0,
             )
             return
         subprocess.Popen(
