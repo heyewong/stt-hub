@@ -1,4 +1,4 @@
-"""Optional Windows Tray/Menu Bar client for the Worker Agent (J11).
+"""Optional Windows/macOS Tray client for the Worker Agent (J11).
 
 This module is deliberately a thin UI client.  The Agent remains the owner of
 the Worker and its token; closing the Tray process only closes the UI.
@@ -208,11 +208,104 @@ def _paint_icon(icon: Any, state: str) -> bool:
     """Repaint one icon/tooltip pair; return whether both were applied."""
     try:
         image = _make_image(_state_color(state))
+    except Exception:
+        return False
+    title = f"stt-hub Worker: {state}"
+    if _darwin_backend(icon) and threading.current_thread() is not threading.main_thread():
+        # AppKit status items belong to the main run loop.  The watch thread
+        # must hand the paint over instead of touching NSImage/NSStatusItem
+        # from a background thread.
+        try:
+            from PyObjCTools import AppHelper
+
+            AppHelper.callAfter(_apply_icon_paint, icon, image, title)
+        except Exception:
+            return False
+        return True
+    return _apply_icon_paint(icon, image, title)
+
+
+def _apply_icon_paint(icon: Any, image: Any, title: str) -> bool:
+    try:
         icon.icon = image
-        icon.title = f"stt-hub Worker: {state}"
+        icon.title = title
     except Exception:
         return False
     return True
+
+
+def _darwin_backend(icon: Any) -> bool:
+    """Whether pystray selected its AppKit backend for this icon.
+
+    Checking the MRO, rather than the concrete class, keeps the Windows
+    subclass working: ``_LoggedIcon`` lives in this module but derives from
+    ``pystray._darwin.Icon`` (or ``pystray._win32.Icon``) at runtime.
+    """
+    return any(
+        getattr(cls, "__module__", "") == "pystray._darwin"
+        for cls in type(icon).__mro__
+    )
+
+
+def _install_darwin_menu_refresh(
+    icon: Any,
+    last_state: list[str],
+    state_lock: Any,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Refresh the AppKit menu's status row in place, just before it opens.
+
+    pystray's Darwin backend evaluates menu callables once, when it builds the
+    ``NSMenu`` at startup, and the status item has no per-click notify hook
+    like Win32's ``WM_RBUTTONUP``.  The supported AppKit hook is the menu
+    delegate: ``menuNeedsUpdate:`` runs before the menu is displayed.  Updating
+    the first item's title (rather than rebuilding the NSMenu) keeps the row in
+    sync without replacing a menu AppKit is already opening.
+    """
+    try:
+        import Foundation  # type: ignore[import-not-found]
+    except Exception:
+        return False
+
+    def status_title() -> str:
+        with state_lock:
+            return f"Worker: {last_state[0]}"
+
+    try:
+        delegate_class = getattr(icon, "_stt_hub_menu_delegate_class", None)
+        if delegate_class is None:
+            # PyObjC registers a subclass under its Objective-C name; defining
+            # the same class again on every menu rebuild fails.  Build it once
+            # per icon and only create fresh instances afterwards.
+            class _MenuDelegate(Foundation.NSObject):  # type: ignore[misc, valid-type]
+                def menuNeedsUpdate_(self, menu: Any) -> None:  # noqa: N802 - ObjC selector
+                    try:
+                        item = menu.itemAtIndex_(0)
+                        if item is not None:
+                            item.setTitle_(status_title())
+                    except Exception:
+                        # A menu that is already being torn down must not kill
+                        # the UI process; the next open simply tries again.
+                        pass
+
+            delegate_class = _MenuDelegate
+            icon._stt_hub_menu_delegate_class = delegate_class
+
+        menu = icon._status_item.menu()
+        if menu is None:
+            return False
+        if getattr(icon, "_stt_hub_menu_delegate_menu", None) is menu:
+            return True
+        delegate = delegate_class.alloc().init()
+        # NSMenu.delegate is a weak reference: the icon owns the delegate.
+        menu.setDelegate_(delegate)
+        icon._stt_hub_menu_delegate = delegate
+        icon._stt_hub_menu_delegate_menu = menu
+        return True
+    except Exception:
+        if logger is not None:
+            logger.warning("could not install the macOS menu refresh delegate", exc_info=True)
+        return False
 
 
 def _mark_menu_dirty(icon: Any) -> None:
@@ -419,13 +512,8 @@ def run_gui(state_file: str) -> int:
         logger.info("tray UI stopped; the Agent keeps running")
 
 
-def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
-    _enable_windows_dpi_awareness()
-    try:
-        import pystray
-        from PIL import Image, ImageDraw
-    except ImportError as exc:  # pragma: no cover - depends on optional desktop extra
-        raise SystemExit("Tray UI requires the optional 'tray' dependencies (pystray, Pillow)") from exc
+def _logged_icon_class(pystray: Any, logger: logging.Logger) -> type:
+    """Build the backend-neutral Icon subclass used by the GUI."""
 
     class _LoggedIcon(pystray.Icon):  # type: ignore[misc, valid-type]
         """Surface shell refusals and keep a real icon ID.
@@ -447,6 +535,19 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
             if right_click:
                 _refresh_menu_before_open(self)
             return super()._on_notify(wparam, lparam)
+
+        def update_menu(self) -> None:
+            # pystray wraps every menu callback with update_menu(), and its
+            # macOS implementation replaces the whole NSMenu.  Re-attach the
+            # delegate to the fresh menu; otherwise the status row freezes at
+            # the state observed when the previous item was clicked.
+            # PyObjC may hand back the same proxy when AppKit reuses an
+            # address, so identity alone cannot prove the delegate survived.
+            self._stt_hub_menu_delegate_menu = None
+            super().update_menu()
+            after = getattr(self, "_stt_hub_after_menu_update", None)
+            if after is not None:
+                after()
 
         def _message(self, code: Any, flags: Any, **kwargs: Any) -> Any:
             try:
@@ -490,6 +591,18 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
                 )
             return result
 
+    return _LoggedIcon
+
+
+def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
+    _enable_windows_dpi_awareness()
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+    except ImportError as exc:  # pragma: no cover - depends on optional desktop extra
+        raise SystemExit("Tray UI requires the optional 'tray' dependencies (pystray, Pillow)") from exc
+
+    icon_class = _logged_icon_class(pystray, logger)
     image = _make_image(_STATE_COLORS["loading"])
     stop_watch = threading.Event()
     last_state = ["loading"]
@@ -535,6 +648,14 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
                 icon_to_watch, state_file, last_state[0], projector
             )
             _mark_menu_dirty(icon_to_watch)
+        if _darwin_backend(icon_to_watch):
+            def refresh_menu_delegate() -> None:
+                _install_darwin_menu_refresh(
+                    icon_to_watch, last_state, state_lock, logger
+                )
+
+            icon_to_watch._stt_hub_after_menu_update = refresh_menu_delegate
+            refresh_menu_delegate()
         logger.info(
             "tray icon registered with title %r (hIcon=%s, hWnd=%s)",
             getattr(icon_to_watch, "title", ""),
@@ -577,7 +698,7 @@ def _run_gui_locked(state_file: str, logger: logging.Logger) -> int:
     # The constructor title must already carry the assumed state: ``setup``
     # skips the first paint when the Agent really is ``loading``, and a
     # state-less tooltip would then disagree with the menu.
-    icon = _LoggedIcon(
+    icon = icon_class(
         "stt-hub-worker", image, f"stt-hub Worker: {last_state[0]}", menu
     )
     icon.run(setup=setup)
@@ -594,7 +715,19 @@ def main(argv: list[str] | None = None) -> int:
         return run_gui(args.endpoint)
     if not args.action:
         parser.error("action is required unless --gui is supplied")
-    response = _request(args.endpoint, args.action)
+    try:
+        response = _request(args.endpoint, args.action)
+    except Exception as exc:
+        # A just-installed Worker has no state file until the model finishes
+        # loading.  Print a machine-readable answer instead of a traceback.
+        response = {
+            "ok": False,
+            "action": args.action,
+            "error": {
+                "code": type(exc).__name__,
+                "message": f"Worker control endpoint unavailable: {exc}",
+            },
+        }
     print(json.dumps(response, sort_keys=True))
     return 0 if response.get("ok") else 1
 

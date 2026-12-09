@@ -319,6 +319,39 @@ Mac 依赖 `deploy/worker/requirements-whisperx-macos-arm64.txt` 的 pin 组合�
 ASR 在 macOS 走 CPU（ctranslate2 没有 MPS/Core ML 后端），不是 GPU/ANE 加速；
 MLX backend 是单独调查，不在本手册的已验收范围。
 
+### 安装为 LaunchAgent（推荐）
+
+`deploy/macos/install.sh` 把上面的配置写进 `worker.env`（mode 600），并安装两个
+用户级 LaunchAgent：Worker 登录自启、崩溃后重启；Tray 登录自启，但 “Quit UI”
+后不会自己回来。plist 只带 `STT_HUB_ENV_FILE` 路径，不放 token。
+
+```bash
+cd /path/to/stt-hub
+STT_HUB_WORKER_TOKEN="$(rbw get <entry>)" \
+  ./deploy/macos/install.sh \
+  --server-url http://<nas>:8188 \
+  --nats-url nats://<nas>:4222
+```
+
+已存在 `worker.env` 时脚本保留原配置，只重渲染 plist 并重启 agent。卸载：
+
+```bash
+./deploy/macos/uninstall.sh          # 删 agent、托盘 app、token 与 state，保留 venv/logs
+./deploy/macos/uninstall.sh --purge  # 再删安装目录；HF 模型缓存始终保留
+```
+
+控制语义与 Windows Tray 相同：
+
+```bash
+PY=~/stt-hub-mac-worker/venv/bin/python
+STATE=~/.local/state/stt-hub/mac-cpu.json
+$PY -m stt_hub.worker.tray "$STATE" status   # 或 pause / resume / stop
+```
+
+菜单栏图标颜色与右键菜单中的 “Worker: <state>” 由同一个状态投影驱动；
+`Quit UI` 只关 UI，Worker 继续接单。详细路径和排障见
+`deploy/macos/README.md`。
+
 提交到 CPU lane：
 
 ```bash

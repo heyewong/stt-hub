@@ -1,0 +1,4 @@
+#!/bin/sh
+# Reopen the menu-bar UI after "Quit UI".  The Worker LaunchAgent is separate:
+# closing this process never stops the Worker.
+exec "__PYTHON__" -m stt_hub.worker.tray "__STATE_FILE__" --gui

@@ -786,3 +786,110 @@ def test_dpi_awareness_never_raises_when_every_api_fails(
     monkeypatch.setattr(tray.os, "name", "nt")
 
     tray._enable_windows_dpi_awareness()
+
+
+def test_darwin_backend_is_detected_through_the_mro() -> None:
+    """The Windows subclass lives here; only its AppKit base marks the platform."""
+
+    class _DarwinIcon:
+        pass
+
+    _DarwinIcon.__module__ = "pystray._darwin"
+
+    class _Logged(_DarwinIcon):
+        pass
+
+    class _Win32Icon:
+        pass
+
+    _Win32Icon.__module__ = "pystray._win32"
+
+    assert tray._darwin_backend(_Logged())
+    assert not tray._darwin_backend(_Win32Icon())
+
+
+def test_the_darwin_menu_delegate_updates_the_status_row_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AppKit evaluates menu text once; the delegate must refresh row zero."""
+
+    class _NSObject:
+        @classmethod
+        def alloc(cls) -> "_NSObject":
+            return cls()
+
+        def init(self) -> "_NSObject":
+            return self
+
+    foundation = ModuleType("Foundation")
+    foundation.NSObject = _NSObject  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+
+    class _Item:
+        def __init__(self) -> None:
+            self.title: str | None = None
+
+        def setTitle_(self, title: str) -> None:
+            self.title = title
+
+    class _Menu:
+        def __init__(self) -> None:
+            self.item = _Item()
+            self.delegate: Any = None
+
+        def itemAtIndex_(self, index: int) -> _Item | None:
+            return self.item if index == 0 else None
+
+        def setDelegate_(self, delegate: Any) -> None:
+            self.delegate = delegate
+
+    class _StatusItem:
+        def __init__(self) -> None:
+            self._menu = _Menu()
+
+        def menu(self) -> _Menu:
+            return self._menu
+
+    class _Icon:
+        def __init__(self) -> None:
+            self._status_item = _StatusItem()
+
+    icon = _Icon()
+    last_state = ["loading"]
+    lock = threading.RLock()
+    assert tray._install_darwin_menu_refresh(icon, last_state, lock)
+
+    last_state[0] = "working"
+    icon._status_item._menu.delegate.menuNeedsUpdate_(icon._status_item._menu)
+    assert icon._status_item._menu.item.title == "Worker: working"
+
+    # Installing twice must not replace (or leak) the delegate.
+    delegate = icon._status_item._menu.delegate
+    assert tray._install_darwin_menu_refresh(icon, last_state, lock)
+    assert icon._status_item._menu.delegate is delegate
+
+    # pystray replaces the NSMenu after every menu action; the delegate must
+    # follow it to the new menu instead of staying on the detached one.
+    replacement = _Menu()
+    icon._status_item._menu = replacement
+    assert tray._install_darwin_menu_refresh(icon, last_state, lock)
+    assert replacement.delegate is not None
+    assert replacement.delegate is not delegate
+
+
+def test_the_darwin_menu_delegate_fails_soft_without_pyobjc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "Foundation", None)
+    assert not tray._install_darwin_menu_refresh(object(), ["idle"], threading.RLock())
+
+
+def test_status_before_the_worker_publishes_state_is_a_json_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fresh install must not answer `status` with a traceback."""
+    code = tray.main([str(tmp_path / "mac-cpu.json"), "status"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "FileNotFoundError"
