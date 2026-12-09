@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="stt-hub：把现有 NAS 和电脑变成团队共享的语音转写基础设施">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="300" rx="18" fill="url(#bg)"/>
+  <g opacity="0.16" stroke="#94a3b8" stroke-width="1">
+    <path d="M0 60H1200M0 120H1200M0 180H1200M0 240H1200"/>
+    <path d="M60 0V300M180 0V300M300 0V300M420 0V300M540 0V300M660 0V300M780 0V300M900 0V300M1020 0V300"/>
+  </g>
+  <rect x="64" y="66" width="72" height="6" rx="3" fill="url(#accent)"/>
+
+  <text x="64" y="126" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="58" font-weight="750" letter-spacing="-1.5">stt-hub</text>
+  <text x="64" y="164" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', Microsoft YaHei, sans-serif" font-size="26" font-weight="650">把现有 NAS 和电脑</text>
+  <text x="64" y="196" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', Microsoft YaHei, sans-serif" font-size="26" font-weight="650">变成团队共享的语音转写基础设施。</text>
+  <text x="64" y="230" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', Microsoft YaHei, sans-serif" font-size="14">控制面常驻 NAS · 主力机按需接单 · 任务不丢 · 自动区分说话人</text>
+  <text x="64" y="260" fill="#64748b" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', Microsoft YaHei, sans-serif" font-size="12">Rust · SQLite WAL · NATS JetStream · WhisperX + pyannote</text>
+
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC', Microsoft YaHei, sans-serif">
+    <rect x="700" y="26" width="450" height="64" rx="12" fill="#0f172a" stroke="#334155"/>
+    <text x="722" y="54" fill="#e2e8f0" font-size="20" font-weight="650">NAS · Rust 控制面</text>
+    <text x="722" y="76" fill="#94a3b8" font-size="13">轻量常驻 · 任务持久化 · 单写入者</text>
+
+    <rect x="700" y="116" width="450" height="58" rx="12" fill="#0f172a" stroke="#334155"/>
+    <text x="722" y="143" fill="#e2e8f0" font-size="20" font-weight="650">NATS JetStream</text>
+    <text x="722" y="164" fill="#94a3b8" font-size="13">持久任务队列 · ACK · 重投</text>
+
+    <rect x="700" y="208" width="215" height="62" rx="12" fill="#0f172a" stroke="#334155"/>
+    <text x="720" y="235" fill="#e2e8f0" font-size="18" font-weight="650">GPU 节点</text>
+    <text x="720" y="256" fill="#94a3b8" font-size="12">NVIDIA GPU · WhisperX</text>
+
+    <rect x="935" y="208" width="215" height="62" rx="12" fill="#0f172a" stroke="#334155"/>
+    <text x="955" y="235" fill="#e2e8f0" font-size="18" font-weight="650">CPU 节点</text>
+    <text x="955" y="256" fill="#94a3b8" font-size="12">Apple Silicon · WhisperX</text>
+
+    <path d="M925 90V116" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M925 174V190H807V208" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M1043 174V208" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+</svg>

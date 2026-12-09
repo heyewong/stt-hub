@@ -1,179 +1,172 @@
 # stt-hub
 
-**NAS 上几乎不占资源的语音转录控制面。** Rust Server 常驻 NAS（实测 idle 约
-5.3 MiB），GPU 工作站与 Mac 按能力 lane 各自执行；任务可跨重启恢复，多个产品
-共用同一条 durable 转录链路，并原生支持匿名说话人分离。
+> **Turn your existing NAS and computers into shared speech transcription infrastructure for your team.**
+>
+> *The control plane stays on the NAS (using almost no resources), while main machines and idle computers take jobs on demand; multiple tools, scripts, and team members share one stable transcription service with speaker identification.*
 
-它解决的不是“怎么在本地跑 Whisper”，而是“多个产品如何可靠地共用一组异构 Worker
-做转录，而消费者不需要理解 CUDA、队列与重试”。
+**English** | [简体中文](README.zh-CN.md)
 
-## 为什么需要它
+![status](https://img.shields.io/badge/status-internal%20alpha-f59e0b)
+![control plane](https://img.shields.io/badge/control%20plane-Rust-0f172a)
+![workers](https://img.shields.io/badge/workers-Windows%20%7C%20macOS-2d3339)
+![license](https://img.shields.io/badge/license-GPL--3.0--only-blue)
 
-单机推理服务器已经很多，真正缺的是它们不负责的那一层：
+![stt-hub — lightweight, recoverable shared speech transcription infrastructure for teams](assets/readme/hero-en.svg)
 
-- **任务不会因为 GPU 关机而消失。** Worker 离线时照常接收，恢复后继续执行；
-  Server/Worker 重启不丢 canonical Job、幂等记录或已接受结果。
-- **真幂等。** 同一 client 与 Idempotency-Key 对应同一个 Job；重试、并发和重启
-  不会产生第二份结果。
-- **多个消费者共用一条链路。** PlugScribe、Barn bridge、CLI 与未来产品只配置
-  endpoint 与 API key，不需要各自理解 CUDA、WhisperX、ffmpeg、队列与重试。
-- **控制面很轻。** Rust Server 镜像实测 idle 约 5.3 MiB，二进制约 4.8 MB，
-  不携带 Python 运行时；积压与上传流式落盘，不在内存里堆任务。
-- **说话人分离是执行侧能力。** 4070 上真实跑过 WhisperX + pyannote：76 个 segment
-  全部带 speaker label，2 个说话人、15 次切换。speaker 是匿名标签，不是真实身份。
-- **GPU 显存可以按需归还。** 可选的进程级空闲退出在无任务时真正释放 CUDA 上下文；
-  新任务到达时由轻量 gate 自动拉起 Worker，不需要用户手动开机或点“启动”。
-- **托盘是状态面板，不只是开关。** 图标颜色跟随 idle/working/loading/paused/asleep，
-  右键可暂停、恢复、排空退出；Quit UI 只关托盘，Worker 继续接单。
+> **Current status: Internal Alpha (early preview).** No one-click public installer has been released yet; the core scheduler and Workers on both platforms are running stably on a real NAS, an NVIDIA GPU (Windows), and Apple Silicon (macOS).
 
-一句话：**它把“转录”变成一个有状态、可恢复、可观察的服务，而不是一次 HTTP 调用。**
+---
 
-## 它不是什么
+## Why stt-hub?
 
-先把边界说清楚，避免把它和相邻方案混为一谈：
+Running Whisper on a single computer is easy, but when a small team or studio wants to connect speech transcription to its daily workflows, these problems usually come up:
 
-- **不是模型服务器。** 它不追求成为“语音界的 Ollama”；推理仍由 Worker 侧的成熟库执行。
-- **不是实时听写。** 当前是批量/异步 Job；实时流式不在 Alpha 范围。
-- **不是单机推理 API 的替代品。** 如果你只需要一台机器上的同步转录接口，speaches
-  这类项目更简单。stt-hub 的价值在“多消费者 + 离线恢复 + 可观察 + 说话人分离”。
-- **不是多租户 SaaS，也不是通用调度器。** 当前单 Server、两条能力 lane
-  （GPU/CPU），每个 lane 执行并发 1；不引入第二队列、Redis/Celery、阶段微服务。
-- **不是“多机显卡池”。** 第一档用独立 consumer/subject 做能力分流，不做共享池、
-  动态负载均衡、跨机接管或 GPU lease/fencing；这些必须另立 ADR 与真实验收。
+- **Compute machines are not dedicated servers**: A computer with a discrete GPU needs to edit video, retouch photos, do office work, or run other tasks during the day. A resident transcription service takes up VRAM and performance; when the machine sleeps or shuts down, the API returns errors.
+- **Every tool builds its own stack**: Internal scripts, recording tools, and content pipelines call different APIs, and each reimplements upload, queuing, retry, and subtitle export.
+- **Long audio and multi-person conversations are hard to handle**: After recording an interview, meeting, or two-person show, you not only need text, you also need to distinguish "who is speaking"; otherwise manual checking later is extremely time-consuming.
+- **Data should not go to the cloud**: Internal meetings, unreleased material, and customer recordings should stay on the local LAN and not depend on a per-minute third-party cloud API.
 
-## 架构
+**stt-hub's approach is simple**: Run an extremely lightweight Rust scheduling center on the NAS, and turn the team's existing Windows GPU machine or Mac into on-demand compute nodes (Workers). Every client application only needs to integrate with one standard HTTP API.
 
-```text
-客户端 / 网关 / 产品
-        │  Bearer + Idempotency-Key
-        ▼
-┌──────────────────────────────┐
-│ Server（NAS，常驻）           │
-│ 认证 / owner scope / 幂等     │
-│ SQLite WAL / outbox / 结果    │
-│ 只读面板 / 健康检查           │
-└──────────────┬───────────────┘
-               │ NATS JetStream（durable 投递、ACK、重投）
-               ▼
-        ┌─────────────────────┐        ┌─────────────────────┐
-        │ GPU lane（4070）     │        │ CPU lane（Mac）      │
-        │ consumer: stt-worker │        │ consumer: stt-worker-cpu │
-        │ subject: .command    │        │ subject: .cpu            │
-        │ WhisperX + pyannote  │        │ WhisperX CPU + pyannote  │
-        └─────────────────────┘        └─────────────────────┘
+---
+
+## Key highlights
+
+- **Minimal control-plane overhead**: The scheduling service is written in Rust and does not bundle a large Python runtime; it uses only a few MB of memory while resident on the NAS, and audio is streamed to disk, so it does not slow down the NAS's storage or other container services.
+- **Does not interfere with normal computer use**: Windows (desktop tray) and macOS (menu-bar app) both support **idle exit + on-demand wake-up**. GPU nodes fully release VRAM when idle, without affecting daily office work, editing, or entertainment; they start automatically when a new job enters the queue.
+- **Suited to small teams and multi-client sharing**: One unified interface serves multiple applications and automation workflows in the team; GPU and CPU nodes (such as an Apple Silicon Mac) take jobs by capability, making full use of existing devices.
+- **Native speaker diarization**: Output segments automatically carry anonymous speaker labels (such as `SPEAKER_00` / `SPEAKER_01`), ready for meeting notes, interview organization, and multi-person conversations.
+- **Durable jobs, no lost jobs after restart**: Before the audio upload returns `202`, it is already on disk; even if all compute nodes are offline, jobs wait safely in the queue and continue automatically when nodes recover. Idempotency keys (`Idempotency-Key`) mean client retries do not create duplicate jobs or duplicate results.
+- **Compatible with mainstream ecosystem standards**: It provides both an asynchronous job-queue API and a sync/async endpoint compatible with the OpenAI `/v1/audio/transcriptions` shape, so existing toolchains can integrate with almost no code changes.
+
+---
+
+## Comparison
+
+| Dimension | **stt-hub** | Single-machine local inference service | Commercial cloud transcription API |
+| :--- | :--- | :--- | :--- |
+| **Deployment** | Existing NAS + existing PC / Mac | Tied to one high-spec host | Vendor cloud service |
+| **Daily impact on the host** | Very low (idle exit and VRAM release supported) | Keeps VRAM/memory occupied | None |
+| **Offline resilience** | Jobs wait durably; processing resumes when a node comes online | Requests fail when the node sleeps or restarts | Depends on internet stability |
+| **Multi-client / team sharing** | Unified queue, unified auth, multiple export formats | No queue management; concurrency can overwhelm it | You must build your own management layer |
+| **Speaker distinction** | Native support, included directly in results | Depends on the project; configuration is cumbersome | Usually requires an add-on or higher price |
+| **Data privacy** | 100% stays on the local network | Stays on one machine | Audio must be uploaded to a third party |
+
+---
+
+## Scope and design trade-offs
+
+To keep the system simple and reliable, stt-hub deliberately focuses on **asynchronous/batch high-quality transcription** and does not aim to be an all-in-one heavy platform:
+
+- **Who it is for**: **Small teams, content studios, independent developers, and Homelab users** who want to build a shared transcription service with zero additional hardware cost.
+- **Who it is not for**:
+  - If you only need **real-time dictation/interpretation** (low-latency streaming input), the current version does not support real-time streaming protocols.
+  - If you only have **one machine for your own use**, and do not need queuing, offline recovery, or multi-client sharing, running a single-machine Whisper tool directly is simpler.
+  - **Not a multi-tenant cloud cluster**: It is positioned as a single control plane plus multiple capability nodes (GPU / CPU split) on a trusted LAN; it does not include complex multi-tenant billing or cross-machine VRAM pool scheduling.
+
+---
+
+## System architecture
+
+```mermaid
+flowchart LR
+  C["Team tools / CLI / automation workflows"] -->|"Bearer Token + Idempotency-Key"| S["stt-hub control plane (NAS)<br/>Rust · SQLite WAL"]
+  S -->|"durable job queue"| J[("NATS JetStream")]
+  J --> G["GPU compute node<br/>Windows / NVIDIA · WhisperX + pyannote"]
+  J --> P["CPU compute node<br/>macOS Apple Silicon · WhisperX"]
+  G -->|"submit results"| S
+  P -->|"submit results"| S
+
 ```
 
-关键事实：Server 是唯一 writer；Worker 不访问 SQLite、不直接改 canonical result；
-broker 不传音频、正文或私有路径。lane 是路由提示，不是能力声明；
-`required_capabilities` 仍决定 Worker 能否接单。执行语义是 at-least-once，
-不承诺 exactly-once GPU。
+* **Audio does not pass through the queue**: Audio files are streamed directly to control-plane storage; the message queue only carries lightweight job instructions, preserving LAN transfer efficiency and security.
+* **Reliable delivery, stated honestly**: It uses "at-least-once" delivery semantics; the server manages job state, idempotency records, and final results (JSON / TXT / SRT) in one place. Worker nodes do not hold the only copy of job state; currently each of the GPU and CPU lanes has one Worker, and jobs and results always remain authoritative in the control plane.
 
-## API 能力
+---
 
-| 入口 | 语义 | 说明 |
+## Example output
+
+After a job completes, you can directly get structured JSON with timestamps and speaker labels, or download `.txt` / `.srt` subtitle files:
+
+```json
+{
+  "id": "tr_01j...",
+  "status": "completed",
+  "result": {
+    "text": "Complete transcript text...",
+    "language": "zh",
+    "segments": [
+      { "start": 0.03, "end": 5.82, "speaker": "SPEAKER_00", "text": "Let's review this week's topic progress first." },
+      { "start": 6.93, "end": 11.98, "speaker": "SPEAKER_01", "text": "Sure, the first draft is ready; I'll send it to the group this afternoon." }
+    ]
+  }
+}
+
+```
+
+---
+
+## API overview
+
+| Endpoint path | Mode | Description |
 | --- | --- | --- |
-| `POST /v1/transcriptions` | 异步 | multipart 上传，返回 `202` + Job |
-| `POST /v1/transcriptions/from-url` | 异步 | 受控下载后落盘，不长期排队第三方临时 URL |
-| `POST /v1/transcriptions/from-object` | 异步 | Garage source |
-| `GET /v1/transcriptions/{id}` | 查询 | 状态、阶段、错误类别 |
-| `GET /v1/transcriptions/{id}/result` | 结果 | canonical JSON |
-| `GET /v1/transcriptions/{id}/artifact/{json,txt,srt}` | 制品 | 持久化结果 |
-| `POST /v1/transcriptions/{id}/cancel` | 取消 | queued 可靠阻止 begin；processing 为 best-effort |
-| `POST /v1/audio/transcriptions` | OpenAI-shaped | 默认 `202` Job；`STT_OPENAI_SYNC_MODE=sync` 时同步返回 transcript |
-| `POST /v1/speech_to_text` | MiniMax 风格**同步** | `verbose_json + sentence + stream=false` 受控 profile |
+| `POST /v1/transcriptions` | Async | Upload a local audio file to create a job (supports `lane=gpu` or `lane=cpu`) |
+| `POST /v1/transcriptions/from-url` | Async | Submit an audio URL; the server fetches it under control and enqueues it |
+| `GET /v1/transcriptions/{id}` | Query | Get the current job's queue state, processing progress, or error state |
+| `GET /v1/transcriptions/{id}/result` | Result | Get the complete JSON result with speaker segments |
+| `GET /v1/transcriptions/{id}/artifact/{json,txt,srt}` | Export | Download the persisted text or subtitle file directly |
+| `POST /v1/transcriptions/{id}/cancel` | Control | Cancel a queued or processing job |
+| `POST /v1/audio/transcriptions` | Compatible endpoint | Compatible with the OpenAI ecosystem format (async by default, or sync return mode) |
 
-异步创建入口支持可选的 `lane=gpu|cpu`（缺省 `gpu`）。这是本实现的加法扩展，
-不改变主流消费方不传该字段时的行为；`lane` 参与幂等指纹。
+---
 
-结果包含 `text/language/segments`，segment 带 `start/end/speaker`。当前 canonical result
-**没有 public words 数组**，因此不能对消费者声称 word timestamps；char 是稳定的
-`unsupported_option`。
+## Real-world integrations
 
-## 直接接入
+In the internal preview stage, stt-hub has been integrated as a unified speech foundation into multiple workflows:
 
-兼容消费方可以直连 stt-hub，不需要网关：
+* **Automatic recorder transcription workflow**: When a hardware voice recorder is connected to a computer, transcription is triggered automatically, quickly producing structured notes with segments.
+* **Audio/video archiving and analysis pipeline**: Batch-processes two-person conversations and podcast material, automatically producing transcripts with `SPEAKER_00` / `SPEAKER_01` labels for later storyboarding and content breakdown.
+* **Standard SDK and gateway compatibility**: Verified compatible with the official `openai` Python SDK (supporting `json`, `text`, `verbose_json`, and `srt` output formats) and passthrough through a local API aggregation gateway.
 
-1. 服务端设置 `STT_OPENAI_SYNC_MODE=sync`；
-2. base URL 指向 `http://<nas>:8080/v1`；
-3. 用 OpenAI 兼容客户端调用 `/v1/audio/transcriptions`。
+---
 
-已用官方 `openai==3.63.0` 验证 `json/text/verbose_json/srt` 与 400 错误形状，证据见
-[SDK 兼容记录](docs/evidence/program/20261205-openai-sdk-compat.md)。new-api 是远期
-分发通道，本地 Docker 已验证字段转发与正文/Content-Type 透传，见
-[new-api 记录](docs/evidence/program/20261205-new-api-gateway-compat.md)。
+## Quick start (preview)
 
-CLIProxyAPI 没有批量音频转录路由，只有 `/v1/audio/speech` 与 realtime sessions；
-按需插件卡保持 `deferred`，需求出现前不维护 fork。`/v1/models` 与 `diarized_json`
-尚未实现，按真实消费方需求再补。
+The project is currently in the public-repository preparation stage; the full deployment scripts are still being completed:
 
-## 实测与状态
-
-- 资源：Rust Server 镜像 idle 约 5.3 MiB；NATS 约 9 MiB；积压与上传流式落盘。
-  历史 Python Server 测量见 [NAS 部署 runbook](docs/program/runbook-nas-deploy.md)。
-- 推理：RTX 4070 上完成 WhisperX 真实样本、pin 校验与 pyannote diarization；
-  证据见 [B10 记录](docs/evidence/program/b10-2026-09-14.md)。
-- 模型资源：4070 上 large-v3 + 中文对齐 + pyannote 常驻约 5.1–5.2 GiB，
-  进程冷加载 p50 约 15.7 秒。进程内 `close()` 不回收显存，因此实现的是
-  “空闲退出进程 + gate 按需拉起”，默认关闭（`0`），证据见
-  [TTL 测量](docs/evidence/program/20261205-worker-ttl-coldstart.md)。
-  <dev-pc> 以 120 秒阈值实测：显存从 8147 MiB 降到 3047 MiB，休眠期间提交任务
-  24.9 秒 completed，投递 `delivery_count=1`。
-- 版本：`v0.1.0-alpha.1` 已冻结，J0–J11 完成其声明范围。2026-12-07 起 Rust
-  Server（`0.2.0`）转正，并已在 NAS 生产切流：三 token 契约 **195/195 PASS**，
-  真实 4070 Worker 已在新 Server 完成 `begin → source → complete → ACK`。
-  生产侧也已用真实 4070 与 Mac 验证同一秒并行接单：GPU 4 秒完成时 CPU 仍在
-  processing，CPU 随后返回 `SPEAKER_00/SPEAKER_01` 两个说话人；Mac 无 HF token
-  使用本地缓存完成 diarization。证据见
-  [Rust 转正与多 Worker 第一档](docs/program/20261207-rust-promotion-and-worker-lanes.md)。
-  独立隔离复审仍 pending，不写成 accepted。
-  Tray 的 IPC/CLI 已在真实 Windows 验证；Tray GUI 已在 2026-12-05 的隔离实机会话
-  通过（含高 DPI 菜单清晰度与 Pause/Resume/Stop/Quit UI 点击审计）。图标颜色按
-  idle=绿、working=蓝、loading=橙、paused=灰、asleep=浅灰、stop_requested=红；
-  Desktop 模式会同时创建 Startup 与桌面 `stt-hub Tray` 快捷方式，Quit UI 后可双击重开。
-- Windows 生命周期已收口：安装器默认离线使用本地模型缓存（`-AllowModelDownload`
-  显式切换下载），`-Force` 重装会停旧进程并清理旧形态快捷方式/服务，支持
-  Desktop↔Service 切换；卸载默认删除全部 stt-hub 快捷方式、凭据、运行时与 state，
-  保留 `data`/`logs`，`-Purge` 才删除安装目录，安装目录外的模型缓存始终保留。
-  默认缓存位于安装目录内，因此 `-Purge` 会一并删除默认模型缓存。
-
-## 快速开始
-
-当前面向内部 Homelab，**没有通用安装器**；不要把它当成一条已验证的跨平台安装命令。
-按目标环境选择：
-
-- NAS Server + NATS：[Rust 部署手册](docs/deploy-playbook.md)
-- 历史 J8/Python 现场记录：[旧 runbook](docs/program/runbook-nas-deploy.md)
-- Worker 环境与模型 pin：[WhisperX pin](docs/program/whisperx-pin.md)
-- Windows Worker 安装器草案：[deploy/windows/README.md](deploy/windows/README.md)
-  （隔离结构已验证，**真实干净机 gate 仍 pending**）
-- Windows 分发包构建：`python scripts/build_windows_bundle.py`，输出
-  `dist/stt-hub-worker-<version>.zip`（部署 bundle，不是离线 exe）
-- Windows 卸载：`.\uninstall.ps1`（默认保留数据与日志）；`-Purge` 彻底删除安装目录
-- 运维与回滚边界：[operations](docs/operations.md)
-
-最小请求：
+1. **Deploy the control plane (NAS)**: Start the `stt-hub` Server and NATS JetStream (see the [deployment playbook](docs/deploy-playbook.md)).
+2. **Connect compute nodes (PC / Mac)**:
+   - **Windows node**: See the [Windows Worker installation guide](deploy/windows/README.md) (supports pause/resume from the system tray and idle exit).
+   - **macOS node**: See the [macOS Worker deployment guide](deploy/macos/README.md) (supports menu-bar controls).
+3. **Submit your first transcription job with speaker diarization**:
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8080/v1/transcriptions \
+curl -sS -X POST http://<nas-ip>:8188/v1/transcriptions \
   -H 'Authorization: Bearer <client-token>' \
-  -H 'Idempotency-Key: recording-001' \
-  -F 'file=@sample.wav' \
+  -H 'Idempotency-Key: meeting-20261209-01' \
+  -F 'file=@interview.wav' \
   -F 'model=whisperx-large-v3' \
   -F 'diarize=true'
+
 ```
 
-## 文档
+*(Jobs are routed to the `gpu` node by default; to run on a CPU-only / Mac node, add `-F 'lane=cpu'`.)*
 
-- [权威开发入口](docs/program/README.md)
-- [ADR-0002：NAS + Server/Worker + JetStream](docs/decisions/0002-nas-jetstream-server-worker.md)
-- [ADR-0004：API-first 与 Worker Agent/Tray](docs/decisions/0004-api-first-product-and-worker-agent-ux.md)
-- [ADR-0005：编程语言与运行时选择](docs/decisions/0005-language-and-runtime-selection.md)
-- [ADR-0006：Worker 空闲退出与按需唤醒](docs/decisions/0006-worker-idle-exit-and-wake.md)
-- [ADR-0007：能力 lane 与多 Worker 第一档](docs/decisions/0007-worker-capability-lanes.md)
-- [Rust 转正与多 Worker 第一档](docs/program/20261207-rust-promotion-and-worker-lanes.md)
-- [PRD](docs/program/prd.md)、[冻结契约](docs/program/contracts.md)、[public API](docs/api.md)
-- [状态账本](docs/program/status.md)、[执行计划](docs/program/execution-plan.md)
-- [里程碑](docs/roadmap.md)、[运维边界](docs/operations.md)
-- [Agent 协作与发布治理](docs/agents/README.md)
+---
 
-许可证 [GPL-3.0-only](LICENSE)，第三方许可见 [licensing](docs/licensing.md)。
+## Roadmap
+
+* [x] Lightweight Rust control plane and SQLite WAL persistent storage
+* [x] Concurrent GPU (Windows) and CPU (macOS) dual-lane job intake
+* [x] Speaker diarization validated on real Chinese multi-person conversations
+* [x] Worker process-level idle exit and on-demand automatic wake-up (fully releases VRAM)
+* [x] OpenAI-compatible API and multi-format subtitle/text artifact export
+* [ ] Long-duration stress testing for high concurrency and idle wake-up stability
+* [ ] One-click Docker Compose control-plane deployment template
+* [ ] First public GitHub Release and prebuilt installers for both platforms
+
+---
+
+## License
+
+This project is open source under [GPL-3.0-only](LICENSE). The underlying inference engines and model weights follow their own original licenses; see [licensing.md](docs/licensing.md) for details.
