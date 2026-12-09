@@ -40,6 +40,21 @@ existing `worker.env` is preserved.
 Model caches under `~/.cache/huggingface` are never downloaded or deleted by
 the installer.
 
+### Isolated lifecycle test
+
+`--app-dir` keeps a test install from overwriting the production
+`~/Applications/stt-hub Tray.app`. The Worker/Tray labels and state files are
+already keyed by `--worker-id`, so a second id is fully isolated:
+
+```bash
+./deploy/macos/install.sh --install-dir /tmp/stt-mac-test \
+  --app-dir /tmp/stt-mac-test/Applications --worker-id mac-test \
+  --skip-runtime --server-url http://127.0.0.1:9 --nats-url nats://127.0.0.1:9 \
+  --token test
+./deploy/macos/uninstall.sh --install-dir /tmp/stt-mac-test \
+  --app-dir /tmp/stt-mac-test/Applications --worker-id mac-test
+```
+
 ## Run and control
 
 Both agents start at login. The Worker also restarts after a crash

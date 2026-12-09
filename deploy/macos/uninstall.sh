@@ -6,16 +6,18 @@
 set -euo pipefail
 
 INSTALL_DIR="${STT_HUB_MAC_INSTALL_DIR:-$HOME/stt-hub-mac-worker}"
+APP_DIR="${STT_HUB_MAC_APP_DIR:-$HOME/Applications}"
 WORKER_ID="${STT_HUB_MAC_WORKER_ID:-mac-cpu}"
 PURGE=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+        --app-dir) APP_DIR="$2"; shift 2 ;;
         --worker-id) WORKER_ID="$2"; shift 2 ;;
         --purge) PURGE=1; shift ;;
         -h|--help)
-            echo "Usage: $0 [--install-dir PATH] [--worker-id ID] [--purge]"
+            echo "Usage: $0 [--install-dir PATH] [--app-dir PATH] [--worker-id ID] [--purge]"
             exit 0
             ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -32,7 +34,7 @@ for label in "$WORKER_LABEL" "$TRAY_LABEL"; do
     echo "removed $label"
 done
 
-rm -rf "$HOME/Applications/stt-hub Tray.app"
+rm -rf "$APP_DIR/stt-hub Tray.app"
 
 # Stop a process started outside launchd, but only one from this install dir.
 pkill -f "$INSTALL_DIR/venv/bin/python -m stt_hub.worker" 2>/dev/null || true

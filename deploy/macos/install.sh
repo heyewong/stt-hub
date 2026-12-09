@@ -15,6 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 INSTALL_DIR="${STT_HUB_MAC_INSTALL_DIR:-$HOME/stt-hub-mac-worker}"
+APP_DIR="${STT_HUB_MAC_APP_DIR:-$HOME/Applications}"
 WORKER_ID="${STT_HUB_MAC_WORKER_ID:-mac-cpu}"
 CONSUMER="${STT_HUB_MAC_CONSUMER:-stt-worker-cpu}"
 SUBJECT="${STT_HUB_MAC_SUBJECT:-stt.tasks.cpu}"
@@ -32,6 +33,7 @@ usage() {
 Usage: $0 [options]
 
   --install-dir PATH   install directory (default: ~/stt-hub-mac-worker)
+  --app-dir PATH       where to put "stt-hub Tray.app" (default: ~/Applications)
   --worker-id ID       Worker identity/lane guard (default: mac-cpu)
   --server-url URL     Server base URL (required on first install)
   --nats-url URL       NATS URL (required on first install)
@@ -52,6 +54,7 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+        --app-dir) APP_DIR="$2"; shift 2 ;;
         --worker-id) WORKER_ID="$2"; shift 2 ;;
         --server-url) SERVER_URL="$2"; shift 2 ;;
         --nats-url) NATS_URL="$2"; shift 2 ;;
@@ -92,7 +95,7 @@ pip_install() {
 }
 
 mkdir -p "$INSTALL_DIR" "$LOG_DIR" "$INSTALL_DIR/tasks" \
-    "$HOME/Library/LaunchAgents" "$HOME/Applications"
+    "$HOME/Library/LaunchAgents" "$APP_DIR"
 
 if [[ ! -x "$PYTHON" && $SKIP_RUNTIME -eq 0 ]]; then
     echo "[1/4] creating Python environment in $INSTALL_DIR/venv"
@@ -203,7 +206,7 @@ if [[ $INSTALL_TRAY -eq 1 ]]; then
     launchctl bootstrap "gui/$UID_NOW" "$TRAY_PLIST"
     echo "  loaded $TRAY_LABEL"
 
-    APP="$HOME/Applications/stt-hub Tray.app"
+    APP="$APP_DIR/stt-hub Tray.app"
     mkdir -p "$APP/Contents/MacOS"
     cp "$SCRIPT_DIR/SttHubTray.app.template/Contents/Info.plist" \
         "$APP/Contents/Info.plist"
@@ -216,7 +219,7 @@ if [[ $INSTALL_TRAY -eq 1 ]]; then
 else
     launchctl bootout "gui/$UID_NOW/$TRAY_LABEL" 2>/dev/null || true
     rm -f "$HOME/Library/LaunchAgents/$TRAY_LABEL.plist"
-    rm -rf "$HOME/Applications/stt-hub Tray.app"
+    rm -rf "$APP_DIR/stt-hub Tray.app"
 fi
 
 cat <<EOF
