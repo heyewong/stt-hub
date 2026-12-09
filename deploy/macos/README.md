@@ -105,7 +105,7 @@ tail -20 ~/stt-hub-mac-worker/logs/worker.err.log
 
 Submit one CPU-lane job (`lane=cpu`, `diarize=true`) and confirm `completed`,
 `SPEAKER_00` labels and `delivery_count=1`. The 4070 GPU lane must stay on
-`stt.tasks.gpu`; both can be online at the same time.
+`stt.tasks.command`; both can be online at the same time.
 
 ## Uninstall
 
