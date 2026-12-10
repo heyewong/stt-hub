@@ -2,9 +2,9 @@
 
 - 日期：2026-12-05
 - 状态：Accepted（Desktop 已实现；gate 静默退出已修复；2026-12-10 10h soak
-  30/30 最终 completed，两次慢轮次定位为游戏占用 GPU 导致冷加载 9–19.5 分钟，
-  gate 均在 5–6 秒内拉起 Worker；观测口径已拆分 wake/load，待按新口径复跑；
-  Service gate 未接线）
+  30/30 completed、0 timeout、0 重投，wake p95 7.5s；两次慢轮次定位为游戏
+  占用 GPU 导致冷加载 9–19.5 分钟；观测口径已拆分 wake/load；Service gate
+  按本 ADR 保持未接线）
 - 依赖：ADR-0002 的单 Worker/JetStream 拓扑、ADR-0004 的 Agent 生命周期
 - 覆盖：GPU 显存回收方式、Worker 进程生命周期、唤醒责任边界
 
@@ -85,3 +85,10 @@
   发现 <dev-pc> 的 venv `python.exe` 是会再拉起 base 解释器的 trampoline，一个
   逻辑 Worker 会呈现父子两个进程；计数按根进程去重，避免把 1 个 Worker 误报
   成 2。
+- 2026-12-10 23:00：新口径 10h soak 收口。30/30 completed、0 timeout、0 丢单、
+  0 重复执行，wake p50 4.95s / p95 7.5s / max 9.5s，load p50 70.8s /
+  p95 77.3s / max 111.5s，前后 asleep 30/30。summary 的
+  `worker_processes_max=2` 是 soak 启动后脚本才更新造成的旧计数口径：该 run
+  13:00 启动，根进程去重 13:22 才落盘；3 次异常采样都在任务完成后的退出窗口。
+  23:50 用当前脚本单轮复现为 2 个进程 / 1 个根进程（venv launcher → base
+  Python），`ok=true`，不是双 Worker。10h 功能门禁成立。
