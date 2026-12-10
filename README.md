@@ -32,7 +32,7 @@ Running Whisper on a single computer is easy, but when a small team or studio wa
 
 ## Key highlights
 
-- **Minimal control-plane overhead**: The scheduling service is written in Rust and does not bundle a large Python runtime; it uses only a few MB of memory while resident on the NAS, and audio is streamed to disk, so it does not slow down the NAS's storage or other container services.
+- **Minimal control-plane overhead**: The scheduling service is written in Rust and does not bundle a large Python runtime; it uses only a few MB of memory while resident on the NAS, and audio is streamed to disk with a retention window, so the NAS neither slows down nor accumulates uploads without bound.
 - **Does not interfere with normal computer use**: Windows (desktop tray) and macOS (menu-bar app) both support **idle exit + on-demand wake-up**. GPU nodes fully release VRAM when idle, without affecting daily office work, editing, or entertainment; they start automatically when a new job enters the queue.
 - **Suited to small teams and multi-client sharing**: One unified interface serves multiple applications and automation workflows in the team; GPU and CPU nodes (such as an Apple Silicon Mac) take jobs by capability, making full use of existing devices.
 - **Native speaker diarization**: Output segments automatically carry anonymous speaker labels (such as `SPEAKER_00` / `SPEAKER_01`), ready for meeting notes, interview organization, and multi-person conversations.

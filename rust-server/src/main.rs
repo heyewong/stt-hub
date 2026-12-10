@@ -12,6 +12,7 @@ mod artifacts;
 mod dispatch;
 mod execution;
 mod internal;
+mod retention;
 mod s3;
 mod storage;
 
@@ -175,7 +176,8 @@ impl IntoResponse for ApiError {
 
 fn result_links(job: &Job) -> Value {
     let base = format!("/v1/transcriptions/{}", job.id);
-    if job.status == "completed" {
+    // 回收后仍能查到 Job，但内容确实不存在了：链接给 null，而不是给一个必然 404 的地址。
+    if job.status == "completed" && job.artifacts_cleaned_at.is_none() {
         json!({
             "json": format!("{}/result", base),
             // DEF-001 已修：txt/srt 与 Python 实现同步改为 /artifact/{fmt}。
@@ -289,6 +291,8 @@ struct Metrics {
     /// 派发侧计数，家族名与标签对齐 Python 的
     /// `stt_hub_dispatcher_events_total{event=...}`（闭集，基数由代码决定）。
     dispatcher: std::sync::Mutex<HashMap<String, u64>>,
+    /// retention 的最近一次运行与累计回收量。`0` 的语义仍是「从未运行」。
+    cleanup: std::sync::Mutex<CleanupSnapshot>,
 }
 
 /// 与 Python 版对齐的桶边界（秒）。
@@ -299,6 +303,17 @@ struct DurationSlot {
     buckets: [u64; DURATION_BUCKETS.len()],
     count: u64,
     total_micros: u64,
+}
+
+#[derive(Clone, Default)]
+struct CleanupSnapshot {
+    last_run_epoch: i64,
+    last_success_epoch: i64,
+    last_duration_seconds: f64,
+    inputs_deleted: u64,
+    results_deleted: u64,
+    bytes_reclaimed: u64,
+    errors: u64,
 }
 
 const DISPATCH_EVENTS: [&str; 15] = [
@@ -324,6 +339,26 @@ impl Metrics {
         let mut g = self.requests.lock().unwrap();
         *g.entry((method.to_string(), route.to_string(), status))
             .or_insert(0) += 1;
+    }
+
+    fn record_cleanup(&self, report: &retention::Report, started: i64, seconds: f64) {
+        let mut g = self.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+        g.last_run_epoch = started;
+        if report.errors == 0 {
+            g.last_success_epoch = started;
+        }
+        g.last_duration_seconds = seconds;
+        g.inputs_deleted += report.inputs_deleted;
+        g.results_deleted += report.results_deleted;
+        g.bytes_reclaimed += report.bytes_reclaimed();
+        g.errors += report.errors;
+    }
+
+    fn record_cleanup_failure(&self, started: i64, seconds: f64) {
+        let mut g = self.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+        g.last_run_epoch = started;
+        g.last_duration_seconds = seconds;
+        g.errors += 1;
     }
 
     fn render(&self, jobs: Vec<Job>, storage_root: &std::path::Path) -> String {
@@ -407,15 +442,57 @@ impl Metrics {
             .unwrap_or(0);
         out.push_str(&format!("stt_hub_storage_high_water_bytes {high_water}\n"));
 
-        // Rust 版没有清理任务，这三个 gauge 恒为 0；0 的语义是「从未运行」，
-        // 这是事实而不是占位——真做了清理任务再填真值。
-        for name in [
-            "stt_hub_cleanup_last_run_epoch",
-            "stt_hub_cleanup_last_success_epoch",
-            "stt_hub_cleanup_last_duration_seconds",
-        ] {
-            out.push_str(&format!("# TYPE {name} gauge\n{name} 0\n"));
-        }
+        let cleanup = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        out.push_str("# HELP stt_hub_cleanup_last_run_epoch Unix time of the last retention pass; 0 means never run.\n");
+        out.push_str("# TYPE stt_hub_cleanup_last_run_epoch gauge\n");
+        out.push_str(&format!(
+            "stt_hub_cleanup_last_run_epoch {}\n",
+            cleanup.last_run_epoch
+        ));
+        out.push_str("# HELP stt_hub_cleanup_last_success_epoch Unix time of the last retention pass without errors; 0 means none yet.\n");
+        out.push_str("# TYPE stt_hub_cleanup_last_success_epoch gauge\n");
+        out.push_str(&format!(
+            "stt_hub_cleanup_last_success_epoch {}\n",
+            cleanup.last_success_epoch
+        ));
+        out.push_str(
+            "# HELP stt_hub_cleanup_last_duration_seconds Duration of the last retention pass.\n",
+        );
+        out.push_str("# TYPE stt_hub_cleanup_last_duration_seconds gauge\n");
+        out.push_str(&format!(
+            "stt_hub_cleanup_last_duration_seconds {}\n",
+            cleanup.last_duration_seconds
+        ));
+        out.push_str(
+            "# HELP stt_hub_cleanup_inputs_deleted_total Source files removed by retention.\n",
+        );
+        out.push_str("# TYPE stt_hub_cleanup_inputs_deleted_total counter\n");
+        out.push_str(&format!(
+            "stt_hub_cleanup_inputs_deleted_total {}\n",
+            cleanup.inputs_deleted
+        ));
+        out.push_str("# HELP stt_hub_cleanup_results_deleted_total Result artifact directories removed by retention.\n");
+        out.push_str("# TYPE stt_hub_cleanup_results_deleted_total counter\n");
+        out.push_str(&format!(
+            "stt_hub_cleanup_results_deleted_total {}\n",
+            cleanup.results_deleted
+        ));
+        out.push_str("# HELP stt_hub_cleanup_bytes_reclaimed_total Bytes removed by retention.\n");
+        out.push_str("# TYPE stt_hub_cleanup_bytes_reclaimed_total counter\n");
+        out.push_str(&format!(
+            "stt_hub_cleanup_bytes_reclaimed_total {}\n",
+            cleanup.bytes_reclaimed
+        ));
+        out.push_str("# HELP stt_hub_cleanup_errors_total Retention errors.\n");
+        out.push_str("# TYPE stt_hub_cleanup_errors_total counter\n");
+        out.push_str(&format!(
+            "stt_hub_cleanup_errors_total {}\n",
+            cleanup.errors
+        ));
         out
     }
 
@@ -856,6 +933,9 @@ async fn wait_for_speech_result(
             .ok_or_else(ApiError::not_found)?;
         match job.status.as_str() {
             "completed" => {
+                if job.artifacts_cleaned_at.is_some() {
+                    return Err(ApiError::not_found());
+                }
                 let bytes = artifacts::read(&state.storage_root, job_id, "json")
                     .ok_or_else(|| ApiError::internal("result artifact is missing"))?;
                 let document: Value = serde_json::from_slice(&bytes)
@@ -1066,6 +1146,8 @@ fn new_job(
         max_speakers: opts.max_speakers,
         metadata,
         source_locator: None,
+        source_cleaned_at: None,
+        artifacts_cleaned_at: None,
         created_at: now.clone(),
         updated_at: now,
         started_at: None,
@@ -1632,6 +1714,9 @@ async fn get_result(
     if job.status != "completed" {
         return Err(ApiError::invalid_state("result not ready"));
     }
+    if job.artifacts_cleaned_at.is_some() {
+        return Err(ApiError::not_found());
+    }
     match artifacts::read(&state.storage_root, &id, "json") {
         Some(bytes) => Ok((
             [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -1659,6 +1744,9 @@ async fn get_artifact(
     }
     if job.status != "completed" {
         return Err(ApiError::invalid_state("artifact not ready"));
+    }
+    if job.artifacts_cleaned_at.is_some() {
+        return Err(ApiError::not_found());
     }
     let ctype = match name.as_str() {
         "json" => "application/json",
@@ -1831,6 +1919,45 @@ async fn main() {
             if tokio::signal::ctrl_c().await.is_ok() {
                 println!("收到 SIGINT，开始停机交接");
                 let _ = tx.send(true);
+            }
+        });
+    }
+
+    // 终态存储回收：重复执行的保留策略，不是一次性清理。
+    //
+    // 未配置 `STT_HUB_*_RETENTION_DAYS` 时保持关闭，避免本地契约套件或临时调试
+    // 因为默认值删掉 fixture；生产 compose 一直显式配置这两个值。
+    if let Some(cfg) = retention::RetentionConfig::from_env() {
+        println!(
+            "retention: enabled input={}d result={}d interval={}s",
+            cfg.input_days,
+            cfg.result_days,
+            cfg.interval.as_secs()
+        );
+        let store = state.store.clone();
+        let root = state.storage_root.clone();
+        let metrics = state.metrics.clone();
+        tokio::spawn(async move {
+            // 等服务和 dispatcher 先稳定下来；回收晚 30 秒不影响正确性。
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            loop {
+                let started_epoch = now_epoch();
+                let started = std::time::Instant::now();
+                let store = store.clone();
+                let root = root.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    retention::run_once(store.as_ref(), &root, cfg, now_epoch())
+                })
+                .await;
+                let seconds = started.elapsed().as_secs_f64();
+                match result {
+                    Ok(report) => metrics.record_cleanup(&report, started_epoch, seconds),
+                    Err(_) => {
+                        metrics.record_cleanup_failure(started_epoch, seconds);
+                        println!("retention: 回收任务异常退出");
+                    }
+                }
+                tokio::time::sleep(cfg.interval).await;
             }
         });
     }

@@ -32,6 +32,13 @@ pub struct Job {
     /// 源字节在 storage_root 下的相对路径（upload/url 才有）。公开视图不渲染它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_locator: Option<String>,
+    /// 源字节被 retention 回收的时间。回收后 locator 一并清空，避免留下
+    /// “指向一个已经删掉的文件”的假指针。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cleaned_at: Option<String>,
+    /// 结果制品被 retention 回收的时间。公开视图不渲染，但读取路由据此返回 404。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_cleaned_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub started_at: Option<String>,
@@ -90,6 +97,25 @@ pub trait JobStore: Send + Sync {
     /// 某任务的状态变更历史（新→旧），用于排障与证据。
     fn events(&self, _job_id: &str) -> Vec<JobEvent> {
         Vec::new()
+    }
+
+    /// 所有终态任务。retention 只处理终态，活动任务永远不在回收范围内。
+    fn terminal_jobs(&self) -> Vec<Job> {
+        let mut out = Vec::new();
+        for status in ["completed", "failed", "cancelled"] {
+            out.extend(self.list(None, Some(status), None, 100_000));
+        }
+        out
+    }
+
+    /// 记录源字节已回收并清空 locator。返回是否命中该任务。
+    fn mark_source_cleaned(&self, _id: &str, _at: &str) -> bool {
+        false
+    }
+
+    /// 记录结果制品已回收。返回是否命中该任务。
+    fn mark_artifacts_cleaned(&self, _id: &str, _at: &str) -> bool {
+        false
     }
 }
 
@@ -220,6 +246,25 @@ impl JobStore for MemoryStore {
         }
         recovered
     }
+
+    fn mark_source_cleaned(&self, id: &str, at: &str) -> bool {
+        let mut mem = self.lock();
+        let Some(job) = mem.jobs.iter_mut().find(|j| j.id == id) else {
+            return false;
+        };
+        job.source_locator = None;
+        job.source_cleaned_at = Some(at.to_string());
+        true
+    }
+
+    fn mark_artifacts_cleaned(&self, id: &str, at: &str) -> bool {
+        let mut mem = self.lock();
+        let Some(job) = mem.jobs.iter_mut().find(|j| j.id == id) else {
+            return false;
+        };
+        job.artifacts_cleaned_at = Some(at.to_string());
+        true
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -320,6 +365,22 @@ impl SqliteStore {
             "UPDATE jobs SET status = ?1, body = ?2 WHERE id = ?3",
             params![job.status, body, job.id],
         )
+    }
+
+    /// 只改 body、不动 status 列：retention 标记不是状态迁移，不能写 job_events，
+    /// 也不能顺手改 updated_at（failed 任务用 updated_at 兜底计算年龄）。
+    fn update_body(&self, id: &str, patch: impl FnOnce(&mut Job)) -> bool {
+        let mut conn = self.lock();
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(_) => return false,
+        };
+        let Some(mut job) = Self::read_body(&tx, id) else {
+            return false;
+        };
+        patch(&mut job);
+        let ok = Self::write_body(&tx, &job).is_ok();
+        ok && tx.commit().is_ok()
     }
 }
 
@@ -521,6 +582,19 @@ impl JobStore for SqliteStore {
         rows.filter_map(|r| r.ok()).collect()
     }
 
+    fn mark_source_cleaned(&self, id: &str, at: &str) -> bool {
+        self.update_body(id, |job| {
+            job.source_locator = None;
+            job.source_cleaned_at = Some(at.to_string());
+        })
+    }
+
+    fn mark_artifacts_cleaned(&self, id: &str, at: &str) -> bool {
+        self.update_body(id, |job| {
+            job.artifacts_cleaned_at = Some(at.to_string());
+        })
+    }
+
     fn claim_orphans(&self, owner: &str) -> usize {
         // owner 存了两处：列（供过滤）和 body（结构体的权威来源）。
         // 只改列会得到「列表里有、按 id 读却是 404」——一半生效比不生效更难查。
@@ -617,6 +691,54 @@ mod tests {
         let listed = store.list(Some("client-a"), None, None, 10);
         assert_eq!(listed.len(), 1, "列表与按 id 读必须看到同一个归属");
         assert_eq!(store.list(Some("client-b"), None, None, 10).len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_markers_roundtrip_on_sqlite_without_touching_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "stt-clean-{}-{}",
+            std::process::id(),
+            crate::hex32()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(dir.join("jobs.db").to_str().unwrap()).unwrap();
+        let at = "2026-12-10T00:00:00Z";
+        let job = Job {
+            id: "tr_00000000000000000000000000000009".to_string(),
+            owner: "client-a".to_string(),
+            status: "completed".to_string(),
+            source_type: "upload".to_string(),
+            filename: "a.wav".to_string(),
+            size_bytes: 1,
+            sha256: "x".to_string(),
+            model: None,
+            language: None,
+            diarize: false,
+            min_speakers: None,
+            max_speakers: None,
+            metadata: serde_json::json!({}),
+            source_locator: Some("sources/tr_00000000000000000000000000000009.bin".to_string()),
+            source_cleaned_at: None,
+            artifacts_cleaned_at: None,
+            created_at: at.to_string(),
+            updated_at: at.to_string(),
+            started_at: None,
+            completed_at: Some(at.to_string()),
+            cancelled_at: None,
+        };
+        store.insert(&job).unwrap();
+
+        assert!(store.mark_source_cleaned(&job.id, at));
+        assert!(store.mark_artifacts_cleaned(&job.id, at));
+        let got = store.get(&job.id).unwrap();
+        assert_eq!(got.status, "completed");
+        assert!(got.source_locator.is_none());
+        assert_eq!(got.source_cleaned_at.as_deref(), Some(at));
+        assert_eq!(got.artifacts_cleaned_at.as_deref(), Some(at));
+        assert_eq!(got.updated_at, at, "清理标记不能改 updated_at");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
