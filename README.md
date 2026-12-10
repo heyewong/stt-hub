@@ -32,7 +32,7 @@ Running Whisper on a single computer is easy, but when a small team or studio wa
 
 ## Key highlights
 
-- **Minimal control-plane overhead**: The scheduling service is written in Rust and does not bundle a large Python runtime; it uses only a few MB of memory while resident on the NAS, and audio is streamed to disk with a retention window, so the NAS neither slows down nor accumulates uploads without bound.
+- **Minimal control-plane overhead**: The scheduling service is written in Rust and does not bundle a large Python runtime; it uses only a few MB of memory while resident on the NAS. Audio and results are kept under independent retention windows (7 and 30 days by default) and then reclaimed, so the NAS neither slows down nor accumulates files without bound.
 - **Does not interfere with normal computer use**: Windows (desktop tray) and macOS (menu-bar app) both support **idle exit + on-demand wake-up**. GPU nodes fully release VRAM when idle, without affecting daily office work, editing, or entertainment; they start automatically when a new job enters the queue.
 - **Suited to small teams and multi-client sharing**: One unified interface serves multiple applications and automation workflows in the team; GPU and CPU nodes (such as an Apple Silicon Mac) take jobs by capability, making full use of existing devices.
 - **Native speaker diarization**: Output segments automatically carry anonymous speaker labels (such as `SPEAKER_00` / `SPEAKER_01`), ready for meeting notes, interview organization, and multi-person conversations.
@@ -63,6 +63,7 @@ To keep the system simple and reliable, stt-hub deliberately focuses on **asynch
   - If you only need **real-time dictation/interpretation** (low-latency streaming input), the current version does not support real-time streaming protocols.
   - If you only have **one machine for your own use**, and do not need queuing, offline recovery, or multi-client sharing, running a single-machine Whisper tool directly is simpler.
   - **Not a multi-tenant cloud cluster**: It is positioned as a single control plane plus multiple capability nodes (GPU / CPU split) on a trusted LAN; it does not include complex multi-tenant billing or cross-machine VRAM pool scheduling.
+  - **Not a long-term archive**: Results remain readable for the configured retention window (30 days by default), then the content is reclaimed while the Job row stays queryable. If you need durable media/transcript assets, versioning, or backup, persist the result in your own asset library (for example media-archive or social-archive) before it expires.
 
 ---
 
@@ -80,7 +81,7 @@ flowchart LR
 ```
 
 * **Audio does not pass through the queue**: Audio files are streamed directly to control-plane storage; the message queue only carries lightweight job instructions, preserving LAN transfer efficiency and security.
-* **Reliable delivery, stated honestly**: It uses "at-least-once" delivery semantics; the server manages job state, idempotency records, and final results (JSON / TXT / SRT) in one place. Worker nodes do not hold the only copy of job state; currently each of the GPU and CPU lanes has one Worker, and jobs and results always remain authoritative in the control plane.
+* **Reliable delivery, stated honestly**: It uses "at-least-once" delivery semantics; the server manages job state, idempotency records, and final results (JSON / TXT / SRT) in one place. Worker nodes do not hold the only copy of job state; currently each of the GPU and CPU lanes has one Worker. Results are authoritative in the control plane during their retention window; callers should persist them before expiry if they need long-term storage.
 
 ---
 

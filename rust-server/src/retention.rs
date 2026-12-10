@@ -33,8 +33,9 @@ pub struct RetentionConfig {
     pub input_days: u64,
     pub result_days: u64,
     pub interval: Duration,
-    /// 结果归档到对象存储并完成 backfill 之前，本地结果仍是唯一权威。
-    /// 这个开关为 false 时，result retention 只统计、不删除。
+    /// 只有显式配置对应保留天数时才回收该类别。这样“只配 input”不会
+    /// 意外删掉结果，测试或临时实例也不会因为缺省值扩大删除范围。
+    pub delete_inputs: bool,
     pub delete_results: bool,
 }
 
@@ -57,7 +58,8 @@ impl RetentionConfig {
             input_days: sane_days(input, 7),
             result_days: sane_days(result, 30),
             interval: Duration::from_secs(interval_seconds),
-            delete_results: env_flag("STT_HUB_RESULT_ARCHIVE_ENABLED"),
+            delete_inputs: input.is_some(),
+            delete_results: result.is_some(),
         })
     }
 }
@@ -79,12 +81,6 @@ fn env_u64(name: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
-        .unwrap_or(false)
-}
-
 #[derive(Default, Debug)]
 pub struct Report {
     pub inputs_deleted: u64,
@@ -94,8 +90,9 @@ pub struct Report {
     pub skipped_active: u64,
     pub skipped_fresh: u64,
     pub skipped_unknown_time: u64,
-    /// 结果归档尚未接管，本地结果仍权威；本轮的 result 回收被跳过。
-    pub skipped_results_authoritative: u64,
+    /// 未配置 input/result 保留窗，本轮的对应回收被跳过。
+    pub skipped_inputs_disabled: u64,
+    pub skipped_results_disabled: u64,
     pub errors: u64,
 }
 
@@ -246,7 +243,9 @@ pub fn run_once(store: &dyn JobStore, root: &Path, cfg: RetentionConfig, now: i6
         };
         let age_days = (now - epoch).max(0) as f64 / 86_400.0;
 
-        if age_days >= cfg.input_days as f64 {
+        if !cfg.delete_inputs {
+            report.skipped_inputs_disabled += 1;
+        } else if age_days >= cfg.input_days as f64 {
             let mut candidates: HashSet<PathBuf> = HashSet::new();
             candidates.insert(root.join("sources").join(format!("{}.bin", job.id)));
             if let Some(locator) = job.source_locator.as_deref() {
@@ -276,7 +275,7 @@ pub fn run_once(store: &dyn JobStore, root: &Path, cfg: RetentionConfig, now: i6
         }
 
         if !cfg.delete_results {
-            report.skipped_results_authoritative += 1;
+            report.skipped_results_disabled += 1;
         } else if age_days >= cfg.result_days as f64 {
             let dir = root.join("results").join(&job.id);
             if dir.is_dir() {
@@ -298,7 +297,7 @@ pub fn run_once(store: &dyn JobStore, root: &Path, cfg: RetentionConfig, now: i6
     }
 
     println!(
-        "retention: inputs={} ({} B) results={} ({} B) active={} fresh={} unknown_time={} results_authoritative={} errors={}",
+        "retention: inputs={} ({} B) results={} ({} B) active={} fresh={} unknown_time={} inputs_disabled={} results_disabled={} errors={}",
         report.inputs_deleted,
         report.input_bytes,
         report.results_deleted,
@@ -306,7 +305,8 @@ pub fn run_once(store: &dyn JobStore, root: &Path, cfg: RetentionConfig, now: i6
         report.skipped_active,
         report.skipped_fresh,
         report.skipped_unknown_time,
-        report.skipped_results_authoritative,
+        report.skipped_inputs_disabled,
+        report.skipped_results_disabled,
         report.errors
     );
     report
@@ -414,6 +414,7 @@ mod tests {
                 input_days: 7,
                 result_days: 30,
                 interval: Duration::from_secs(900),
+                delete_inputs: true,
                 delete_results: true,
             },
             parse_iso_utc("2026-12-10T00:00:00Z").unwrap(),
@@ -438,8 +439,8 @@ mod tests {
     }
 
     #[test]
-    fn keeps_authoritative_results_until_archival_is_enabled() {
-        let root = temp_root("authoritative");
+    fn keeps_results_when_result_retention_is_not_configured() {
+        let root = temp_root("results-disabled");
         std::fs::create_dir_all(root.join("sources")).unwrap();
         let old = "2026-01-01T00:00:00Z";
         let job = job("tr_00000000000000000000000000000003", "completed", old);
@@ -461,6 +462,7 @@ mod tests {
                 input_days: 7,
                 result_days: 30,
                 interval: Duration::from_secs(900),
+                delete_inputs: true,
                 delete_results: false,
             },
             parse_iso_utc("2026-12-10T00:00:00Z").unwrap(),
@@ -468,8 +470,46 @@ mod tests {
 
         assert_eq!(report.inputs_deleted, 1, "source 仍按 input 窗口回收");
         assert_eq!(report.results_deleted, 0);
-        assert_eq!(report.skipped_results_authoritative, 1);
-        assert!(dir.join("result.json").exists(), "归档接管前结果不能被删");
+        assert_eq!(report.skipped_results_disabled, 1);
+        assert!(
+            dir.join("result.json").exists(),
+            "只配置 input 保留窗时结果不能被删"
+        );
         assert!(store.get(&job.id).unwrap().artifacts_cleaned_at.is_none());
+    }
+
+    #[test]
+    fn result_only_config_does_not_delete_sources() {
+        let root = temp_root("inputs-disabled");
+        std::fs::create_dir_all(root.join("sources")).unwrap();
+        let old = "2026-01-01T00:00:00Z";
+        let job = job("tr_00000000000000000000000000000004", "completed", old);
+        let store = Arc::new(MemoryStore::new());
+        let source = root.join("sources").join(format!("{}.bin", job.id));
+        std::fs::write(&source, b"abcd").unwrap();
+        let dir = root.join("results").join(&job.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("result.json"), b"{}").unwrap();
+        store.insert(&job).unwrap();
+
+        let report = run_once(
+            store.as_ref(),
+            &root,
+            RetentionConfig {
+                input_days: 7,
+                result_days: 30,
+                interval: Duration::from_secs(900),
+                delete_inputs: false,
+                delete_results: true,
+            },
+            parse_iso_utc("2026-12-10T00:00:00Z").unwrap(),
+        );
+
+        assert_eq!(report.inputs_deleted, 0);
+        assert_eq!(report.results_deleted, 1);
+        assert_eq!(report.skipped_inputs_disabled, 1);
+        assert!(source.exists(), "只配置 result 保留窗时 source 不能被删");
+        assert!(store.get(&job.id).unwrap().source_locator.is_some());
+        assert!(store.get(&job.id).unwrap().artifacts_cleaned_at.is_some());
     }
 }

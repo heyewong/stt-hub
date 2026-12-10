@@ -77,21 +77,22 @@ STT_RUST_SPEECH_SYNC_WAIT_SECONDS=30                # /v1/speech_to_text 有界�
 STT_HUB_INPUT_RETENTION_DAYS=7                      # 终态源音频保留窗
 STT_HUB_RESULT_RETENTION_DAYS=30                    # 终态结果制品保留窗
 STT_HUB_CLEANUP_INTERVAL_SECONDS=900                # 回收任务间隔
-# STT_HUB_RESULT_ARCHIVE_ENABLED=1                  # 仅当结果已归档到 Garage 后开启
 STT_RUST_ADMIN=1                                    # 仅测试用
 STT_RUST_SIMULATED_WORKER=1                          # 仅测试用（无 GPU 时）
 ```
 
 保留策略只在显式配置 `STT_HUB_INPUT_RETENTION_DAYS` 或
 `STT_HUB_RESULT_RETENTION_DAYS` 时启用；两个都不配就不启动回收任务，避免本地
-契约套件或临时调试误删 fixture。生产 compose 两个都配。回收只处理
+契约套件或临时调试误删 fixture。只配置其中一个时，只回收对应类别。生产 compose
+两个都配。回收只处理
 `completed` / `failed` / `cancelled`，DB 行保留；结果目录删除后
 `/result` 与 `/artifact/*` 返回 404。`/metrics` 里的
 `stt_hub_cleanup_*` 是真实计数，不再恒为 0。
 
-**结果在归档到 Garage 之前仍是唯一权威副本**，所以 `result retention` 默认
-只统计、不删除；只有 `STT_HUB_RESULT_ARCHIVE_ENABLED=1`（WI-146 完成对象写入
-与历史 backfill 后）才允许清理本地结果目录。input retention 不受此开关影响。
+结果在保留窗内是唯一权威副本；调用方必须在窗口内取走并自行长期保存。STT-Hub
+不是归档系统，结果不会写入 Garage/S3。`result retention` 到期后只删本地结果，
+Job 行与状态仍可查询；input retention 与 result retention 各自独立生效。
+旧的 `STT_HUB_RESULT_ARCHIVE_ENABLED` 已移除；即使环境里还留着，也不会再被读取。
 保留天数 `0` 或非法值回落到默认值（7/30），不会被解释成“立即全删”；
 上限 3650 天。间隔下限 60 秒。
 

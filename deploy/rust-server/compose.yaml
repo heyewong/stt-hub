@@ -39,7 +39,7 @@ services:
     stop_grace_period: 20s
 
   server:
-    image: ${STT_HUB_SERVER_IMAGE:-stt-hub-server:0.2.1}
+    image: ${STT_HUB_SERVER_IMAGE:-stt-hub-server:0.2.2}
     container_name: stt-hub-server
     restart: unless-stopped
     depends_on:
