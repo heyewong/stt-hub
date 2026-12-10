@@ -26,6 +26,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+#: The gate polls every few seconds; a Worker heartbeat should appear well
+#: inside this window. Model loading is intentionally excluded from this
+#: number because a contended GPU can legitimately take many minutes.
+WAKE_FAILURE_SECONDS = 60.0
+
 
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -113,10 +118,22 @@ def _gpu_used_mib() -> int | None:
 
 
 def _worker_process_count() -> int | None:
+    # The launcher starts `stt_hub.worker.boot`, not `stt_hub.worker.run`.
+    # Matching only `run` made every idle-exit cycle report 0 processes even
+    # while a Worker was visibly loading, which hid the real wake timing.
+    # On <dev-pc> the venv `python.exe` is a trampoline that spawns the base
+    # interpreter with the same arguments, so one logical Worker appears as a
+    # parent/child pair. Counting raw processes reports 2 and can trip the
+    # "at most one Worker" gate. Count roots instead: matched processes whose
+    # parent is not itself a matched process.
+    #
+    # ``-Filter "Name='python.exe'"`` silently matched nothing on the <dev-pc>
+    # host, so filter in PowerShell instead.
     command = (
-        "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-        "Where-Object { $_.CommandLine -match 'stt_hub\\.worker\\.run' } | "
-        "Measure-Object | Select-Object -ExpandProperty Count"
+        "Get-CimInstance Win32_Process | "
+        "Where-Object { $_.Name -like 'python*.exe' -and "
+        "$_.CommandLine -match 'stt_hub\\.worker\\.(boot|run)' } | "
+        'ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'
     )
     try:
         raw = subprocess.check_output(
@@ -126,11 +143,23 @@ def _worker_process_count() -> int | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    values = [line.strip() for line in raw.splitlines() if line.strip()]
-    return int(values[0]) if values else 0
+    pairs: list[tuple[int, int]] = []
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            pairs.append((int(fields[0]), int(fields[1])))
+    matched = {pid for pid, _ in pairs}
+    return sum(1 for _, parent in pairs if parent not in matched)
 
 
 def _heartbeat_age_seconds(path: Path) -> int | None:
+    document = _heartbeat_snapshot(path)
+    if document is None:
+        return None
+    return int(document["age_s"])
+
+
+def _heartbeat_snapshot(path: Path) -> dict[str, Any] | None:
     document = _read_json(path)
     if document is None:
         return None
@@ -138,7 +167,12 @@ def _heartbeat_age_seconds(path: Path) -> int | None:
         at = int(document["at"])
     except (KeyError, TypeError, ValueError):
         return None
-    return max(0, int(time.time()) - at)
+    return {
+        "pid": document.get("pid"),
+        "phase": document.get("phase"),
+        "at": at,
+        "age_s": max(0, int(time.time()) - at),
+    }
 
 
 def _state_snapshot(state_dir: Path, worker_id: str, heartbeat: Path) -> dict[str, Any]:
@@ -149,6 +183,7 @@ def _state_snapshot(state_dir: Path, worker_id: str, heartbeat: Path) -> dict[st
         "paused_marker": (state_dir / f"{worker_id}.paused").exists(),
         "gate": gate,
         "heartbeat_age_s": _heartbeat_age_seconds(heartbeat),
+        "heartbeat": _heartbeat_snapshot(heartbeat),
         "worker_processes": _worker_process_count(),
         "gpu_used_mib": _gpu_used_mib(),
     }
@@ -226,6 +261,8 @@ def _run_cycle(
     if args.diarize:
         fields["diarize"] = "true"
     body, content_type = _multipart(Path(args.audio), fields)
+    pre_heartbeat = (record["pre"].get("heartbeat") or {})
+    pre_heartbeat_at = int(pre_heartbeat.get("at") or 0)
     create_status, job = _call(
         args.server.rstrip("/") + "/v1/transcriptions",
         token,
@@ -248,11 +285,23 @@ def _run_cycle(
     transitions: list[dict[str, Any]] = []
     last_state: str | None = None
     terminal_state: str | None = None
+    wake_s: float | None = None
+    ready_s: float | None = None
     while time.monotonic() - started < args.timeout_seconds:
         status, current = _call(
             args.server.rstrip("/") + f"/v1/transcriptions/{job_id}",
             token,
         )
+        heartbeat_now = _heartbeat_snapshot(heartbeat)
+        if heartbeat_now is not None and int(heartbeat_now["at"]) > pre_heartbeat_at:
+            elapsed = round(time.monotonic() - started, 1)
+            if wake_s is None:
+                # The first heartbeat written after the task was created means
+                # the gate did its job. Model load is measured separately via
+                # `ready_s`, so a slow GPU cannot masquerade as a missed wake.
+                wake_s = elapsed
+            if ready_s is None and heartbeat_now.get("phase") in ("idle", "working"):
+                ready_s = elapsed
         state = current.get("status") or current.get("state")
         if isinstance(state, str) and state != last_state:
             transitions.append(
@@ -265,9 +314,21 @@ def _run_cycle(
             break
         time.sleep(2)
 
+    processing = next(
+        (item for item in transitions if item.get("state") == "processing"), None
+    )
+    if ready_s is None and processing is not None:
+        ready_s = float(processing["t_s"])
     record["elapsed_s"] = round(time.monotonic() - started, 1)
     record["transitions"] = transitions
     record["terminal_state"] = terminal_state
+    record["wake_s"] = wake_s
+    record["ready_s"] = ready_s
+    record["load_s"] = (
+        round(ready_s - wake_s, 1)
+        if wake_s is not None and ready_s is not None and ready_s >= wake_s
+        else None
+    )
     if terminal_state != "completed":
         record["ok"] = False
         record["error"] = "timeout" if terminal_state is None else terminal_state
@@ -307,6 +368,16 @@ def _summarize(records: list[dict[str, Any]], started_at: float) -> dict[str, An
     failed = [record for record in records if record.get("terminal_state") == "failed"]
     timeouts = [record for record in records if record.get("error") == "timeout"]
     latencies = [float(record["elapsed_s"]) for record in completed]
+    wake_values = [
+        float(record["wake_s"])
+        for record in completed
+        if isinstance(record.get("wake_s"), (int, float))
+    ]
+    load_values = [
+        float(record["load_s"])
+        for record in completed
+        if isinstance(record.get("load_s"), (int, float))
+    ]
     gpu_values = [
         int(record[key]["gpu_used_mib"])
         for record in records
@@ -356,6 +427,21 @@ def _summarize(records: list[dict[str, Any]], started_at: float) -> dict[str, An
         "latency_s_p50": statistics.median(latencies) if latencies else None,
         "latency_s_p95": _percentile(latencies, 0.95),
         "latency_s_max": max(latencies) if latencies else None,
+        "wake_s_p50": statistics.median(wake_values) if wake_values else None,
+        "wake_s_p95": _percentile(wake_values, 0.95),
+        "wake_s_max": max(wake_values) if wake_values else None,
+        "load_s_p50": statistics.median(load_values) if load_values else None,
+        "load_s_p95": _percentile(load_values, 0.95),
+        "load_s_max": max(load_values) if load_values else None,
+        "wake_failures": sum(
+            1
+            for record in completed
+            if not isinstance(record.get("wake_s"), (int, float))
+            or float(record["wake_s"]) > WAKE_FAILURE_SECONDS
+        ),
+        "slow_cycles": sum(
+            1 for record in completed if float(record["elapsed_s"]) > 300.0
+        ),
         "gpu_used_mib_min": min(gpu_values) if gpu_values else None,
         "gpu_used_mib_max": max(gpu_values) if gpu_values else None,
         "worker_processes_max": max(worker_counts) if worker_counts else None,
@@ -378,7 +464,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diarize", action="store_true")
     parser.add_argument("--duration-hours", type=float, default=24.0)
     parser.add_argument("--interval-seconds", type=float, default=600.0)
-    parser.add_argument("--timeout-seconds", type=float, default=300.0)
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=1800.0,
+        help="hard stall cap per job; model load under GPU contention is not a stall",
+    )
     parser.add_argument("--pre-wait-seconds", type=float, default=300.0)
     parser.add_argument("--post-wait-seconds", type=float, default=300.0)
     parser.add_argument("--min-cycles", type=int, default=20)
@@ -439,6 +530,7 @@ def main(argv: list[str] | None = None) -> int:
             and summary["failed"] == 0
             and summary["timeouts"] == 0
             and summary["create_failed"] == 0
+            and summary["wake_failures"] == 0
             and summary["worker_processes_max"] in (None, 0, 1)
         )
         summary_path = out_path.with_suffix(".summary.json")

@@ -30,7 +30,7 @@ from typing import Any, Mapping
 from stt_hub import secrets as secrets_module
 from stt_hub.server.jetstream import JetStreamConfig, NatsTaskTransport
 from stt_hub.worker.agent import default_state_dir
-from stt_hub.worker.single_instance import SingleInstanceLock
+from stt_hub.worker.single_instance import SingleInstanceLock, lock_is_held
 
 __all__ = ["GateConfig", "WakeGate", "main"]
 
@@ -76,6 +76,9 @@ STARTUP_PHASES = frozenset({"booting", "loading"})
 
 #: Do not repeatedly taskkill the same PID while Windows tears it down.
 WATCHDOG_RETRY_SECONDS = 30.0
+#: A failed kill is usually an access/stale-PID problem, not a transient blip.
+#: Retrying it every 30 seconds only floods the log; give the OS time to settle.
+WATCHDOG_FAILED_RETRY_SECONDS = 300.0
 
 
 def _text(env: Mapping[str, str], name: str, default: str | None = None) -> str | None:
@@ -180,6 +183,10 @@ class WakeGate:
         self._watchdog_attempt_pid: int | None = None
         self._watchdog_last_attempt_at = 0.0
         self._watchdog_kill_count = 0
+        self._watchdog_failed_pid: int | None = None
+        self._watchdog_retry_seconds = WATCHDOG_RETRY_SECONDS
+        self._state_since: float | None = None
+        self._last_state: str | None = None
         self._transport = NatsTaskTransport(
             JetStreamConfig(
                 url=config.nats_url,
@@ -193,10 +200,18 @@ class WakeGate:
         await self._transport.close()
 
     def _write_state(self, state: str, pending: int | None, **extra: Any) -> None:
+        now = time.time()
+        if state != self._last_state or self._state_since is None:
+            self._state_since = now
+            self._last_state = state
         document = {
             "state": state,
             "pending": pending,
-            "updated_at": round(time.time(), 3),
+            "updated_at": round(now, 3),
+            # `since` lets the Tray and soak distinguish "running for 2s" from
+            # "stuck in running for 20 minutes" without keeping a history.
+            "state_since": round(self._state_since, 3),
+            "gate_pid": os.getpid(),
             "watchdog_kills": self._watchdog_kill_count,
         }
         document.update(extra)
@@ -214,16 +229,13 @@ class WakeGate:
             logger.warning("gate.state_write_failed", extra={"error_class": type(exc).__name__})
 
     def _worker_alive(self) -> bool:
-        lock = SingleInstanceLock(self._config.lock_path)
-        try:
-            if lock.acquire():
-                lock.release()
-                return False
-        except OSError as exc:
+        held = lock_is_held(self._config.lock_path)
+        if held is None:
             # An unreadable lock file must never become "no Worker is running":
             # waking a second Worker would break the single-Worker invariant.
-            logger.warning("gate.lock_probe_failed", extra={"error_class": type(exc).__name__})
-        return True
+            logger.warning("gate.lock_probe_failed", extra={"error_class": "OSError"})
+            return True
+        return held
 
     async def _pending(self) -> int | None:
         try:
@@ -426,47 +438,83 @@ class WakeGate:
             return
         if self._worker_alive():
             self._unlink_safe(self._config.asleep_marker)
+            pid = self._lock_pid()
+            heartbeat = self._read_heartbeat()
+            phase: str | None = None
+            heartbeat_age: int | None = None
+            if heartbeat is not None:
+                try:
+                    heartbeat_pid = int(heartbeat.get("pid") or 0)
+                    heartbeat_at = float(heartbeat.get("at") or 0)
+                except (TypeError, ValueError):
+                    heartbeat_pid = 0
+                    heartbeat_at = 0.0
+                if pid is None or heartbeat_pid == pid:
+                    phase = str(heartbeat.get("phase") or "") or None
+                if heartbeat_at > 0:
+                    heartbeat_age = max(0, int(time.time() - heartbeat_at))
             reason = self._startup_watchdog_reason()
-            if reason is not None:
-                pid = self._lock_pid()
-                if pid is not None:
-                    monotonic_now = time.monotonic()
-                    same_attempt = (
-                        pid == self._watchdog_attempt_pid
-                        and monotonic_now - self._watchdog_last_attempt_at
-                        < WATCHDOG_RETRY_SECONDS
+            if reason is not None and pid is not None:
+                monotonic_now = time.monotonic()
+                same_attempt = (
+                    pid == self._watchdog_attempt_pid
+                    and monotonic_now - self._watchdog_last_attempt_at
+                    < self._watchdog_retry_seconds
+                )
+                if same_attempt:
+                    state = (
+                        "watchdog_failed"
+                        if self._watchdog_failed_pid == pid
+                        else "stopping"
                     )
-                    if same_attempt:
-                        self._write_state_safe("stopping", None, worker_pid=pid, watchdog=reason)
-                        await self._sleep(self._config.interval_seconds, stop)
-                        return
-                    self._watchdog_attempt_pid = pid
-                    self._watchdog_last_attempt_at = monotonic_now
-                    if self._terminate_worker(pid):
-                        self._watchdog_kill_count += 1
-                        logger.warning(
-                            "gate.watchdog_killed",
-                            extra={
-                                "pid": pid,
-                                "reason": reason,
-                                "startup_timeout_seconds": self._config.startup_timeout_seconds,
-                            },
-                        )
-                        self._write_state_safe(
-                            "watchdog_killed", None, worker_pid=pid, watchdog=reason
-                        )
-                    else:
-                        logger.error("gate.watchdog_kill_failed", extra={"pid": pid})
-                        self._write_state_safe(
-                            "watchdog_failed", None, worker_pid=pid, watchdog=reason
-                        )
-                    await self._sleep(2.0, stop)
+                    self._write_state_safe(state, None, worker_pid=pid, watchdog=reason)
+                    await self._sleep(self._config.interval_seconds, stop)
                     return
+                self._watchdog_attempt_pid = pid
+                self._watchdog_last_attempt_at = monotonic_now
+                if self._terminate_worker(pid):
+                    self._watchdog_kill_count += 1
+                    self._watchdog_failed_pid = None
+                    self._watchdog_retry_seconds = WATCHDOG_RETRY_SECONDS
+                    logger.warning(
+                        "gate.watchdog_killed",
+                        extra={
+                            "pid": pid,
+                            "reason": reason,
+                            "startup_timeout_seconds": self._config.startup_timeout_seconds,
+                        },
+                    )
+                    self._write_state_safe(
+                        "watchdog_killed", None, worker_pid=pid, watchdog=reason
+                    )
+                else:
+                    # Log the first failure for this PID only; repeating it every
+                    # 30s hides the surrounding lifecycle events.
+                    if pid != self._watchdog_failed_pid:
+                        logger.error("gate.watchdog_kill_failed", extra={"pid": pid})
+                        self._watchdog_failed_pid = pid
+                    self._watchdog_retry_seconds = WATCHDOG_FAILED_RETRY_SECONDS
+                    self._write_state_safe(
+                        "watchdog_failed", None, worker_pid=pid, watchdog=reason
+                    )
+                await self._sleep(2.0, stop)
+                return
             else:
                 self._watchdog_attempt_pid = None
-            self._write_state_safe("running", None)
+                self._watchdog_failed_pid = None
+                self._watchdog_retry_seconds = WATCHDOG_RETRY_SECONDS
+            self._write_state_safe(
+                "running",
+                None,
+                worker_pid=pid,
+                worker_phase=phase,
+                heartbeat_age_s=heartbeat_age,
+            )
             await self._sleep(self._config.interval_seconds, stop)
             return
+        self._watchdog_attempt_pid = None
+        self._watchdog_failed_pid = None
+        self._watchdog_retry_seconds = WATCHDOG_RETRY_SECONDS
         pending = await self._pending()
         if pending is None:
             self._write_state_safe("broker_unavailable", None)
@@ -554,7 +602,12 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         handlers.append(logging.StreamHandler())
-    logging.basicConfig(level=logging.INFO, handlers=handlers)
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=handlers,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+    )
     config = GateConfig.from_env(
         state_path=args.state_file,
         env_file=args.env_file,

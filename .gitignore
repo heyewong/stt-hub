@@ -26,6 +26,10 @@ venv/
 data/
 storage/
 results/
+*.paused
+*.asleep
+*.gate.json
+*.gate.lock
 *.sqlite
 *.sqlite3
 *.sqlite3-*

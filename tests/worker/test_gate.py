@@ -15,7 +15,7 @@ import pytest
 from stt_hub.worker import gate as gate_module
 from stt_hub.worker.gate import GateConfig, WakeGate
 from stt_hub.worker.heartbeat import write_once
-from stt_hub.worker.single_instance import SingleInstanceLock
+from stt_hub.worker.single_instance import SingleInstanceLock, lock_is_held
 
 
 class _FakeTransport:
@@ -222,6 +222,94 @@ def test_the_gate_has_its_own_single_instance_lock(tmp_path: Path) -> None:
         assert second.acquire() is False
     finally:
         first.release()
+
+
+def test_the_liveness_probe_does_not_rewrite_the_worker_lock(tmp_path: Path) -> None:
+    """A probe that writes its own PID destroys the watchdog's only evidence."""
+    lock_path = tmp_path / "w1.lock"
+    lock_path.write_text("4242", encoding="ascii")
+    old = time.time() - 3600
+    os.utime(lock_path, (old, old))
+    before = lock_path.read_bytes()
+
+    assert lock_is_held(lock_path) is False
+    assert lock_path.read_bytes() == before
+    assert lock_path.stat().st_mtime == pytest.approx(old, abs=1)
+
+
+def test_the_lock_is_byte_zero_and_the_pid_lives_in_the_sidecar(tmp_path: Path) -> None:
+    """Windows locks at the OS file pointer; append mode used to lock EOF."""
+    lock_path = tmp_path / "w1.lock"
+    pid_path = tmp_path / "w1.lock.pid"
+    lock = SingleInstanceLock(lock_path, pid_path=pid_path)
+
+    assert lock.acquire() is True
+    try:
+        assert lock_path.read_bytes() == b"0"
+        assert pid_path.read_text(encoding="ascii") == str(os.getpid())
+        assert lock_is_held(lock_path) is True
+    finally:
+        lock.release()
+
+
+def test_an_existing_pid_lock_file_is_not_truncated(tmp_path: Path) -> None:
+    """Upgrade path: an old 4/5-byte PID file must keep working in place."""
+    lock_path = tmp_path / "w1.lock"
+    lock_path.write_text("4242", encoding="ascii")
+    lock = SingleInstanceLock(lock_path, pid_path=tmp_path / "w1.lock.pid")
+
+    assert lock.acquire() is True
+    try:
+        assert lock_path.read_bytes() == b"4242"
+    finally:
+        lock.release()
+
+
+def test_gate_state_records_the_worker_phase(tmp_path: Path) -> None:
+    config = _config(tmp_path, heartbeat_path=str(tmp_path / "hb.json"))
+    gate = WakeGate(config)
+    lock = SingleInstanceLock(
+        config.lock_path,
+        pid_path=config.lock_path.with_name(config.lock_path.name + ".pid"),
+    )
+    assert lock.acquire() is True
+    write_once(Path(config.heartbeat_path), pid=os.getpid(), seq=1, phase="loading")
+
+    async def one_tick() -> None:
+        stop = asyncio.Event()
+
+        async def stop_after_tick(_seconds: float, event: asyncio.Event) -> None:
+            event.set()
+
+        gate._sleep = stop_after_tick  # type: ignore[method-assign]
+        await gate._tick(stop)
+
+    try:
+        asyncio.run(one_tick())
+    finally:
+        lock.release()
+
+    document = json.loads(config.gate_state_path.read_text(encoding="utf-8"))
+    assert document["state"] == "running"
+    assert document["worker_pid"] == os.getpid()
+    assert document["worker_phase"] == "loading"
+    assert "state_since" in document
+
+
+def test_state_since_only_moves_when_the_state_changes(tmp_path: Path) -> None:
+    gate = WakeGate(_config(tmp_path))
+    gate._write_state("running", None)
+    first = json.loads(gate._config.gate_state_path.read_text(encoding="utf-8"))
+    time.sleep(0.01)
+    gate._write_state("running", None)
+    second = json.loads(gate._config.gate_state_path.read_text(encoding="utf-8"))
+
+    assert second["state_since"] == first["state_since"]
+    assert second["updated_at"] >= first["updated_at"]
+
+    gate._write_state("waking", 1)
+    third = json.loads(gate._config.gate_state_path.read_text(encoding="utf-8"))
+    assert third["state_since"] > second["state_since"]
 
 
 def _hold_stale_lock(config: GateConfig) -> SingleInstanceLock:
