@@ -9,7 +9,7 @@
 # 要拿到小镜像，需要在能访问 registry 的机器上用多段 Dockerfile 重编。
 #
 # 构建（先用 scripts/build_rust_server.sh 产出 dist/rust-server/ 二进制）：
-#   docker build -f deploy/rust-server/Dockerfile.prebuilt -t stt-hub-rs:dev .
+#   docker build -f deploy/rust-server/Dockerfile.prebuilt -t stt-hub-server:0.2.1 .
 
 FROM stt-hub-server:j8
 

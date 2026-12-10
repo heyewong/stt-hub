@@ -1,7 +1,7 @@
 #!/bin/bash
-# NAS 上的正式 Rust Server 部署脚本。
+# NAS 上的应急手工部署脚本；正式入口是同目录的 compose.yaml。
 #
-# 这是**切流动作**：会替换同名容器 stt-hub-rs。默认要求显式确认，避免把
+# 这是**切流动作**：会替换同名容器 stt-hub-server。默认要求显式确认，避免把
 # 一次演练误变成生产替换。构建请优先用仓库里的 scripts/build_rust_server.sh
 # 产出 linux/amd64 制品，再在 NAS 上构建 prebuilt 镜像。
 #
@@ -9,17 +9,17 @@
 #   CONFIRM_CUTOVER=1 sudo bash deploy/rust-server/deploy.sh [--build]
 #
 # 环境：
-#   SRC=/volume1/docker/stt-hub-rs/src         仓库 checkout
-#   DATA=/volume1/docker/stt-hub-rs/data-prod  持久库与产物
-#   ENV_FILE=/volume1/docker/stt-hub-rs/server.env
+#   SRC=/volume1/docker/stt-hub/src         仓库 checkout
+#   DATA=/volume1/docker/stt-hub/data-prod  持久库与产物
+#   ENV_FILE=/volume1/docker/stt-hub/server.env
 set -euo pipefail
 
 DOCKER=${DOCKER:-/usr/local/bin/docker}
-SRC=${SRC:-/volume1/docker/stt-hub-rs/src}
-DATA=${DATA:-/volume1/docker/stt-hub-rs/data-prod}
-ENV_FILE=${ENV_FILE:-/volume1/docker/stt-hub-rs/server.env}
-IMAGE=${IMAGE:-stt-hub-server:0.2.0}
-NAME=${NAME:-stt-hub-rs}
+SRC=${SRC:-/volume1/docker/stt-hub/src}
+DATA=${DATA:-/volume1/docker/stt-hub/data-prod}
+ENV_FILE=${ENV_FILE:-/volume1/docker/stt-hub/server.env}
+IMAGE=${IMAGE:-stt-hub-server:0.2.1}
+NAME=${NAME:-stt-hub-server}
 PORT=${PORT:-8188}
 
 if [[ "${CONFIRM_CUTOVER:-}" != "1" ]]; then

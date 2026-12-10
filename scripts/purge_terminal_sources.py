@@ -18,8 +18,8 @@ candidate must satisfy all of:
 Usage:
 
     python3 scripts/purge_terminal_sources.py \
-        --db /volume1/docker/stt-hub-rs/data-prod/jobs.db \
-        --storage /volume1/docker/stt-hub-rs/data-prod/storage \
+        --db /volume1/docker/stt-hub/data-prod/jobs.db \
+        --storage /volume1/docker/stt-hub/data-prod/storage \
         --before 2026-12-10T00:00:00Z
 
 Add ``--apply`` only after reviewing the dry-run output.

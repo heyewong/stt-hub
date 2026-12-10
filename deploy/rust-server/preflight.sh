@@ -4,18 +4,18 @@
 # 用法：
 #   sudo bash deploy/rust-server/preflight.sh
 #
-# 环境与 deploy.sh 保持一致：
-#   SRC=/volume1/docker/stt-hub-rs/src
-#   DATA=/volume1/docker/stt-hub-rs/data-prod
-#   ENV_FILE=/volume1/docker/stt-hub-rs/server.env
+# 主入口是 compose.yaml；本脚本只做只读检查，deploy.sh 保留为应急手工路径。
+#   SRC=/volume1/docker/stt-hub/src
+#   DATA=/volume1/docker/stt-hub/data-prod
+#   ENV_FILE=/volume1/docker/stt-hub/server.env
 set -euo pipefail
 
 DOCKER=${DOCKER:-/usr/local/bin/docker}
-SRC=${SRC:-/volume1/docker/stt-hub-rs/src}
-DATA=${DATA:-/volume1/docker/stt-hub-rs/data-prod}
-ENV_FILE=${ENV_FILE:-/volume1/docker/stt-hub-rs/server.env}
-IMAGE=${IMAGE:-stt-hub-server:0.2.0}
-NAME=${NAME:-stt-hub-rs}
+SRC=${SRC:-/volume1/docker/stt-hub/src}
+DATA=${DATA:-/volume1/docker/stt-hub/data-prod}
+ENV_FILE=${ENV_FILE:-/volume1/docker/stt-hub/server.env}
+IMAGE=${IMAGE:-stt-hub-server:0.2.1}
+NAME=${NAME:-stt-hub-server}
 PORT=${PORT:-8188}
 
 FAIL=0
@@ -32,7 +32,7 @@ say "image=$IMAGE container=$NAME port=$PORT"
 say
 
 if [[ -x "$DOCKER" ]]; then ok "docker: $DOCKER"; else bad "docker 不存在或不可执行: $DOCKER"; fi
-if [[ -d "$SRC" ]]; then ok "源码目录存在"; else bad "源码目录不存在"; fi
+if [[ -d "$SRC" ]]; then ok "源码目录存在"; else warn "源码目录不存在（compose 运行不依赖源码）"; fi
 if [[ -d "$DATA" ]]; then ok "数据目录存在"; else bad "数据目录不存在（deploy.sh 会创建，但先确认挂载）"; fi
 if [[ -f "$ENV_FILE" ]]; then ok "server.env 存在"; else bad "server.env 不存在"; fi
 
@@ -67,7 +67,7 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 if "$DOCKER" inspect "$NAME" >/dev/null 2>&1; then
-  ok "容器 $NAME 已存在（deploy.sh 会改名为 $NAME.previous）"
+  ok "容器 $NAME 已存在（compose 会原地重建）"
 else
   warn "容器 $NAME 不存在（首次部署）"
 fi
@@ -105,10 +105,10 @@ fi
 
 say
 if (( FAIL )); then
-  say "结果：有阻断项，先修复再执行 deploy.sh"
+  say "结果：有阻断项，先修复再部署"
   exit 1
 fi
-say "结果：前置检查通过。切流命令："
-say "  CONFIRM_CUTOVER=1 sudo bash $SRC/deploy/rust-server/deploy.sh"
+say "结果：前置检查通过。部署命令："
+say "  cd $(dirname "$DATA") && docker compose config >/dev/null && docker compose up -d"
 say "回滚："
-say "  docker rm -f $NAME && docker rename $NAME.previous $NAME && docker start $NAME"
+say "  STT_HUB_SERVER_IMAGE=stt-hub-server:0.2.0 docker compose up -d"

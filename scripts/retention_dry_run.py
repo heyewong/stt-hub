@@ -12,8 +12,8 @@ opens SQLite with ``mode=ro`` so a typo cannot turn the inventory into a write.
 Usage (on the NAS host):
 
     python3 scripts/retention_dry_run.py \
-        --db /volume1/docker/stt-hub-rs/data-prod/jobs.db \
-        --storage /volume1/docker/stt-hub-rs/data-prod/storage \
+        --db /volume1/docker/stt-hub/data-prod/jobs.db \
+        --storage /volume1/docker/stt-hub/data-prod/storage \
         --input-days 7 --result-days 30
 """
 

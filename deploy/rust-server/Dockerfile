@@ -5,14 +5,9 @@
 # 运行镜像用同一个 Debian 版本，这个组合最省心。
 #
 # 构建（在 NAS 上）：
-#   docker build -f deploy/rust-server/Dockerfile -t stt-hub-rs:dev .
+#   docker build -f deploy/rust-server/Dockerfile -t stt-hub-server:dev .
 #
-# 运行（旁路，独立端口 + 独立库，不碰生产容器）：
-#   docker run -d --name stt-hub-rs --restart unless-stopped \
-#     -p 8189:8080 \
-#     -v /volume1/docker/stt-hub-rs:/data \
-#     --env-file /volume1/docker/stt-hub-rs/server.env \
-#     stt-hub-rs:dev
+# 生产运行只走同目录的 compose.yaml；不再用 docker run 手工拼参数。
 
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src

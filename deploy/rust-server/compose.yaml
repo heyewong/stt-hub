@@ -1,0 +1,63 @@
+# STT-Hub NAS 的规范部署单元：一个 compose 项目，两个 service。
+#
+# 安装位置：/volume1/docker/stt-hub/compose.yaml
+# 同目录需要：
+#   .env           只放 STT_HUB_NAS_TAILSCALE_IP 和可选的 STT_HUB_SERVER_IMAGE
+#   server.env     运行时配置与 token，0600，不提交
+#   data-prod/     jobs.db + storage/
+#   nats/          JetStream FileStore
+#
+# 生产只走这一份声明；deploy.sh 保留为应急手工路径，不再是主入口。
+name: stt-hub
+
+services:
+  nats:
+    image: nats:2.10-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
+    container_name: stt-hub-nats
+    restart: unless-stopped
+    command: ["-js", "-sd", "/data", "-m", "8222", "-n", "stt-hub-nats"]
+    volumes:
+      - ./nats:/data
+    ports:
+      # 本机运维与 smoke。
+      - "127.0.0.1:4222:4222"
+      # 跨机 Worker 只走 tailnet，不暴露 LAN。
+      - "${STT_HUB_NAS_TAILSCALE_IP:?set STT_HUB_NAS_TAILSCALE_IP in .env}:4222:4222"
+      # 监控只在本机。
+      - "127.0.0.1:8222:8222"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8222/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    stop_grace_period: 20s
+
+  server:
+    image: ${STT_HUB_SERVER_IMAGE:-stt-hub-server:0.2.1}
+    container_name: stt-hub-server
+    restart: unless-stopped
+    depends_on:
+      nats:
+        condition: service_healthy
+    ports:
+      # Server 仍按原有策略对 LAN + tailnet 暴露；这里不缩小既有访问面。
+      - "8188:8080"
+    env_file:
+      - ./server.env
+    volumes:
+      - ./data-prod:/data-prod
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: 20s

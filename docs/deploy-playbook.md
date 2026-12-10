@@ -19,16 +19,22 @@ GPU 路径；配置见「二之二」。
 
 ### 1.1 前置
 
-- NAS 上已有 Docker、`stt-hub_default` 网络、NATS 容器（`stt-hub-nats`）
-- 需要一个存 token 的 env 文件；**不要把 token 写进 compose**
+- NAS 上有 Docker 与 Compose v2（`docker compose version` 可用）
+- 只有一个部署根 `/volume1/docker/stt-hub/`；NATS 由本项目的 compose 管理，
+  不再假设“机器上已经有一个 NATS 容器”或旧网络
+- 需要一个存 token 的 `server.env`；**不要把 token 写进 compose**
 
 ### 1.2 目录布局
 
 ```
-/volume1/docker/stt-hub-rs/
-├── src/                         # 仓库 checkout（构建上下文）
+/volume1/docker/stt-hub/
+├── compose.yaml                 # 唯一部署入口
+├── .env                         # Tailscale 地址、可选镜像覆盖
+├── server.env                   # 运行时环境变量 + token（0600，不提交）
 ├── data-prod/                   # jobs.db + storage/（挂到容器 /data-prod）
-└── server.env                   # 运行时环境变量
+├── nats/                        # JetStream FileStore（挂到容器 /data）
+├── backups/                     # jobs.db/server.env/nats 快照
+└── src/                         # 仓库 checkout（构建上下文，运行时不挂载）
 ```
 
 构建不要在 NAS 上现编译。先在能访问 Docker 的开发机执行：
@@ -41,8 +47,8 @@ scripts/build_rust_server.sh              # 默认 linux/amd64
 把仓库与制品同步到 NAS 后，用预编译 Dockerfile 构建：
 
 ```bash
-cd /volume1/docker/stt-hub-rs/src
-docker build -f deploy/rust-server/Dockerfile.prebuilt -t stt-hub-server:0.2.0 .
+cd /volume1/docker/stt-hub/src
+docker build -f deploy/rust-server/Dockerfile.prebuilt -t stt-hub-server:0.2.1 .
 ```
 
 ### 1.3 `server.env` 必填项
@@ -91,22 +97,32 @@ STT_RUST_SIMULATED_WORKER=1                          # 仅测试用（无 GPU �
 
 ### 1.4 启动与切流
 
-先做只读前置检查（不会改容器、不会打印 token）：
+首次把旧双目录迁到单一根目录，按 §1.7 做一次性迁移。迁移完成后，日常部署只有：
 
 ```bash
-sudo bash deploy/rust-server/preflight.sh
+cd /volume1/docker/stt-hub
+cp <repo>/deploy/rust-server/compose.yaml .
+cp <repo>/deploy/rust-server/compose.env.example .env
+# 编辑 .env：填 NAS 的 Tailscale 地址；server.env 放 token 与运行配置
+docker compose config >/dev/null          # 只渲染，不启动
+sudo bash <repo>/deploy/rust-server/preflight.sh
+docker compose up -d
+docker compose ps
 ```
 
-确认没有 `FAIL` 后再切流：
+`docker compose config` 失败就不要继续；它能在不碰生产的情况下发现端口、镜像、
+必填变量和 bind 路径问题。`preflight.sh` 只读检查数据目录、属主、镜像与端口，
+不打印 token。
+
+镜像升级：
 
 ```bash
-CONFIRM_CUTOVER=1 sudo bash deploy/rust-server/deploy.sh
+cd /volume1/docker/stt-hub
+STT_HUB_SERVER_IMAGE=stt-hub-server:0.2.1 docker compose up -d
 ```
 
-脚本会先停止旧容器释放端口，再改名为 `stt-hub-rs.previous` 且不删除；新容器
-`docker run` 失败或 60 秒内 `/healthz` 不通过时，会自动清理目标容器并把
-`.previous` 改回 `stt-hub-rs` 启动。切流前先备份 `data-prod/jobs.db` 与
-`server.env`。2026-12-07 已在 HHPORT 生产切流到 `stt-hub-server:0.2.0`。
+Compose 会重建 server 容器；`data-prod/` 与 `nats/` 都是 bind mount，数据不动。
+切流前仍建议先备份 `data-prod/jobs.db` 与 `server.env`。
 
 ### 1.5 验收
 
@@ -114,7 +130,7 @@ CONFIRM_CUTOVER=1 sudo bash deploy/rust-server/deploy.sh
 curl -s localhost:8188/healthz            # 200
 curl -s localhost:8188/metrics | head     # 有 http_requests_total / jobs_by_status /
                                           # stt_hub_dispatcher_events_total / storage_bytes
-docker logs stt-hub-rs | grep -E 'stream|consumer|advisory'
+docker compose -f /volume1/docker/stt-hub/compose.yaml logs server | grep -E 'stream|consumer|advisory'
 # 期望：
 #   dispatch: stream STT_TASKS 已存在且参数一致
 #   dispatch: consumer stt-worker 已存在且参数一致
@@ -135,12 +151,72 @@ python conformance/check.py --base-url http://<nas>:8188 \
 ### 1.6 回滚
 
 ```bash
-# 回滚到上一版 Rust 容器（deploy.sh 已保留 stt-hub-rs.previous）
-docker rm -f stt-hub-rs && docker rename stt-hub-rs.previous stt-hub-rs && docker start stt-hub-rs
+cd /volume1/docker/stt-hub
 
-# 仅当旧 Python 容器仍保留、且明确要回退到 Python 参考实现时：
-docker stop stt-hub-rs && docker start stt-hub-server
+# 回滚镜像：shell 变量优先于 .env 里的 STT_HUB_SERVER_IMAGE
+STT_HUB_SERVER_IMAGE=stt-hub-server:0.2.0 docker compose up -d
+
+# 数据回滚：先停 server，换回 backups/ 里的 jobs.db，再起
+docker compose stop server
+cp backups/<timestamp>/jobs.db data-prod/jobs.db
+docker compose up -d server
 ```
+
+旧 Python Server 已退役，不再保留“切回 Python 容器”的回退路径；Python 只在
+历史证据里存在。
+
+### 1.7 从旧双目录一次性迁移
+
+旧状态是 `/volume1/docker/stt-hub/` 只放 NATS 数据、`/volume1/docker/stt-hub-rs/`
+放 Rust Server，容器由 `docker run` 启动。迁移后只保留
+`/volume1/docker/stt-hub/`，容器名统一为 `stt-hub-server` 与 `stt-hub-nats`。
+
+```bash
+cd /volume1/docker
+ts=$(date +%Y%m%dT%H%M%S)
+
+# 1) 备份到独立目录；验证通过前不要删
+mkdir -p stt-hub-migration-$ts
+cp stt-hub-rs/data-prod/jobs.db stt-hub-migration-$ts/
+cp stt-hub-rs/server.env stt-hub-migration-$ts/
+tar czf stt-hub-migration-$ts/nats.tgz -C stt-hub nats
+tar czf stt-hub-migration-$ts/old-deploy-root.tgz -C /volume1/docker stt-hub-rs
+
+# 2) 停服务（先 server 后 broker）
+docker stop stt-hub-rs stt-hub-nats
+
+# 3) 搬到单一根目录；同一文件系统内是 rename，属主不变
+mv stt-hub-rs/data-prod stt-hub/data-prod
+mv stt-hub-rs/server.env stt-hub/server.env
+mv stt-hub-rs/src stt-hub/src
+mv stt-hub-rs/backups stt-hub/backups
+
+# 4) 删旧容器（数据已在宿主机 bind mount 上）
+docker rm stt-hub-rs stt-hub-nats
+
+# 5) 放 compose 与 .env，校验后启动
+cp <repo>/deploy/rust-server/compose.yaml stt-hub/compose.yaml
+cp <repo>/deploy/rust-server/compose.env.example stt-hub/.env
+# 编辑 stt-hub/.env，填 NAS 的 Tailscale 地址
+cd stt-hub && docker compose config >/dev/null && docker compose up -d
+
+# 6) 验收：healthz、两个容器 healthy、真实任务 completed
+```
+
+观察至少一个真实任务 completed、`num_redelivered=0` 后，再删除
+`/volume1/docker/stt-hub-rs/` 与 `stt-hub-migration-$ts/`。
+
+```bash
+# 仅在验收通过后
+rm -rf /volume1/docker/stt-hub-rs /volume1/docker/stt-hub-migration-$ts
+```
+
+注意：
+
+- 不要 `docker compose down -v`；本项目不用命名卷，但这条命令没有收益。
+- `stt-hub_default` 网络由 compose 项目 `stt-hub` 复用，不需要重建。
+- NATS 数据 608K、server 数据 45M，迁移窗口以“停容器 + rename + 起容器”计，
+  通常几十秒，不涉及跨盘拷贝。
 
 ---
 
@@ -400,7 +476,7 @@ Worker 变得能接。
 | 3 | 真音频（短） | completed，中文文本正确 |
 | 4 | 真音频 + `diarize=true` | 有 `SPEAKER_00` |
 | 5 | worker 心跳 | ≤ 30 秒 |
-| 6 | `docker logs stt-hub-rs` | 有 advisory 订阅行，无 `发布失败` |
+| 6 | `docker logs stt-hub-server` | 有 advisory 订阅行，无 `发布失败` |
 | 7 | `/metrics` | `dispatcher_submitted` 随任务增长 |
 | 8 | `conformance/lane_probe.py` | GPU/CPU subject、lane、job 均匹配，4/4 PASS |
 | 9 | 两个真实 Worker 进程（synthetic 可选） | 各自 `begin` 200、ACK、任务 completed |
