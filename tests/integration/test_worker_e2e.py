@@ -497,6 +497,49 @@ def test_a_new_incarnation_supersedes_a_crashed_worker_and_completes(
     assert local_db.get_job(job_id)["status"] == "completed"
 
 
+def test_a_nak_after_a_successful_begin_redelivers_under_the_same_incarnation(
+    nats_broker: NatsBroker, start_server: Any, local_db: Database
+) -> None:
+    """The 2026-12-10 incident shape: begin 200, then NAK, then redelivery.
+
+    The Worker generates a fresh ``start_request_id`` for every begin, so the
+    redelivery must not be rejected as ``start_request_id_reused_for_other_command``.
+    The active attempt from the first delivery is superseded by rule 4.
+    """
+    command_id, job_id, payload = provision(local_db)
+    config = stream_config(nats_broker)
+    server = start_server()
+
+    async def scenario() -> tuple[Any, Any]:
+        await publish(config, command_id, payload)
+        async with WorkerSession(
+            config=worker_config(server, nats_broker, incarnation=INCARNATION_A),
+            stream=config,
+            backend=RecordingBackend(
+                error=BackendError("upstream_timeout", "blip", retryable=True)
+            ),
+        ) as first_session:
+            first = await first_session.handle()
+        # Same incarnation: this is a redelivery, not a restart.
+        async with WorkerSession(
+            config=worker_config(server, nats_broker, incarnation=INCARNATION_A),
+            stream=config,
+            backend=RecordingBackend(),
+        ) as second_session:
+            second = await second_session.handle()
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert first.action == NAKED
+    assert second.action == ACKED
+
+    history = es.read_attempt_history(local_db, command_id)
+    assert len(history) == 2, history
+    assert {row["state"] for row in history} == {"superseded", "done"}
+    assert {row["incarnation"] for row in history} == {INCARNATION_A}
+    assert local_db.get_job(job_id)["status"] == "completed"
+
+
 # --------------------------------------------------------------------------- #
 # 4. Server outage: NAK, then recovery
 # --------------------------------------------------------------------------- #

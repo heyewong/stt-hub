@@ -2,9 +2,9 @@
 
 The gate is deliberately tiny: it never imports torch, never loads a model and
 never holds a Worker token.  It reads the same ``worker.env`` as the Worker
-(for the broker URL and stream/consumer names), asks JetStream for
-``num_pending``, and launches the configured Worker launcher only when work is
-waiting and no Worker process holds the single-instance lock.
+(for the broker URL and stream/consumer names), asks JetStream for queued plus
+unacked deliveries, and launches the configured Worker launcher only when work
+is outstanding and no Worker process holds the single-instance lock.
 
 Desktop mode runs this from a Startup shortcut next to the Tray.  Service mode
 can pass ``--wake-command "sc.exe start stt-hub-worker"``; the installer does
@@ -238,6 +238,14 @@ class WakeGate:
         return held
 
     async def _pending(self) -> int | None:
+        """Outstanding deliveries: queued plus in-flight-but-unacked.
+
+        ``num_pending`` alone misses the case this gate exists for: a Worker
+        can die after fetching a delivery, leaving ``num_ack_pending=1`` and
+        ``num_pending=0`` until ``ack_wait`` expires.  Nothing is queued, so a
+        pending-only gate would stay asleep and the redelivery would wait for
+        the timeout instead of being picked up immediately.
+        """
         try:
             await self._transport.connect()
             state = await self._transport.consumer_state()
@@ -258,7 +266,9 @@ class WakeGate:
         if self._broker_down:
             logger.info("gate.broker_recovered")
         self._broker_down = False
-        return int(state.get("num_pending", 0) or 0)
+        pending = int(state.get("num_pending", 0) or 0)
+        ack_pending = int(state.get("num_ack_pending", 0) or 0)
+        return pending + ack_pending
 
     def _lock_pid(self) -> int | None:
         """The PID the Worker wrote into its lock file, if it is readable."""

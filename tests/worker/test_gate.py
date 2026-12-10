@@ -19,15 +19,19 @@ from stt_hub.worker.single_instance import SingleInstanceLock, lock_is_held
 
 
 class _FakeTransport:
-    def __init__(self, pending: int) -> None:
+    def __init__(self, pending: int, ack_pending: int = 0) -> None:
         self.pending = pending
+        self.ack_pending = ack_pending
         self.closed = False
 
     async def connect(self) -> None:
         return None
 
     async def consumer_state(self) -> dict[str, int]:
-        return {"num_pending": self.pending}
+        return {
+            "num_pending": self.pending,
+            "num_ack_pending": self.ack_pending,
+        }
 
     async def close(self) -> None:
         self.closed = True
@@ -155,6 +159,27 @@ def test_the_gate_launches_once_when_work_is_pending(tmp_path: Path) -> None:
 
     assert launched == [True]
     assert gate._config.gate_state_path.exists()
+    assert '"state": "waking"' in gate._config.gate_state_path.read_text(encoding="utf-8")
+
+
+def test_the_gate_wakes_when_only_an_unacked_delivery_remains(tmp_path: Path) -> None:
+    """A dead Worker leaves ack_pending=1/num_pending=0; wake instead of waiting."""
+    gate = WakeGate(_config(tmp_path))
+    gate._transport = _FakeTransport(0, ack_pending=1)  # type: ignore[assignment]
+    launched: list[bool] = []
+    gate._launch = lambda: launched.append(True)  # type: ignore[method-assign]
+
+    async def stop_after_one_sleep(_seconds: float, stop: asyncio.Event) -> None:
+        stop.set()
+
+    gate._sleep = stop_after_one_sleep  # type: ignore[method-assign]
+
+    async def drive() -> None:
+        await gate.run(asyncio.Event())
+
+    asyncio.run(drive())
+
+    assert launched == [True]
     assert '"state": "waking"' in gate._config.gate_state_path.read_text(encoding="utf-8")
 
 

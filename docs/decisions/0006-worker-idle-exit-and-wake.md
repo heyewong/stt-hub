@@ -22,9 +22,12 @@
    `STT_HUB_WORKER_IDLE_EXIT_SECONDS`，默认 `0`（关闭）。仅当没有 active
    attempt、未处于 pause、且连续空闲达到阈值时，进程以 0 退出。
 2. **按需唤醒**：一个不加载 torch 的轻量 gate 定时读取 JetStream consumer
-   `num_pending`；有积压且 Worker 不在时拉起 Worker。Desktop 形态由操作系统
-   计划任务托管 gate（登录触发 + 周期重复 + 任务级 `IgnoreNew`），gate 自身
-   另持单实例锁；Service 形态设计为 `sc start`，但独立 gate service 尚未接线。
+   `num_pending` 与 `num_ack_pending` 之和；有未完成投递且 Worker 不在时拉起
+   Worker。只数 `num_pending` 会漏掉“Worker 取走消息后死亡、消息滞留到
+   `ack_wait` 过期”的情况：此时队列为空但投递未完成，gate 不应继续睡。
+   Desktop 形态由操作系统计划任务托管 gate（登录触发 + 周期重复 + 任务级
+   `IgnoreNew`），gate 自身另持单实例锁；Service 形态设计为 `sc start`，但独立
+   gate service 尚未接线。
 3. **默认关闭**：安装器不默认开启；需要显存回收的机器显式设置阈值。
 4. **不改变任务语义**：任务仍在 JetStream 中排队，唤醒只是缩短等待；
    at-least-once、attempt、幂等与结果提交规则不变。
