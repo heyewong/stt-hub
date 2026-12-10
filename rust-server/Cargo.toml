@@ -1,6 +1,6 @@
 [package]
 name = "stt-hub-server"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "stt-hub NAS control plane: canonical jobs, JetStream dispatch, and the worker-facing internal API"
 

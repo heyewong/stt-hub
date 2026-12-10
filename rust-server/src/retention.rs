@@ -54,11 +54,22 @@ impl RetentionConfig {
             .unwrap_or(900)
             .max(60);
         Some(Self {
-            input_days: input.unwrap_or(7),
-            result_days: result.unwrap_or(30),
+            input_days: sane_days(input, 7),
+            result_days: sane_days(result, 30),
             interval: Duration::from_secs(interval_seconds),
             delete_results: env_flag("STT_HUB_RESULT_ARCHIVE_ENABLED"),
         })
+    }
+}
+
+/// `0` 或异常大的值都不是“更激进/更宽松”的合理配置，而是误配。
+///
+/// 保留窗最小 1 天、最大 10 年：0 会被当成“所有终态 source 立即删除”，
+/// 一个手滑就清空全部暂存；这里回落到默认值，而不是照单执行。
+fn sane_days(value: Option<u64>, default: u64) -> u64 {
+    match value {
+        None | Some(0) => default,
+        Some(days) => days.min(3650),
     }
 }
 
@@ -351,6 +362,14 @@ mod tests {
         assert!(parse_iso_utc("2026-02-30T00:00:00Z").is_none());
         assert!(parse_iso_utc("2026-12-10T03:31:07+08:00").is_none());
         assert!(parse_iso_utc("not-a-time").is_none());
+    }
+
+    #[test]
+    fn retention_days_reject_zero_and_absurd_values() {
+        assert_eq!(sane_days(None, 7), 7);
+        assert_eq!(sane_days(Some(0), 7), 7);
+        assert_eq!(sane_days(Some(30), 30), 30);
+        assert_eq!(sane_days(Some(99_999), 30), 3650);
     }
 
     #[test]

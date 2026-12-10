@@ -86,6 +86,8 @@ STT_RUST_SIMULATED_WORKER=1                          # 仅测试用（无 GPU �
 **结果在归档到 Garage 之前仍是唯一权威副本**，所以 `result retention` 默认
 只统计、不删除；只有 `STT_HUB_RESULT_ARCHIVE_ENABLED=1`（WI-146 完成对象写入
 与历史 backfill 后）才允许清理本地结果目录。input retention 不受此开关影响。
+保留天数 `0` 或非法值回落到默认值（7/30），不会被解释成“立即全删”；
+上限 3650 天。间隔下限 60 秒。
 
 ### 1.4 启动与切流
 
