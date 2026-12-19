@@ -202,39 +202,34 @@ B10 用**受控注入**在真机上实测了 `gpu_oom`（transient，重投）�
   GPU 观测才按 `gpu.vram_free_bytes`/`gpu.vram_total_bytes` 上线（unknown = `None`，绝不写 0）。
   给 wire 加 `stage` 属于未版本化的 internal 扩展，需要 decision，本轮不做。
 
-### 7.2 `word_timestamps` **NOT a hard requirement**（J5 evidence §8 未决项收敛）
+### 7.2 `word_timestamps` is a hard requirement when requested (canonical result v2)
 
-**结论：不把 `word_timestamps` 升为硬需求（`intake._command_capabilities` 继续不产生它），并加断言固定当前语义。**
+**结论：canonical result v2 公开 word timing；公共
+`timestamp_granularities[]=word` 请求会转成 `required_capabilities=["word_timestamps"]`，
+没有对齐能力的 Worker 在 `begin` 阶段就被拒绝，不做静默降级。**
 
-证据化理由：
+这次是接口硬切换，不保留 v1 与 v2 双跑，也不做“请求 word、拿不到就退回 segment”的兼容回退。
+`tests/contracts/test_word_timestamps_semantics.py` 固定新语义：
 
-1. **canonical result v1 没有 word 数组**：`contracts.validate_canonical_result` 只保留
-   `text/language/segments[{text,start,end,speaker}]/alignment_precision/backend/model/schema_version`。
-   客户端请求 word granularity，响应里也拿不到 word 级结构；把它变成硬需求是在为一个永不返回的
-   字段拒绝 Job。
-2. **segment timing 是可选诚实观测**：`alignment_precision` 已经承担“到底用了哪种对齐”的表达；
-   `openai_compat` 把 `timestamp_granularities[]=word` 记作 Job 的 artifact **preference**，不是
-   Worker 能力需求。J5 已按此实现并有契约测试。
-3. **升为硬需求会阻塞哪些 backend**：任何没有语言对齐模型的 Worker —— 包括**唯一本地 backend**
-   `SyntheticBackend`（刻意不宣称 word timing）。结果是本地链路永久 `failed(unsupported_option)`，
-   与 acceptance-matrix “R2 本地范围可 accepted” 的预定分层直接冲突。
-4. 真要做 word 级输出，正确路径是**新契约**（canonical schema v2 的 words 数组 + golden 对比），
-   不是把现在的选项偷偷变成必填。
+- OpenAI 兼容层的 `word` preference 经 `job_metadata` 进入 Job metadata 后，
+  `intake._command_capabilities` 产生真实的 `word_timestamps` 能力需求；
+- `word` 与 `diarize` 可以同时要求，命令 payload 中的 `required_capabilities` 同时包含两者；
+- internal capability 词表 `_CAPABILITY_KEYS` 仍是闭集
+  `("word_timestamps","diarization","models")`；
+- `SyntheticBackend` 仍永不宣称 `word_timestamps`，因此真正请求 word 的本地 Job 会按设计
+  `failed(unsupported_option)`，而不是拿到一份薄的 segment-only 结果；
+- WhisperX adapter 在请求 word 却没有带数值 timing 的 word 时拒绝；
+  真的跑了对齐且有 word timing 时才写 `alignment_precision="word"`；
+- canonical result v2 的 `segments[].words[]` 是可选字段；一旦有带 start/end 的 word，
+  `alignment_precision` 必须是 `word`，反之 `word` 精度的结果必须至少有一个带完整时轴
+  的 word。否则 `contracts.validate_canonical_result` 拒绝该文档。
 
-**固定语义的断言**（`tests/contracts/test_word_timestamps_semantics.py`）：
-- `_command_capabilities` 对任何 canonical `Options`（含 `diarize`/`min_speakers`/`max_speakers`）
-  都不返回 `word_timestamps`；
-- canonical `Options` 没有 word granularity 字段（word 只是 OpenAI 兼容层的 preference）；
-- internal capability 词表 `_CAPABILITY_KEYS` 仍是闭集 `("word_timestamps","diarization","models")`；
-- `SyntheticBackend` 永不宣称 `word_timestamps`；
-- WhisperX adapter 在“请求 word 但没有对齐模型”时**拒绝**（`capability_unsupported`）而不是
-  降级；反过来，真的跑了对齐且有真实 timing 时才写 `alignment_precision="word"`；
-- 本文必须仍写明该决策（改语义前必须先改这里的记录）。
-
-B10 在真机上验证了这条语义的两侧：加载了 zh 对齐模型的 Worker 在 `begin` 里广告
-`word_timestamps=true`，且真实对齐产物带数值 timing（`alignment_precision="word"`）；而公共 API
-（`_command_capabilities` 不产生 word）无法把 word 变成硬需求，于是“请求 word”的拒绝路径用**直接
-adapter 调用**验证，不是伪造一条线上链路。
+B10 在真机上已经验证了能力侧的一半：加载了 zh 对齐模型的 Worker 在 `begin` 里广告
+`word_timestamps=true`，且真实对齐产物带数值 timing，可以填入 v2 words 数组。B10 当时
+canonical 仍是 v1，公共 API 不能把 word 变成硬需求；现在 canonical 硬切换到 v2，这条链路
+才真正闭环：公共请求要求能力，Worker 产生词级时轴，Server 校验并持久化，消费者从
+`segments[].words[]` 读取。`SyntheticBackend` 用于不要求 word 的本地链路；要求 word 时按
+契约失败，不伪造词级数据。
 
 ## 8. B10 真机结论与未决项
 

@@ -15,17 +15,19 @@ What this module owns:
 * **``timestamp_granularities[]``** - ``segment`` | ``word`` only. ``char`` -
   and any other value - is ``400 unsupported_option`` (PRD section 4.4 is
   explicit): character alignment belongs to M2's ``return_char_alignments``
-  fork and M1 must say so rather than silently degrade;
+  fork and must say so rather than silently degrade. A ``word`` request later
+  becomes a required ``word_timestamps`` capability; canonical result v2
+  exposes the real word timing it asked for;
 * the **artifact preference** the request implies, which is recorded on the job
   so the artifacts a client asked for are visible in the Job document and in
   storage;
-* the **``STT_OPENAI_SYNC_ENABLED`` refusal**. M1 implements the *asynchronous*
-  OpenAI-compatible Core surface only; standard synchronous wire compatibility
-  is Extended (acceptance matrix E02) and is not implemented. A deployment that
-  sets the switch to ``true`` gets a ``400 unsupported_option`` for every
-  OpenAI-shaped request rather than a silent fallback to async - a client that
-  asked for a synchronous response and received a queued Job would be a wire
-  contract violation, and "pretend it worked" is exactly what this must not do.
+* the **``STT_OPENAI_SYNC_ENABLED`` refusal**. The normal async route returns a
+  canonical Job; the server's opt-in ``STT_OPENAI_SYNC_MODE=sync`` profile is
+  rendered separately by ``openai_sync``. A deployment that sets the legacy
+  switch to ``true`` gets a ``400 unsupported_option`` for every OpenAI-shaped
+  request rather than a silent fallback to async - a client that asked for a
+  synchronous response and received a queued Job would be a wire contract
+  violation.
 
 Nothing here reads a file, opens a socket or touches the store: the module is
 pure validation plus a small description of what the caller must persist.

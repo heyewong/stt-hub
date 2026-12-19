@@ -54,6 +54,132 @@ fn invalid(message: &str) -> Response {
     err(400, "invalid_payload", message, json!({}))
 }
 
+/// Canonical result v2, the same closed shape the Python gate enforces.
+///
+/// The Rust server is the production control plane, so it must not accept a v1
+/// result (or a malformed v2 one) merely because a Worker asserted it. The
+/// validator is deliberately small: it checks the closed key sets and the
+/// truthfulness of `alignment_precision`; it does not reinterpret data.
+const CANONICAL_RESULT_SCHEMA_VERSION: &str = "2";
+
+fn valid_timing_value(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Number(number)) => number.as_f64().map(f64::is_finite).unwrap_or(false),
+        Some(_) => false,
+    }
+}
+
+fn valid_speaker_value(value: Option<&Value>) -> bool {
+    matches!(value, None | Some(Value::Null) | Some(Value::String(_)))
+}
+
+fn validate_canonical_v2(document: &Value) -> Result<(), &'static str> {
+    let object = document.as_object().ok_or("result must be an object")?;
+    const TOP_LEVEL: [&str; 7] = [
+        "text",
+        "language",
+        "segments",
+        "alignment_precision",
+        "backend",
+        "model",
+        "schema_version",
+    ];
+    if object.keys().any(|key| !TOP_LEVEL.contains(&key.as_str())) {
+        return Err("result has unknown keys");
+    }
+    for field in TOP_LEVEL {
+        if !object.contains_key(field) {
+            return Err("result is missing a required field");
+        }
+    }
+    for field in ["text", "language", "backend", "model"] {
+        if !object.get(field).map(Value::is_string).unwrap_or(false) {
+            return Err("result text/language/backend/model must be strings");
+        }
+    }
+    if object.get("schema_version").and_then(Value::as_str) != Some(CANONICAL_RESULT_SCHEMA_VERSION)
+    {
+        return Err("result schema_version must be '2'");
+    }
+    let precision = object
+        .get("alignment_precision")
+        .and_then(Value::as_str)
+        .ok_or("result alignment_precision must be a string")?;
+    if !["none", "segment", "word"].contains(&precision) {
+        return Err("result alignment_precision is not a known value");
+    }
+    let segments = object
+        .get("segments")
+        .and_then(Value::as_array)
+        .ok_or("result segments must be an array")?;
+    let mut has_timed_word = false;
+    for segment in segments {
+        let segment = segment
+            .as_object()
+            .ok_or("result segment must be an object")?;
+        if segment
+            .keys()
+            .any(|key| !["text", "start", "end", "speaker", "words"].contains(&key.as_str()))
+        {
+            return Err("result segment has unknown keys");
+        }
+        if !segment.contains_key("text") || !segment.contains_key("speaker") {
+            return Err("result segment is missing required keys");
+        }
+        if !segment.get("text").map(Value::is_string).unwrap_or(false) {
+            return Err("result segment text must be a string");
+        }
+        if !valid_timing_value(segment.get("start")) || !valid_timing_value(segment.get("end")) {
+            return Err("result segment timing must be a finite number or null");
+        }
+        if !valid_speaker_value(segment.get("speaker")) {
+            return Err("result segment speaker must be a string or null");
+        }
+        if let Some(words_value) = segment.get("words") {
+            let words = words_value
+                .as_array()
+                .ok_or("result segment words must be an array")?;
+            for word in words {
+                let word = word.as_object().ok_or("result word must be an object")?;
+                if word
+                    .keys()
+                    .any(|key| !["text", "start", "end", "speaker"].contains(&key.as_str()))
+                {
+                    return Err("result word has unknown keys");
+                }
+                if !word.get("text").map(Value::is_string).unwrap_or(false) {
+                    return Err("result word text must be a string");
+                }
+                let finite = |field: &str| {
+                    word.get(field)
+                        .and_then(Value::as_f64)
+                        .map(f64::is_finite)
+                        .unwrap_or(false)
+                };
+                if !word.contains_key("start")
+                    || !word.contains_key("end")
+                    || !finite("start")
+                    || !finite("end")
+                {
+                    return Err("result word start and end must be finite numbers");
+                }
+                if !valid_speaker_value(word.get("speaker")) {
+                    return Err("result word speaker must be a string or null");
+                }
+                has_timed_word = true;
+            }
+        }
+    }
+    if precision == "word" && !has_timed_word {
+        return Err("alignment_precision word requires a timed word");
+    }
+    if precision != "word" && has_timed_word {
+        return Err("timed words require alignment_precision word");
+    }
+    Ok(())
+}
+
 fn version_unsupported() -> Response {
     err(
         400,
@@ -591,8 +717,12 @@ pub async fn result_artifact(
     if body.len() > MAX_RESULT_ARTIFACT_BYTES {
         return invalid("result artifact too large");
     }
-    if serde_json::from_slice::<Value>(&body).is_err() {
-        return invalid("result artifact must be canonical JSON");
+    let document = match serde_json::from_slice::<Value>(&body) {
+        Ok(value) => value,
+        Err(_) => return invalid("result artifact must be canonical JSON"),
+    };
+    if let Err(reason) = validate_canonical_v2(&document) {
+        return invalid(reason);
     }
     let store = match state_exec(&state) {
         Ok(s) => s,
@@ -685,6 +815,9 @@ pub async fn complete(
     let (artifact_id, sha, size) = if has_result {
         // 内联结果：worker 把 canonical 文档直接放在 complete 里（短音频走这条路）。
         let result = body.get("result").cloned().unwrap_or(Value::Null);
+        if let Err(reason) = validate_canonical_v2(&result) {
+            return invalid(reason);
+        }
         // serde_json 默认 Map 是 BTreeMap，键本身有序，所以 to_vec 出来的就是 canonical 形态。
         let bytes = match serde_json::to_vec(&result) {
             Ok(b) => b,
@@ -1002,5 +1135,69 @@ pub async fn admin_job_command(
         )
             .into_response(),
         None => err(404, "not_found", "no command for this job", json!({})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid() -> Value {
+        json!({
+            "text": "hello world",
+            "language": "en",
+            "segments": [{
+                "text": "hello",
+                "start": 0.0,
+                "end": 1.0,
+                "speaker": "S1",
+                "words": [
+                    {"text": "hello", "start": 0.0, "end": 0.5, "speaker": "S1"}
+                ]
+            }],
+            "alignment_precision": "word",
+            "backend": "synthetic",
+            "model": "synthetic-v1",
+            "schema_version": "2"
+        })
+    }
+
+    #[test]
+    fn canonical_result_v2_is_accepted() {
+        assert_eq!(validate_canonical_v2(&valid()), Ok(()));
+    }
+
+    #[test]
+    fn canonical_result_v1_is_rejected() {
+        let mut document = valid();
+        document["schema_version"] = json!("1");
+        assert!(validate_canonical_v2(&document).is_err());
+    }
+
+    #[test]
+    fn word_precision_requires_a_timed_word() {
+        let mut document = valid();
+        document["alignment_precision"] = json!("segment");
+        document["segments"][0]["words"] = json!([]);
+        assert_eq!(validate_canonical_v2(&document), Ok(()));
+
+        document["alignment_precision"] = json!("word");
+        assert!(validate_canonical_v2(&document).is_err());
+    }
+
+    #[test]
+    fn word_timing_is_required() {
+        let mut document = valid();
+        document["segments"][0]["words"][0] = json!({"text": "hello"});
+        assert!(validate_canonical_v2(&document).is_err());
+        document["segments"][0]["words"][0] = json!({"text": "hello", "start": 0.0, "end": null});
+        assert!(validate_canonical_v2(&document).is_err());
+    }
+
+    #[test]
+    fn unknown_canonical_keys_are_rejected() {
+        let mut document = valid();
+        document["unexpected"] = json!(true);
+        assert!(validate_canonical_v2(&document).is_err());
     }
 }

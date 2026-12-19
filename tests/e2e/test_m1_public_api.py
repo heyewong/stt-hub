@@ -272,7 +272,7 @@ def _complete_job(
             "alignment_precision": "segment",
             "backend": "nyralei",
             "model": "whisperx-large-v3",
-            "schema_version": "1",
+            "schema_version": "2",
         }
     ).encode("utf-8")
 

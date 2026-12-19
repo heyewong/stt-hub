@@ -288,7 +288,7 @@ def test_invalid_timing_fixture_must_be_rejected_not_repaired(invalid_timing):
                 "alignment_precision": "none",
                 "backend": "nyralei",
                 "model": "whisperx-large-v3",
-                "schema_version": "1",
+                "schema_version": "2",
             }
         )
 
@@ -307,7 +307,7 @@ def test_missing_upstream_timing_is_not_repaired_to_zero(invalid_timing):
             "alignment_precision": "none",
             "backend": "nyralei",
             "model": "whisperx-large-v3",
-            "schema_version": "1",
+            "schema_version": "2",
         }
     )
     normalized = result["segments"][0]

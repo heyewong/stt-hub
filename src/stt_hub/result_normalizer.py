@@ -267,9 +267,57 @@ def _nested_arrays(envelope: Mapping[str, Any]) -> tuple[list[Any], list[Any]]:
     return segments, word_segments
 
 
-def _canonical_segments(segments: list[Any]) -> list[dict[str, Any]]:
-    """Translate the upstream segment array, preserving timing exactly."""
+def _canonical_words(raw_words: Any) -> list[dict[str, Any]]:
+    """Translate upstream word objects onto the canonical v2 word shape."""
+    if not isinstance(raw_words, list):
+        return []
+    words: list[dict[str, Any]] = []
+    for raw in raw_words:
+        if not isinstance(raw, Mapping):
+            continue
+        text = raw.get("word")
+        if not isinstance(text, str):
+            text = raw.get("text")
+        if not isinstance(text, str) or not text:
+            continue
+        word: dict[str, Any] = {"text": text}
+        for key in ("start", "end"):
+            number = _finite_number(raw.get(key))
+            if number is not None:
+                word[key] = number
+        if "start" not in word or "end" not in word:
+            # Word-level alignment needs both endpoints; incomplete words are
+            # not published as v2 word timing and are never padded with 0.
+            continue
+        speaker = _speaker_of(raw)
+        if speaker is not None:
+            word["speaker"] = speaker
+        words.append(word)
+    return words
+
+
+def _segment_words(raw: Mapping[str, Any], flat_words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Use the segment's own words, else the flat upstream words in its span."""
+    if "words" in raw:
+        return _canonical_words(raw.get("words"))
+    start = _finite_number(raw.get("start"))
+    end = _finite_number(raw.get("end"))
+    if start is None or end is None:
+        return []
+    return [
+        word
+        for word in flat_words
+        if _finite_number(word.get("start")) is not None
+        and start <= _finite_number(word.get("start")) <= end
+    ]
+
+
+def _canonical_segments(
+    segments: list[Any], flat_words: list[Any]
+) -> list[dict[str, Any]]:
+    """Translate the upstream segment array, preserving timing and words."""
     canonical: list[dict[str, Any]] = []
+    canonical_flat_words = _canonical_words(flat_words)
     for index, raw in enumerate(segments):
         if not isinstance(raw, Mapping):
             raise ResultNormalizationError(f"upstream segment {index} is not an object")
@@ -288,7 +336,20 @@ def _canonical_segments(segments: list[Any]) -> list[dict[str, Any]]:
             if number is not None:
                 segment[key] = number
         segment["speaker"] = _speaker_of(raw)
+        words = _segment_words(raw, canonical_flat_words)
+        if words:
+            segment["words"] = words
         canonical.append(segment)
+    if (
+        len(canonical) == 1
+        and canonical_flat_words
+        and isinstance(segments[0], Mapping)
+        and "words" not in segments[0]
+    ):
+        # A one-segment upstream with only the flat word_segments array has no
+        # ambiguous home for its words; keep them on that segment rather than
+        # discarding the timing that the upstream actually returned.
+        canonical[0]["words"] = canonical_flat_words
     return canonical
 
 
@@ -303,18 +364,14 @@ def _has_finite_start(item: Mapping[str, Any]) -> bool:
     return _finite_number(item.get("start")) is not None
 
 
-def _alignment_precision(
-    canonical_segments: list[Mapping[str, Any]], word_segments: list[Any]
-) -> str:
+def _alignment_precision(canonical_segments: list[Mapping[str, Any]]) -> str:
     """Classify what the upstream actually aligned (never ``char``).
 
-    The order is fixed by the PRD's own vocabulary:
+    The order is fixed by the contract's own vocabulary:
 
-    * ``word`` - word-level timings exist *and* at least one carries a usable
-      time. A ``word_segments`` array whose entries have no timing at all is not
-      word alignment: it proves the upstream produced words, not that it placed
-      them on the timeline, and claiming ``word`` there would overstate the
-      artifact;
+    * ``word`` - at least one canonical word carries both a finite start and
+      end. Words that only carry text (or only one endpoint) are not word
+      alignment and do not claim the higher precision;
     * ``segment`` - no usable word timing, but at least one segment carries
       **both** endpoints. A segment with only a start is not a segment-aligned
       interval: the facade cannot state where it ends, and saying ``segment``
@@ -323,9 +380,14 @@ def _alignment_precision(
       a document whose timings are missing, and it is what stops a downstream
       consumer from treating timestamps as authoritative.
     """
-    for word in word_segments:
-        if isinstance(word, Mapping) and _has_finite_start(word):
-            return ALIGNMENT_WORD
+    for segment in canonical_segments:
+        for word in segment.get("words", []):
+            if (
+                isinstance(word, Mapping)
+                and _has_finite_start(word)
+                and _finite_number(word.get("end")) is not None
+            ):
+                return ALIGNMENT_WORD
     for segment in canonical_segments:
         if _has_complete_timing(segment):
             return ALIGNMENT_SEGMENT
@@ -364,8 +426,8 @@ def canonical_result_from_envelope(
         raise ResultNormalizationError("upstream result text is unreasonably large")
 
     raw_segments, word_segments = _nested_arrays(envelope)
-    canonical_segments = _canonical_segments(raw_segments)
-    precision = _alignment_precision(canonical_segments, word_segments)
+    canonical_segments = _canonical_segments(raw_segments, word_segments)
+    precision = _alignment_precision(canonical_segments)
 
     try:
         canonical = validate_canonical_result(

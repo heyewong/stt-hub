@@ -230,16 +230,17 @@ code→HTTP/retryable 单一映射整体 keep（C01；`server/errors.py` 为唯�
 | `message` 字段 | 固定安全摘要，无 URL/token/路径/正文 | keep | C05；B12 | 保留；新失败类别的 message 同样不得引用源 URL/私有路径 |
 | `STATUS_TO_CODE` 路由层映射 | 404/405/415/422/503 等 | keep | 快照 §5 | 保留（`/internal/*` 用**独立** internal 错误码，协议 §6，不得混入 public 词汇） |
 
-## 8. Canonical result 与 artifact schema
+## 8. Canonical result v2 与 artifact schema
 
 | 项目 | 当前实测形状（快照 §7） | 处置 | 理由 | J5 动作 |
 | --- | --- | --- | --- | --- |
 | 顶层字段 | `text`/`language`/`segments`/`alignment_precision`/`backend`/`model`/`schema_version` | keep | C01 result API；C04 | 保留；`contracts.validate_canonical_result` 继续为唯一校验器 |
-| `schema_version` | 常量 `"1"`；`jobs.result_schema_version` 默认 `'1'` | keep | C04「canonical schema_version 保留」 | 保留；升版须走版本/兼容策略 |
-| `alignment_precision` | `none`/`segment`/`word` | keep | C01 segment/word granularity | 保留；`char` 不在集合（PRD §6） |
+| `schema_version` | 常量 `"2"`；新结果 `jobs.result_schema_version='2'`，历史行可保留 `'1'` | change | C04「canonical schema_version 保留」 | 2026-12-19 硬切换：只接受 v2，不做 v1/v2 双跑或回退 |
+| `alignment_precision` | `none`/`segment`/`word` | keep | C01 segment/word granularity | 保留；有带完整 start/end 的 word 时必须是 `word`，`word` 必须有这样的 word |
 | segment `text` | 必需 string | keep | C04 | 保留 |
 | segment `start`/`end` | 缺失或 `null` = timing 未知，**永不伪造为 0** | keep | C04；PRD §6「不伪造 timing」 | 保留；新 backend 同样不得补 0 |
 | segment `speaker` | string 或 null | keep | C01 speaker；C04 诚实标记 | 保留（无 diarize 时 `null`，不编造标签） |
+| segment `words` | 可选数组；word 必填 `text`/`start`/`end`，可选 `speaker` | add | canonical v2 词级 timing 与 word speaker | 仅在真实产出带完整时轴的词级 alignment 时出现；无 word 数据不伪造 |
 | `backend` | provider-neutral 字符串 | keep-semantics-change | C04/C06 能力必须真实 | 新链路填真实后端标识（如 whisperx adapter 名），**不**填 `nyralei` |
 | `model` | 规范 model 标识 | keep | C06 provenance | 保留并 pin 可追踪（C04 provenance） |
 | 未知 key | 显式重建，不进入 canonical 文档 | keep | 快照 §7 | 保留 |
@@ -306,9 +307,10 @@ code→HTTP/retryable 单一映射整体 keep（C01；`server/errors.py` 为唯�
    `contracts.ERROR_CODES == ERROR_SPECS.keys()`；envelope 恰含
    `code`/`message`/`retryable`/`request_id`；`message` 不含 URL/token/路径/正文。
 9. **result/artifact schema**：`validate_canonical_result` 与
-   `tests/contracts/fixtures/program/result-v1.schema.json` 一致；
+   `tests/contracts/fixtures/program/result-v2.schema.json` 一致；v1 文档拒绝；
    segment 缺 timing 或 `null` 都保持未知（不补 0）；`speaker` 为 string|null；
-   `alignment_precision` 不含 `char`；未知顶层 key 不进入 canonical 文档。
+   `words[]` 的 timing 与 speaker 只在真实数据存在时出现；`alignment_precision`
+   不含 `char`；未知顶层 key 不进入 canonical 文档。
 10. **options 冻结**：`char` → `400 unsupported_option`；`response_format`/granularity 枚举与
     上限/`limit` 范围/`cursor` 不透明性；`metadata` ≤8192 字节且回显一致。
 11. **source 安全**：空 allowlist 拒绝一切；内网/回环/allowlist 外拒绝；

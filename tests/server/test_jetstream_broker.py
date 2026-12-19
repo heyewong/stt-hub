@@ -721,7 +721,7 @@ def test_max_deliver_exhaustion_settles_terminally_and_keeps_a_completed_job(
         database,
         attempt_id=begin_result.attempt_id,
         file_store=files,
-        inline_result_json='{"text":"placeholder","language":"zh","segments":[],"alignment_precision":"none","backend":"synthetic","model":"synthetic-v1","schema_version":"1"}',
+        inline_result_json='{"text":"placeholder","language":"zh","segments":[],"alignment_precision":"none","backend":"synthetic","model":"synthetic-v1","schema_version":"2"}',
     )
     assert submitted.accepted
     assert database.get_job(done["job"]["id"])["status"] == "completed"

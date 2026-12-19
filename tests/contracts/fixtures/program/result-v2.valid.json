@@ -1,0 +1,25 @@
+{
+  "text": "placeholder transcript body",
+  "language": "zh",
+  "alignment_precision": "word",
+  "backend": "whisperx",
+  "model": "whisperx-large-v3",
+  "schema_version": "2",
+  "segments": [
+    {
+      "text": "placeholder segment one",
+      "start": 0.0,
+      "end": 1.25,
+      "speaker": "SPEAKER_00",
+      "words": [
+        {
+          "text": "placeholder",
+          "start": 0.0,
+          "end": 0.5,
+          "speaker": "SPEAKER_00"
+        }
+      ]
+    },
+    { "text": "placeholder segment two", "start": null, "end": null, "speaker": null }
+  ]
+}

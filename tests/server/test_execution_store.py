@@ -65,7 +65,7 @@ def canonical_result(text: str = "placeholder") -> str:
                 "alignment_precision": "segment",
                 "backend": "synthetic",
                 "model": "synthetic-v1",
-                "schema_version": "1",
+                "schema_version": "2",
             }
         )
     )
@@ -1895,10 +1895,10 @@ def test_a_completed_job_is_never_missing_its_artifact_across_the_schema(tmp_pat
 _NON_CANONICAL_PAYLOADS = (
     ("not-json", b"this is not json at all"),
     ("json-but-not-object", b'["text"]'),
-    ("wrong-schema-version", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"2"}'),
-    ("unknown-top-level-key", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1","surprise":1}'),
-    ("missing-language", b'{"text":"t","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
-    ("segments-not-a-list", b'{"text":"t","language":"zh","segments":{},"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
+    ("wrong-schema-version", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
+    ("unknown-top-level-key", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"2","surprise":1}'),
+    ("missing-language", b'{"text":"t","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"2"}'),
+    ("segments-not-a-list", b'{"text":"t","language":"zh","segments":{},"alignment_precision":"none","backend":"b","model":"m","schema_version":"2"}'),
 )
 
 

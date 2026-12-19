@@ -2,7 +2,7 @@
 
 The profile is intentionally a small translation layer around the canonical
 async execution plane.  It validates the consumer's multipart options and
-maps a durable ``result-v1`` document into the response shape PlugScribe
+maps a durable canonical v2 result document into the response shape PlugScribe
 already parses.  It does not own a Job, queue, retry loop, or inference path.
 """
 
@@ -135,13 +135,14 @@ def normalise_speech_form(form: Mapping[str, Any]) -> tuple[dict[str, Any], Spee
 
 
 def speech_response_from_canonical(document: Mapping[str, Any]) -> dict[str, Any]:
-    """Map canonical ``result-v1`` to the P0 ``verbose_json`` response.
+    """Map canonical result v2 to the P0 ``verbose_json`` response.
 
     Timing is copied only when it is a finite number.  Missing timing is
     represented explicitly as ``null`` and produces ``duration: null`` when no
     segment has a usable end; no zero timestamp or guessed duration is created.
     Speaker labels are opaque diarization labels, and ``n_speakers`` counts
-    distinct non-null labels (or is ``null`` when none were returned).
+    distinct non-null labels (or is ``null`` when none were returned). Word
+    timing is passed through when the canonical segment actually carries it.
     """
 
     if not isinstance(document, Mapping):
@@ -168,15 +169,35 @@ def speech_response_from_canonical(document: Mapping[str, Any]) -> dict[str, Any
             speakers.add(speaker)
         if end_value is not None and end_value >= 0:
             ends.append(end_value)
-        segments.append(
-            {
-                "id": index,
-                "text": raw["text"],
-                "start": start_value,
-                "end": end_value,
-                "speaker": speaker,
-            }
-        )
+        segment: dict[str, Any] = {
+            "id": index,
+            "text": raw["text"],
+            "start": start_value,
+            "end": end_value,
+            "speaker": speaker,
+        }
+        if "words" in raw:
+            word_items: list[dict[str, Any]] = []
+            raw_words = raw.get("words")
+            if isinstance(raw_words, list):
+                for word in raw_words:
+                    if not isinstance(word, Mapping) or not isinstance(word.get("text"), str):
+                        continue
+                    word_entry: dict[str, Any] = {"text": word["text"]}
+                    for field_name in ("start", "end"):
+                        value = word.get(field_name)
+                        if (
+                            isinstance(value, (int, float))
+                            and not isinstance(value, bool)
+                            and math.isfinite(float(value))
+                        ):
+                            word_entry[field_name] = float(value)
+                    word_speaker = word.get("speaker")
+                    if isinstance(word_speaker, str) and word_speaker:
+                        word_entry["speaker"] = word_speaker
+                    word_items.append(word_entry)
+            segment["words"] = word_items
+        segments.append(segment)
 
     return {
         "text": text,

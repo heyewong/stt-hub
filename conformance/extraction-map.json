@@ -146,7 +146,7 @@
  {
   "group": "contracts",
   "file": "test_contracts.py",
-  "test": "test_all_m1_alignment_precisions_are_accepted",
+  "test": "test_all_alignment_precisions_are_accepted",
   "bucket": "spec-data"
  },
  {
@@ -164,7 +164,7 @@
  {
   "group": "contracts",
   "file": "test_contracts.py",
-  "test": "test_schema_version_must_be_exactly_1",
+  "test": "test_schema_version_must_be_exactly_2",
   "bucket": "spec-data"
  },
  {
@@ -746,31 +746,25 @@
  {
   "group": "contracts",
   "file": "test_word_timestamps_semantics.py",
-  "test": "test_the_capability_derivation_never_requests_word_timestamps",
+  "test": "test_a_word_request_becomes_a_required_capability",
   "bucket": "spec-data"
  },
  {
   "group": "contracts",
   "file": "test_word_timestamps_semantics.py",
-  "test": "test_speaker_bounds_still_derive_a_real_diarization_requirement",
+  "test": "test_word_and_diarization_requirements_coexist",
   "bucket": "spec-data"
  },
  {
   "group": "contracts",
   "file": "test_word_timestamps_semantics.py",
-  "test": "test_the_canonical_options_have_no_word_granularity_field",
+  "test": "test_segment_granularity_does_not_require_word_timing",
   "bucket": "spec-data"
  },
  {
   "group": "contracts",
   "file": "test_word_timestamps_semantics.py",
-  "test": "test_the_openai_word_granularity_is_a_recorded_preference_not_a_capability",
-  "bucket": "spec-data"
- },
- {
-  "group": "contracts",
-  "file": "test_word_timestamps_semantics.py",
-  "test": "test_a_word_granularity_command_payload_carries_no_word_capability",
+  "test": "test_word_capability_is_written_into_the_command_payload",
   "bucket": "spec-data"
  },
  {
@@ -788,7 +782,13 @@
  {
   "group": "contracts",
   "file": "test_word_timestamps_semantics.py",
-  "test": "test_the_decision_and_its_reason_stay_documented",
+  "test": "test_the_v2_word_contract_is_documented",
+  "bucket": "spec-data"
+ },
+ {
+  "group": "contracts",
+  "file": "test_word_timestamps_semantics.py",
+  "test": "test_word_timing_is_rendered_in_compatibility_profiles",
   "bucket": "spec-data"
  },
  {

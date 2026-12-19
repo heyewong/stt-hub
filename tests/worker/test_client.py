@@ -217,7 +217,7 @@ def test_the_worker_client_drives_the_real_internal_api(tmp_path: Path) -> None:
                     "alignment_precision": "none",
                     "backend": "synthetic",
                     "model": "synthetic-v1",
-                    "schema_version": "1",
+                    "schema_version": "2",
                 },
             )
             recovery = await client.command(command_id)

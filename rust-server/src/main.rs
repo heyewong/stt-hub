@@ -228,12 +228,13 @@ fn canonical_result(job: &Job) -> Value {
         "backend": "whisperx",
         "language": job.language.clone().unwrap_or_else(|| "zh".to_string()),
         "model": job.model.clone().unwrap_or_else(|| "whisperx-large-v3".to_string()),
-        "schema_version": "1",
+        "schema_version": "2",
         "segments": [{
             "end": 0.959,
             "speaker": Value::Null,
             "start": 0.2,
             "text": SEGMENT_TEXT,
+            "words": [],
         }],
         "text": SEGMENT_TEXT,
     })
@@ -894,13 +895,17 @@ fn speech_response_from_canonical(document: &Value) -> Result<Value, ()> {
                 speakers.push(label.clone());
             }
         }
-        segments.push(json!({
+        let mut segment = json!({
             "id": index,
             "text": segment_text,
             "start": start,
             "end": end,
             "speaker": speaker,
-        }));
+        });
+        if let Some(words) = raw.get("words").and_then(Value::as_array) {
+            segment["words"] = Value::Array(words.clone());
+        }
+        segments.push(segment);
     }
 
     Ok(json!({
@@ -1038,11 +1043,31 @@ fn persist_source(state: &AppState, job: &mut crate::storage::Job, bytes: &[u8])
 ///
 /// 消息体只带路由元数据，不带音频、不带路径、不带 token（规格 §3）：命令走 broker，
 /// broker 上的东西不该有能力泄漏用户内容。
+fn metadata_wants_word_timestamps(metadata: &Value) -> bool {
+    metadata
+        .get("openai")
+        .and_then(|preference| preference.get("timestamp_granularities"))
+        .and_then(Value::as_array)
+        .map(|values| values.iter().any(|value| value.as_str() == Some("word")))
+        .unwrap_or(false)
+}
+
+fn wants_word_timestamps(job: &Job) -> bool {
+    metadata_wants_word_timestamps(&job.metadata)
+}
+
 fn create_command_for(state: &AppState, job: &crate::storage::Job, lane: &str) {
     let Some(exec) = state.execution.clone() else {
         return;
     };
     let command_id = format!("cmd_{}", hex32());
+    let mut required: Vec<&str> = Vec::new();
+    if wants_word_timestamps(job) {
+        required.push("word_timestamps");
+    }
+    if job.diarize || job.min_speakers.is_some() || job.max_speakers.is_some() {
+        required.push("diarization");
+    }
     let mut payload = json!({
         "schema": "stt.command",
         "protocol_version": "1",
@@ -1052,7 +1077,7 @@ fn create_command_for(state: &AppState, job: &crate::storage::Job, lane: &str) {
         // 消费侧按 lane 选择 durable consumer；没有 lane 的旧命令默认走 GPU。
         // 这个字段不参与 worker 的能力判断，能力仍由 required_capabilities 决定。
         "lane": lane,
-        "required_capabilities": if job.diarize { vec!["diarization"] } else { Vec::<&str>::new() },
+        "required_capabilities": required,
     });
     if let Some(model) = &job.model {
         payload["model"] = json!(model);
@@ -2184,6 +2209,39 @@ mod tests {
         assert_eq!(mapped["segments"][0]["start"], Value::Null);
         assert_eq!(mapped["segments"][0]["end"], Value::Null);
         assert_eq!(mapped["segments"][0]["speaker"], json!("S1"));
+    }
+
+    #[test]
+    fn speech_response_passes_canonical_v2_words_through() {
+        let document = json!({
+            "text": "hello",
+            "language": "en",
+            "segments": [{
+                "text": "hello",
+                "start": 0.0,
+                "end": 1.0,
+                "speaker": "S1",
+                "words": [
+                    {"text": "hello", "start": 0.0, "end": 0.5, "speaker": "S1"}
+                ]
+            }],
+        });
+        let mapped = speech_response_from_canonical(&document).unwrap();
+        assert_eq!(
+            mapped["segments"][0]["words"][0],
+            json!({"text": "hello", "start": 0.0, "end": 0.5, "speaker": "S1"})
+        );
+    }
+
+    #[test]
+    fn metadata_word_granularity_is_a_capability_preference() {
+        assert!(metadata_wants_word_timestamps(&json!({
+            "openai": {"timestamp_granularities": ["word"]}
+        })));
+        assert!(!metadata_wants_word_timestamps(&json!({
+            "openai": {"timestamp_granularities": ["segment"]}
+        })));
+        assert!(!metadata_wants_word_timestamps(&json!({})));
     }
 
     #[test]

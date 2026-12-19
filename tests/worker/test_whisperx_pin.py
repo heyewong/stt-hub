@@ -139,12 +139,11 @@ def test_the_pin_document_records_the_real_gpu_run() -> None:
     )
 
 
-def test_the_pin_document_records_the_word_timestamps_decision() -> None:
+def test_the_pin_document_records_the_v2_word_timestamps_decision() -> None:
     text = PIN_DOC_PATH.read_text(encoding="utf-8")
-    assert "NOT a hard requirement" in text, (
-        "the J6 decision to leave word_timestamps out of required_capabilities "
-        "must stay recorded; changing it is a decision, not a refactor"
-    )
+    assert "canonical result v2" in text
+    assert "hard requirement" in text
+    assert "word_timestamps" in text
 
 
 def test_the_pin_document_names_the_reused_poc_finding_and_its_limit() -> None:

@@ -48,7 +48,9 @@ J1 明确对象覆盖/版本缺失处理与 fingerprint，不假定 key 永远�
 worker 下载校验大小/hash（有声明时）；路径只使用隔离 task cache，不接受任意本地路径。
 Server 接受 result 时 schema/大小/hash 校验、原子 artifact 和短 DB transaction；
 DB commit/文件 rename 各崩溃点可恢复，不留下“completed 但 artifact 不存在”。
-canonical schema_version 保留；segment/word/speaker 缺失诚实标记，provenance pin 可追踪。
+canonical schema_version 保留（当前 v2）；`segments[].words[]` 只在真实 word timing 存在时
+出现，`alignment_precision=word` 必须由带完整时轴的 word 支撑；segment/word/speaker 缺失
+诚实标记，provenance pin 可追踪。
 结果在配置的保留窗内是唯一权威副本；到期后只回收内容，Job 行与幂等记录保留，
 result/artifact 读取返回 404。STT-Hub 不承担长期归档；调用方必须在窗口内取走并
 自行持久化，资产级的存储与版本由消费方负责。

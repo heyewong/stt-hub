@@ -122,7 +122,7 @@ def test_completed_idempotent_replay_returns_minimax_shape(tmp_path: Path) -> No
             "alignment_precision": "segment",
             "backend": "synthetic",
             "model": "synthetic-v1",
-            "schema_version": "1",
+            "schema_version": "2",
             "segments": [
                 {"text": "hello", "start": 0.0, "end": 1.2, "speaker": "S1"},
                 {"text": "from J10", "start": 1.2, "end": 2.7, "speaker": "S2"},

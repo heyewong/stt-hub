@@ -247,19 +247,19 @@ VALID_RESULT = {
     "alignment_precision": "segment",
     "backend": "nyralei",
     "model": "whisperx-large-v3",
-    "schema_version": "1",
+    "schema_version": "2",
 }
 
 
 def test_schema_version_constant():
-    assert c.SCHEMA_VERSION == "1"
+    assert c.SCHEMA_VERSION == "2"
     assert c.ALIGNMENT_PRECISIONS == {"none", "segment", "word"}
 
 
 def test_validate_canonical_result_accepts_a_valid_document():
     result = c.validate_canonical_result(VALID_RESULT)
     assert result["text"] == "text-1"
-    assert result["schema_version"] == "1"
+    assert result["schema_version"] == "2"
     assert result["alignment_precision"] == "segment"
     assert result["backend"] == "nyralei"
     assert result["model"] == "whisperx-large-v3"
@@ -275,7 +275,7 @@ def test_validate_canonical_result_does_not_mutate_input():
         "alignment_precision": "none",
         "backend": "nyralei",
         "model": "m",
-        "schema_version": "1",
+        "schema_version": "2",
     }
     snapshot = {"text": "", "language": "en", "segments": [{"text": "text-1"}]}
     c.validate_canonical_result(source)
@@ -292,17 +292,90 @@ def test_empty_text_and_empty_segments_are_valid():
             "alignment_precision": "none",
             "backend": "nyralei",
             "model": "whisperx-large-v3",
-            "schema_version": "1",
+            "schema_version": "2",
         }
     )
     assert result["text"] == ""
     assert result["segments"] == []
 
 
-@pytest.mark.parametrize("precision", ["none", "segment", "word"])
-def test_all_m1_alignment_precisions_are_accepted(precision):
+@pytest.mark.parametrize("precision", ["none", "segment"])
+def test_all_alignment_precisions_are_accepted(precision):
     result = c.validate_canonical_result({**VALID_RESULT, "alignment_precision": precision})
     assert result["alignment_precision"] == precision
+
+
+def test_word_precision_requires_at_least_one_timed_word():
+    document = {
+        **VALID_RESULT,
+        "alignment_precision": "word",
+        "segments": [
+            {
+                "text": "text-1",
+                "speaker": None,
+                "words": [
+                    {"text": "text", "start": 0.0, "end": 0.5, "speaker": "SPEAKER_00"}
+                ],
+            }
+        ],
+    }
+    result = c.validate_canonical_result(document)
+    assert result["alignment_precision"] == "word"
+    assert result["segments"][0]["words"] == [
+        {"text": "text", "start": 0.0, "end": 0.5, "speaker": "SPEAKER_00"}
+    ]
+
+
+def test_word_precision_rejects_untimed_words():
+    document = {
+        **VALID_RESULT,
+        "alignment_precision": "word",
+        "segments": [
+            {
+                "text": "text-1",
+                "speaker": None,
+                "words": [{"text": "text", "start": 0.0}],
+            }
+        ],
+    }
+    with pytest.raises(ValueError):
+        c.validate_canonical_result(document)
+
+
+def test_timed_words_require_word_precision():
+    document = {
+        **VALID_RESULT,
+        "alignment_precision": "segment",
+        "segments": [
+            {
+                "text": "text-1",
+                "speaker": None,
+                "words": [{"text": "text", "start": 0.0, "end": 0.5}],
+            }
+        ],
+    }
+    with pytest.raises(ValueError):
+        c.validate_canonical_result(document)
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        {},
+        "word",
+        [{"start": 0.0, "end": 0.5}],
+        [{"text": "text", "start": 0.0}],
+        [1],
+    ],
+)
+def test_word_shape_is_validated(words):
+    document = {
+        **VALID_RESULT,
+        "alignment_precision": "segment",
+        "segments": [{"text": "text-1", "speaker": None, "words": words}],
+    }
+    with pytest.raises(ValueError):
+        c.validate_canonical_result(document)
 
 
 @pytest.mark.parametrize("precision", ["char", "CHAR", "words", "", None, "segment "])
@@ -317,8 +390,8 @@ def test_char_alignment_belongs_to_m2_not_m1():
         c.validate_canonical_result({**VALID_RESULT, "alignment_precision": "char"})
 
 
-@pytest.mark.parametrize("schema_version", ["2", "1.0", 1, "", None, "01"])
-def test_schema_version_must_be_exactly_1(schema_version):
+@pytest.mark.parametrize("schema_version", ["1", "3", "2.0", 2, "", None, "02"])
+def test_schema_version_must_be_exactly_2(schema_version):
     with pytest.raises(ValueError):
         c.validate_canonical_result({**VALID_RESULT, "schema_version": schema_version})
 
@@ -409,7 +482,7 @@ def test_missing_timing_round_trips_without_zero():
         "alignment_precision": "none",
         "backend": "nyralei",
         "model": "whisperx-large-v3",
-        "schema_version": "1",
+        "schema_version": "2",
     }
     result = c.validate_canonical_result(document)
     assert result["segments"][0] == {"text": "text-1", "speaker": None}

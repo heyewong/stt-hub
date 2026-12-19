@@ -7,8 +7,9 @@ result document, and it produces the response body the caller asked for.
 The synchronous profile is opt-in.  Its default ``response_format=json`` returns
 ``{"text": ...}``; ``text`` returns plain text, ``srt`` renders persisted
 segments, and ``verbose_json`` keeps only fields the canonical result can
-honestly supply.  Missing segment timing stays ``null`` in ``verbose_json`` and
-is a hard refusal for ``srt`` - a zero timestamp would be fabricated.
+honestly supply, including optional word timing carried by canonical v2.
+Missing segment timing stays ``null`` in ``verbose_json`` and is a hard refusal
+for ``srt`` - a zero timestamp would be fabricated.
 """
 
 from __future__ import annotations
@@ -101,6 +102,8 @@ def render_response(
             }
             if segment["speaker"] is not None:
                 rendered["speaker"] = segment["speaker"]
+            if "words" in segment:
+                rendered["words"] = segment["words"]
             segments.append(rendered)
         return "application/json", {
             "task": "transcribe",

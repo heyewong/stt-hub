@@ -53,7 +53,9 @@ from stt_hub.worker.whisperx_backend import (
 # --------------------------------------------------------------------------- #
 
 
-def segments(*, with_timing: bool = True, speaker: str | None = None) -> tuple[dict, ...]:
+def segments(
+    *, with_timing: bool = True, speaker: str | None = None, with_words: bool = False
+) -> tuple[dict, ...]:
     entries = []
     for index in range(2):
         entry: dict = {"text": f"segment {index + 1}"}
@@ -65,6 +67,15 @@ def segments(*, with_timing: bool = True, speaker: str | None = None) -> tuple[d
             entry["end"] = None
         if speaker is not None:
             entry["speaker"] = speaker
+        if with_words and with_timing:
+            word: dict = {
+                "word": f"word {index + 1}",
+                "start": entry["start"],
+                "end": entry["end"],
+            }
+            if speaker is not None:
+                word["speaker"] = speaker
+            entry["words"] = [word]
         entries.append(entry)
     return tuple(entries)
 
@@ -86,7 +97,7 @@ class StubPipeline:
         self._output = output or PipelineOutput(
             text="hello world",
             language="zh",
-            segments=segments(speaker="SPEAKER_00"),
+            segments=segments(speaker="SPEAKER_00", with_words=True),
             alignment="word",
         )
         self._error = error
@@ -332,15 +343,18 @@ def test_missing_timing_stays_unknown_and_is_never_coerced_to_zero() -> None:
     )
     instance, _ = backend(pipeline=StubPipeline(output=output))
     instance.load()
-    document, _ = run(instance)
+    document, _ = run(
+        instance,
+        request(required_capabilities=(), word_timestamps=False),
+    )
     assert document["alignment_precision"] == "none"
     for segment in document["segments"]:
         assert "start" not in segment and "end" not in segment
 
 
-def test_word_precision_requires_word_alignment_to_have_run() -> None:
-    # The stub claims word alignment, but the request did not ask for it and no
-    # word stage ran: the adapter must not over-claim.
+def test_word_precision_requires_real_word_timing() -> None:
+    # The stub claims word alignment but produced only segment timing. A result
+    # without timed words must not over-claim word precision.
     output = PipelineOutput(
         text="a", language="zh", segments=segments(with_timing=True), alignment="word"
     )
@@ -352,15 +366,16 @@ def test_word_precision_requires_word_alignment_to_have_run() -> None:
     assert document["alignment_precision"] == "segment"
 
 
-def test_a_lying_pipeline_cannot_put_word_precision_on_the_wire() -> None:
-    # Claims word alignment but produced no timing at all: downgrade, do not trust.
+def test_a_requested_word_alignment_without_words_is_refused() -> None:
     output = PipelineOutput(
         text="a", language="zh", segments=segments(with_timing=False), alignment="word"
     )
     instance, _ = backend(pipeline=StubPipeline(output=output))
     instance.load()
-    document, _ = run(instance)
-    assert document["alignment_precision"] == "none"
+    with pytest.raises(BackendError) as caught:
+        run(instance)
+    assert caught.value.error_class == "invalid_input"
+    assert caught.value.retryable is False
 
 
 def test_a_non_numeric_timing_is_a_permanent_invalid_input() -> None:

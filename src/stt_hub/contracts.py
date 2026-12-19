@@ -4,11 +4,11 @@ This module is the single source of truth for the public `stt-hub` contract.
 It is deliberately standard-library only and free of FastAPI/Pydantic imports so
 that CLI tools, workers-free tests and offline fixtures can reuse it.
 
-Architecture boundary (see `AGENTS.md` and `docs/m1/prd.md`):
+Architecture boundary (see `AGENTS.md` and `docs/program/`):
 
-* Nyralei API + Kafka is the execution plane. `stt-hub` is a thin northbound
-  facade and never exposes or implements worker register/heartbeat/claim/lease/
-  start/progress/complete/fail semantics.
+* The execution plane is the JetStream command/attempt protocol; `stt-hub` is
+  the northbound facade and never exposes worker registration/claim/lease/
+  progress/complete/fail semantics as public API.
 * The external job state set is exactly :data:`FACADE_STATES`. There is no
   `assigned` state, no `worker_id`, no lease and no attempt/max_attempts
   semantics in the public contract.
@@ -145,9 +145,9 @@ def error_envelope(
 # Canonical result
 # --------------------------------------------------------------------------- #
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
-#: M1 alignment precisions. `char` belongs to M2 (`return_char_alignments`).
+#: Canonical alignment precisions. `char` belongs to a later capability.
 ALIGNMENT_PRECISIONS = frozenset({"none", "segment", "word"})
 
 #: Top-level canonical result fields. Nyralei's nested
@@ -163,31 +163,50 @@ _REQUIRED_RESULT_FIELDS = (
     "schema_version",
 )
 
-def _check_timing(segment: dict[str, Any], field: str) -> None:
-    """Validate one segment timing value in place.
+def _check_timing(item: dict[str, Any], field: str, *, owner: str = "segment") -> None:
+    """Validate one timing value in place.
 
     A missing ``start``/``end`` key and an explicit ``null`` are both valid and
     mean "timing unknown". Unknown timing is never coerced to ``0``: faking a
     timestamp would be silently wrong for subtitle output. Callers keep the
     original value and decide what to persist; this helper only rejects.
     """
-    if field not in segment:
+    if field not in item:
         return
-    value = segment[field]
+    value = item[field]
     if value is None:
         return
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"segment.{field} must be a number or null")
+        raise ValueError(f"{owner}.{field} must be a number or null")
     if not math.isfinite(value):
-        raise ValueError(f"segment.{field} must be finite")
+        raise ValueError(f"{owner}.{field} must be finite")
+
+
+def _has_word_timing(segments: list[dict[str, Any]]) -> bool:
+    """True when at least one word carries both finite endpoints."""
+    for segment in segments:
+        for word in segment.get("words", []):
+            start = word.get("start")
+            end = word.get("end")
+            if (
+                isinstance(start, (int, float))
+                and not isinstance(start, bool)
+                and math.isfinite(start)
+                and isinstance(end, (int, float))
+                and not isinstance(end, bool)
+                and math.isfinite(end)
+            ):
+                return True
+    return False
 
 
 def validate_canonical_result(value: Any) -> dict[str, Any]:
-    """Validate and normalize a facade canonical result document.
+    """Validate and normalize a facade canonical result v2 document.
 
-    Returns a new dict with every documented field present. Raises
-    :class:`ValueError` for anything that is not the M1 canonical shape.
-    The input mapping is never mutated.
+    Returns a new dict with every documented field present and only the
+    documented optional fields that were supplied. Raises :class:`ValueError`
+    for anything that is not the canonical v2 shape. The input mapping is
+    never mutated.
     """
     if not isinstance(value, dict):
         raise ValueError("canonical result must be an object")
@@ -228,12 +247,49 @@ def validate_canonical_result(value: Any) -> dict[str, Any]:
         segment_text = segment["text"]
         if not isinstance(segment_text, str):
             raise ValueError(f"segments[{index}].text must be a string")
-        _check_timing(segment, "start")
-        _check_timing(segment, "end")
+        _check_timing(segment, "start", owner=f"segments[{index}]")
+        _check_timing(segment, "end", owner=f"segments[{index}]")
 
         speaker = segment.get("speaker")
         if speaker is not None and not isinstance(speaker, str):
             raise ValueError(f"segments[{index}].speaker must be a string or null")
+
+        raw_words = segment.get("words", [])
+        if not isinstance(raw_words, list):
+            raise ValueError(f"segments[{index}].words must be an array")
+        normalized_words: list[dict[str, Any]] = []
+        for word_index, word in enumerate(raw_words):
+            if not isinstance(word, dict):
+                raise ValueError(
+                    f"segments[{index}].words[{word_index}] must be an object"
+                )
+            if "text" not in word:
+                raise ValueError(
+                    f"segments[{index}].words[{word_index}].text is required"
+                )
+            word_text = word["text"]
+            if not isinstance(word_text, str):
+                raise ValueError(
+                    f"segments[{index}].words[{word_index}].text must be a string"
+                )
+            owner = f"segments[{index}].words[{word_index}]"
+            if "start" not in word or "end" not in word:
+                raise ValueError(f"{owner}.start and end are required")
+            _check_timing(word, "start", owner=owner)
+            _check_timing(word, "end", owner=owner)
+            if word["start"] is None or word["end"] is None:
+                raise ValueError(f"{owner}.start and end must be numbers")
+            word_speaker = word.get("speaker")
+            if word_speaker is not None and not isinstance(word_speaker, str):
+                raise ValueError(f"{owner}.speaker must be a string or null")
+            normalized_word: dict[str, Any] = {
+                "text": word_text,
+                "start": word["start"],
+                "end": word["end"],
+            }
+            if "speaker" in word:
+                normalized_word["speaker"] = word_speaker
+            normalized_words.append(normalized_word)
 
         # Rebuild explicitly: missing timing stays missing (never 0), and no
         # unknown keys are propagated into the canonical document.
@@ -242,7 +298,19 @@ def validate_canonical_result(value: Any) -> dict[str, Any]:
             if field in segment and segment[field] is not None:
                 normalized_segment[field] = segment[field]
         normalized_segment["speaker"] = speaker
+        if "words" in segment:
+            normalized_segment["words"] = normalized_words
         normalized_segments.append(normalized_segment)
+
+    has_word_timing = _has_word_timing(normalized_segments)
+    if precision == "word" and not has_word_timing:
+        raise ValueError(
+            "result.alignment_precision 'word' requires at least one timed word"
+        )
+    if precision != "word" and has_word_timing:
+        raise ValueError(
+            "result contains timed words; alignment_precision must be 'word'"
+        )
 
     return {
         "text": text,

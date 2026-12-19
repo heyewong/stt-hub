@@ -299,7 +299,7 @@ async def complete_directly(server: ServerProcess, attempt_id: str, text: str) -
                 "alignment_precision": "none",
                 "backend": "synthetic",
                 "model": "synthetic-v1",
-                "schema_version": "1",
+                "schema_version": "2",
             },
         )
     finally:

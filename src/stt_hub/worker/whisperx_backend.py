@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import logging
 import os
 import platform as platform_module
@@ -1413,8 +1414,60 @@ def _split_segments_by_speaker(segments: list[dict[str, Any]]) -> list[dict[str,
                     out[-1]["end"] = entry["end"]
                 continue
             entry["text"] = text
+            entry["words"] = list(run)
             out.append(entry)
     return out
+
+
+def _canonical_words(raw_words: Any, *, diarize: bool) -> list[dict[str, Any]]:
+    """Map raw WhisperX words onto the canonical v2 word shape.
+
+    The raw aligned shape uses ``word`` for the token text and may also carry
+    scores/metadata. The public v2 word requires ``text``, ``start`` and ``end``
+    plus optional ``speaker``; unknown raw fields are dropped. A word without a
+    usable text or both finite endpoints is skipped, never padded with 0.
+    """
+    if not isinstance(raw_words, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_words:
+        if not isinstance(raw, Mapping):
+            continue
+        text = raw.get("word")
+        if not isinstance(text, str):
+            text = raw.get("text")
+        if not isinstance(text, str) or not text:
+            continue
+        entry: dict[str, Any] = {"text": text}
+        for field_name in ("start", "end"):
+            value = raw.get(field_name)
+            if value is None or not _is_number(value):
+                continue
+            number = float(value)
+            if not math.isfinite(number):
+                continue
+            entry[field_name] = number
+        if "start" not in entry or "end" not in entry:
+            # A word without both endpoints is not word-level alignment; v2 only
+            # publishes timed words. Do not fill a missing side with 0.
+            continue
+        if diarize:
+            speaker = raw.get("speaker")
+            if isinstance(speaker, str):
+                entry["speaker"] = speaker
+        out.append(entry)
+    return out
+
+
+def _has_word_timing(word: Mapping[str, Any]) -> bool:
+    start = word.get("start")
+    end = word.get("end")
+    return (
+        _is_number(start)
+        and _is_number(end)
+        and math.isfinite(float(start))
+        and math.isfinite(float(end))
+    )
 
 
 def _has_timing(segments: Any) -> bool:
@@ -1812,7 +1865,7 @@ class WhisperXBackend:
             )
 
     def _canonical(self, output: PipelineOutput, request: BackendRequest) -> Mapping[str, Any]:
-        """Map a pipeline result onto the frozen canonical document.
+        """Map a pipeline result onto the canonical v2 document.
 
         The honesty gates live here, so a partial or lying pipeline cannot put a
         false claim on the wire:
@@ -1820,9 +1873,10 @@ class WhisperXBackend:
         * a non-string segment text is dropped (never coerced);
         * ``start``/``end`` are passed through only when they are finite numbers -
           ``None``/missing stays unknown, never ``0``;
-        * ``alignment_precision`` is ``"word"`` only when word alignment was
-          actually requested *and* real timing came back, otherwise it is at
-          most ``"segment"``/``"none"``;
+        * word timing is copied only from real pipeline words; a request for word
+          alignment without timed words fails rather than silently returning
+          segment-only data;
+        * ``alignment_precision`` reflects the timing actually emitted;
         * ``speaker`` is kept only when diarization was requested.
         """
         diarize = bool(request.diarize or "diarization" in request.required_capabilities)
@@ -1850,13 +1904,23 @@ class WhisperXBackend:
                 entry[field_name] = float(value)
             speaker = segment.get("speaker")
             entry["speaker"] = speaker if diarize and isinstance(speaker, str) else None
+            words = _canonical_words(segment.get("words"), diarize=diarize)
+            if words:
+                entry["words"] = words
             segments.append(entry)
 
-        alignment = output.alignment if output.alignment in {"none", "segment", "word"} else "none"
-        if alignment == "word" and (not word_requested or not _has_timing(segments)):
-            alignment = "segment" if _has_timing(segments) else "none"
-        if alignment == "segment" and not _has_timing(segments):
-            alignment = "none"
+        has_word_timing = any(
+            _has_word_timing(word) for segment in segments for word in segment.get("words", [])
+        )
+        if word_requested and not has_word_timing:
+            raise BackendError(
+                "invalid_input",
+                "word alignment was requested but the pipeline produced no timed words",
+                retryable=False,
+            )
+        alignment = (
+            "word" if has_word_timing else ("segment" if _has_timing(segments) else "none")
+        )
 
         document = {
             "text": output.text,

@@ -1601,7 +1601,7 @@ class Database:
         job_id: str,
         locator_json: str,
         sha256: str,
-        result_schema_version: str = "1",
+        result_schema_version: str = "2",
     ) -> dict[str, Any]:
         """Persist the durable result locator, its hash and schema version.
 

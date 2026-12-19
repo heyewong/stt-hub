@@ -344,30 +344,45 @@ def parse_options(
     )
 
 
+def _wants_word_timestamps(options: Options) -> bool:
+    """True when the OpenAI compatibility preference asks for word timing.
+
+    The vendor-neutral Options object deliberately has no word flag; the OpenAI
+    `timestamp_granularities[]=word` preference is facade-owned and stored under
+    ``metadata.openai``. A word request must become a capability requirement, not
+    a silent hope, because canonical result v2 exposes real word timing.
+    """
+    preference = options.metadata.get("openai")
+    if not isinstance(preference, Mapping):
+        return False
+    granularities = preference.get("timestamp_granularities")
+    return isinstance(granularities, list) and "word" in granularities
+
+
 def _command_capabilities(options: Options) -> list[str]:
     """The capability set a create request's options require (protocol-v1 section 11).
 
     Derived from the **business options**, so a request that asks for speaker
-    labels cannot be silently downgraded by a Worker without diarization:
+    labels or word timestamps cannot be silently downgraded by a Worker that
+    lacks the capability:
 
-    * ``diarization`` - requested either explicitly (``diarize=true``) or
-      implicitly by naming speaker bounds. protocol-v1 section 11 makes an
-      unsupported capability a permanent ``failed(unsupported_option)``, never a
-      silent drop (PRD section 2).
-    * ``word_timestamps`` is deliberately **not** requested. The capability
-      vocabulary of protocol-v1 section 11 exists to gate what would otherwise be
-      *silently lost*; canonical result v1 has no word array, and segment timings
-      are an honest optional observation (public-compat-table section 8), so
-      requiring word alignment would fail Jobs (and the synthetic backend) over a
-      field the response never carries.
+    * ``diarization`` - requested explicitly (``diarize=true``) or implicitly by
+      naming speaker bounds;
+    * ``word_timestamps`` - requested by the OpenAI compatibility preference
+      ``timestamp_granularities[]=word``. Canonical v2 exposes word timing when
+      the Worker actually produced it, so a missing alignment capability is a
+      permanent failure rather than a thinner result.
     """
+    capabilities: list[str] = []
+    if _wants_word_timestamps(options):
+        capabilities.append("word_timestamps")
     if (
         options.diarize
         or options.min_speakers is not None
         or options.max_speakers is not None
     ):
-        return ["diarization"]
-    return []
+        capabilities.append("diarization")
+    return capabilities
 
 
 def _command_payload_json(*, command_id: str, job_id: str, options: Options, source_type: str) -> str:

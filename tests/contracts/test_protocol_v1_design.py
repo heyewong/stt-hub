@@ -156,12 +156,12 @@ def test_command_schema_matches_the_protocol_document():
 
 
 def test_result_schema_accepts_the_valid_fixture():
-    schema = _load(FIXTURES / "result-v1.schema.json")
-    assert _validate(_load(FIXTURES / "result-v1.valid.json"), schema) == []
+    schema = _load(FIXTURES / "result-v2.schema.json")
+    assert _validate(_load(FIXTURES / "result-v2.valid.json"), schema) == []
 
 
 def test_result_fixture_passes_the_frozen_canonical_validator():
-    document = _load(FIXTURES / "result-v1.valid.json")
+    document = _load(FIXTURES / "result-v2.valid.json")
     normalized = c.validate_canonical_result(document)
     assert normalized["schema_version"] == c.SCHEMA_VERSION
     # Unknown timing stays unknown: the null-timing segment is not coerced to 0.
@@ -170,7 +170,7 @@ def test_result_fixture_passes_the_frozen_canonical_validator():
 
 
 def test_result_schema_and_contracts_agree_on_alignment_precision():
-    schema = _load(FIXTURES / "result-v1.schema.json")
+    schema = _load(FIXTURES / "result-v2.schema.json")
     assert set(schema["properties"]["alignment_precision"]["enum"]) == set(
         c.ALIGNMENT_PRECISIONS
     )

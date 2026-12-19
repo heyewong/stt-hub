@@ -12,7 +12,7 @@
     "expect": {
       "status": 200,
       "json": {
-        "schema_version": { "equals": "1" },
+        "schema_version": { "equals": "2" },
         "alignment_precision": { "in": ["segment", "word"] },
         "segments": { "type": "array", "len_gte": 1 },
         "segments.0.text": { "type": "string", "len_gte": 1 }

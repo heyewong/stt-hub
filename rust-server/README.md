@@ -77,6 +77,12 @@ STT_RUST_WORKERS={"w1":"<token>","mac-cpu":"<token>"}
 只接受 `verbose_json`、`timestamp_level` 只接受 `sentence`、`stream=true` 拒绝、
 `diarize` 默认 true、有界等待；超时不会取消已接受的 Job。
 
+结果契约是 canonical result v2（`schema_version="2"`）：
+`segments[].words[]` 可携带真实词级 timing 与 speaker；Server 接受结果时校验 v2 的
+闭集形状，v1 或伪造 `alignment_precision=word` 的结果被拒绝。OpenAI 入口的
+`timestamp_granularities[]=word` 会被翻译为 `word_timestamps` 能力需求，没有对齐能力的
+Worker 在 begin 阶段失败，不降级。
+
 ## 验证
 
 ```bash

@@ -30,7 +30,7 @@ DOCUMENT = {
     "alignment_precision": "segment",
     "backend": "synthetic",
     "model": "synthetic-v1",
-    "schema_version": "1",
+    "schema_version": "2",
     "segments": [
         {"text": "hello", "start": 0.0, "end": 1.2, "speaker": "S1"},
         {"text": "from sync", "start": 1.2, "end": 2.7, "speaker": "S2"},

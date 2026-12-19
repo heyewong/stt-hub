@@ -167,7 +167,7 @@ RESULT = {
     "alignment_precision": "none",
     "backend": "synthetic",
     "model": "synthetic-v1",
-    "schema_version": "1",
+    "schema_version": "2",
 }
 
 
@@ -895,7 +895,7 @@ def test_complete_from_a_superseded_attempt_changes_nothing(client: TestClient, 
             segments=[{"text": "x", "speaker": None, "unknown_key": 1}],
         ),
         lambda document: dict(document, segments=[{"speaker": None}]),
-        lambda document: dict(document, schema_version="2"),
+        lambda document: dict(document, schema_version="1"),
     ],
 )
 def test_complete_rejects_a_non_canonical_result(
@@ -1187,10 +1187,10 @@ def test_public_readiness_and_routes_are_unchanged_by_the_internal_surface(
 _NON_CANONICAL_UPLOADS = (
     ("not-json", b"this is not json at all"),
     ("json-but-not-object", b'["text"]'),
-    ("wrong-schema-version", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"2"}'),
-    ("unknown-top-level-key", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1","surprise":1}'),
-    ("missing-language", b'{"text":"t","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
-    ("segments-not-a-list", b'{"text":"t","language":"zh","segments":{},"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
+    ("wrong-schema-version", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"1"}'),
+    ("unknown-top-level-key", b'{"text":"t","language":"zh","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"2","surprise":1}'),
+    ("missing-language", b'{"text":"t","segments":[],"alignment_precision":"none","backend":"b","model":"m","schema_version":"2"}'),
+    ("segments-not-a-list", b'{"text":"t","language":"zh","segments":{},"alignment_precision":"none","backend":"b","model":"m","schema_version":"2"}'),
 )
 
 

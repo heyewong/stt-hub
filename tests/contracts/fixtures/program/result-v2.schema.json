@@ -1,0 +1,53 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "stt.result/2",
+  "title": "canonical result v2",
+  "description": "Provider-neutral canonical transcript result accepted by the Server. Timing may be absent/null (unknown) and is never coerced to 0. Segments may carry real word-level timing from a backend that produced it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "text",
+    "language",
+    "segments",
+    "alignment_precision",
+    "backend",
+    "model",
+    "schema_version"
+  ],
+  "properties": {
+    "text": { "type": "string" },
+    "language": { "type": "string" },
+    "alignment_precision": { "enum": ["none", "segment", "word"] },
+    "backend": { "type": "string" },
+    "model": { "type": "string" },
+    "schema_version": { "const": "2" },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text", "speaker"],
+        "properties": {
+          "text": { "type": "string" },
+          "start": { "type": ["number", "null"] },
+          "end": { "type": ["number", "null"] },
+          "speaker": { "type": ["string", "null"] },
+          "words": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["text", "start", "end"],
+              "properties": {
+                "text": { "type": "string" },
+                "start": { "type": "number" },
+                "end": { "type": "number" },
+                "speaker": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

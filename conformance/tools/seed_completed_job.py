@@ -47,13 +47,25 @@ def canonical_body() -> bytes:
             "text": TRANSCRIPT,
             "language": "en",
             "segments": [
-                {"text": TRANSCRIPT, "start": 0.0, "end": 1.5, "speaker": None},
-                {"text": "second segment", "start": 1.5, "end": 3.0, "speaker": "S1"},
+                {
+                    "text": TRANSCRIPT,
+                    "start": 0.0,
+                    "end": 1.5,
+                    "speaker": None,
+                    "words": [],
+                },
+                {
+                    "text": "second segment",
+                    "start": 1.5,
+                    "end": 3.0,
+                    "speaker": "S1",
+                    "words": [],
+                },
             ],
             "alignment_precision": "segment",
             "backend": "seeded",
             "model": "seeded-v1",
-            "schema_version": "1",
+            "schema_version": "2",
         }
     ).encode("utf-8")
 

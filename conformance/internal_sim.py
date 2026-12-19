@@ -245,7 +245,23 @@ class Sim:
 
 
 def canonical_result(text: str) -> bytes:
-    doc = {"segments": [{"start": 0.0, "end": 0.2, "text": text}], "text": text}
+    doc = {
+        "text": text,
+        "language": "zh",
+        "segments": [
+            {
+                "text": text,
+                "start": 0.0,
+                "end": 0.2,
+                "speaker": None,
+                "words": [],
+            }
+        ],
+        "alignment_precision": "segment",
+        "backend": "simulated",
+        "model": "simulated",
+        "schema_version": "2",
+    }
     return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 

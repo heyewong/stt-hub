@@ -152,7 +152,7 @@ def test_the_nested_envelope_maps_onto_the_canonical_shape() -> None:
     assert canonical["language"] == "zh"
     assert canonical["backend"] == BACKEND_NAME == "nyralei"
     assert canonical["model"] == MODEL
-    assert canonical["schema_version"] == c.SCHEMA_VERSION == "1"
+    assert canonical["schema_version"] == c.SCHEMA_VERSION == "2"
     assert canonical["alignment_precision"] == precision == ALIGNMENT_WORD
     assert [segment["text"] for segment in canonical["segments"]] == [TEXT_1, TEXT_2]
     assert [segment["start"] for segment in canonical["segments"]] == [0.0, 1.0]
@@ -163,16 +163,17 @@ def test_the_nested_envelope_maps_onto_the_canonical_shape() -> None:
 
 
 def test_upstream_only_fields_do_not_leak_into_the_canonical_document() -> None:
-    """``id``/``seek``/``words``/``score`` stay behind.
+    """``id``/``seek``/``score`` and the raw ``word`` spelling stay behind.
 
-    They are useful upstream bookkeeping and none of them is part of the public
-    contract; carrying them would freeze an upstream detail into the facade's
-    own schema.
+    Word timing is now public, but the canonical word shape uses ``text`` and
+    carries only documented fields; upstream bookkeeping is still dropped.
     """
     canonical, _precision = canonical_result_from_envelope(envelope(), model=MODEL)
-    serialized = json.dumps(canonical)
-    for upstream_only in ('"id"', '"seek"', '"words"', '"score"'):
-        assert upstream_only not in serialized
+    for upstream_only in ("id", "seek", "score"):
+        assert upstream_only not in canonical["segments"][0]
+    canonical_words = canonical["segments"][0]["words"]
+    assert canonical_words == [{"text": TEXT_1, "start": 0.0, "end": 0.5}]
+    assert "word" not in canonical_words[0]
 
 
 def test_the_model_comes_from_the_job_not_from_the_document() -> None:
@@ -401,14 +402,26 @@ def test_word_segments_without_any_time_are_not_word_alignment() -> None:
     on while every one of them is missing - a precision claim is a statement
     about the data, not about the field's existence.
     """
-    document = envelope(word_segments=[{"word": TEXT_1, "score": 0.5}])
+    document = envelope(
+        segments=[
+            {"text": TEXT_1, "start": 0.0, "end": 1.0, "speaker": None},
+            {"text": TEXT_2, "start": 1.0, "end": 2.0, "speaker": None},
+        ],
+        word_segments=[{"word": TEXT_1, "score": 0.5}],
+    )
     _canonical, precision = canonical_result_from_envelope(document, model=MODEL)
     assert precision == ALIGNMENT_SEGMENT
 
 
 def test_word_segments_with_only_an_end_are_not_word_alignment() -> None:
     """The usable-time test is on ``start``, the field a consumer orders by."""
-    document = envelope(word_segments=[{"word": TEXT_1, "end": 0.5}])
+    document = envelope(
+        segments=[
+            {"text": TEXT_1, "start": 0.0, "end": 1.0, "speaker": None},
+            {"text": TEXT_2, "start": 1.0, "end": 2.0, "speaker": None},
+        ],
+        word_segments=[{"word": TEXT_1, "end": 0.5}],
+    )
     _canonical, precision = canonical_result_from_envelope(document, model=MODEL)
     assert precision == ALIGNMENT_SEGMENT
 
@@ -615,7 +628,13 @@ def test_the_txt_artifact_matches_the_canonical_segments(
     body = (results_dir(tmp_path) / RESULT_TXT_FILENAME).read_text(encoding="utf-8")
     assert body == f"{TEXT_1}\n{TEXT_2}\n"
     assert normalizer.last.document["segments"] == [
-        {"text": TEXT_1, "start": 0.0, "end": 1.0, "speaker": None},
+        {
+            "text": TEXT_1,
+            "start": 0.0,
+            "end": 1.0,
+            "speaker": None,
+            "words": [{"text": TEXT_1, "start": 0.0, "end": 0.5}],
+        },
         {"text": TEXT_2, "start": 1.0, "end": 2.0, "speaker": "SPEAKER_00"},
     ]
 

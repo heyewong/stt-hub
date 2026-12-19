@@ -148,7 +148,7 @@ STAGE_STATES = frozenset({"staged", "committed", "abandoned"})
 
 COMMAND_SCHEMA = "stt.command"
 PROTOCOL_VERSION = "1"
-RESULT_SCHEMA_VERSION = "1"
+RESULT_SCHEMA_VERSION = "2"
 RESULT_SCHEMA_NAME = "stt.result"
 
 #: Capability vocabulary of command v1. An unknown capability is a caller bug
@@ -322,11 +322,11 @@ def _require_canonical_result_bytes(data: bytes) -> None:
     require_canonical_result(document)
 
 
-#: Closed key sets of the frozen ``result-v1`` **wire** shape. The canonical
-#: contract (``contracts.validate_canonical_result``) deliberately *drops*
-#: unknown keys - that is the public normalization rule and stays unchanged - so
-#: the stricter "no unknown key, no missing key" wire rule is enforced here and
-#: shared by every result submission path (J4-R1-01).
+#: Closed key sets of the canonical **v2** wire shape. The canonical contract
+#: (``contracts.validate_canonical_result``) deliberately *drops* unknown keys -
+#: that is the public normalization rule and stays unchanged - so the stricter
+#: "no unknown key" wire rule is enforced here and shared by every result
+#: submission path (J4-R1-01).
 RESULT_WIRE_KEYS = frozenset(
     {
         "text",
@@ -339,8 +339,10 @@ RESULT_WIRE_KEYS = frozenset(
     }
 )
 REQUIRED_RESULT_WIRE_KEYS = RESULT_WIRE_KEYS
-SEGMENT_WIRE_KEYS = frozenset({"text", "start", "end", "speaker"})
+SEGMENT_WIRE_KEYS = frozenset({"text", "start", "end", "speaker", "words"})
 REQUIRED_SEGMENT_WIRE_KEYS = frozenset({"text", "speaker"})
+WORD_WIRE_KEYS = frozenset({"text", "start", "end", "speaker"})
+REQUIRED_WORD_WIRE_KEYS = frozenset({"text", "start", "end"})
 
 
 def require_canonical_result(document: Any) -> dict[str, Any]:
@@ -368,6 +370,18 @@ def require_canonical_result(document: Any) -> dict[str, Any]:
             or not segment_keys <= SEGMENT_WIRE_KEYS
         ):
             raise store.InvalidInputError("result segment has unknown or missing keys")
+        words = segment.get("words", [])
+        if not isinstance(words, list):
+            raise store.InvalidInputError("result segment words must be an array")
+        for word in words:
+            if not isinstance(word, Mapping):
+                raise store.InvalidInputError("result word must be an object")
+            word_keys = set(word)
+            if (
+                not REQUIRED_WORD_WIRE_KEYS <= word_keys
+                or not word_keys <= WORD_WIRE_KEYS
+            ):
+                raise store.InvalidInputError("result word has unknown or missing keys")
     try:
         return validate_canonical_result(dict(document))
     except ValueError as exc:

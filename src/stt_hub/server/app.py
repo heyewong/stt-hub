@@ -1001,7 +1001,7 @@ class JobViewDeps:
                     job_id,
                     normalized.locator_json(),
                     normalized.sha256,
-                    normalized.document.get("schema_version", "1"),
+                    normalized.document.get("schema_version", "2"),
                 )
             except Exception:
                 # The store refused (a cancelled job, a vanished row, a write

@@ -902,7 +902,7 @@ def test_a_completed_job_serves_the_canonical_result(
     canonical = response.json()
     assert canonical["backend"] == "nyralei"
     assert canonical["model"] == MODEL
-    assert canonical["schema_version"] == "1"
+    assert canonical["schema_version"] == "2"
     assert canonical["language"] == "zh"
     assert canonical["alignment_precision"] == "word"
     assert [segment["text"] for segment in canonical["segments"]] == [TEXT_1, TEXT_2]

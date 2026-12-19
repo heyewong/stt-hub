@@ -381,7 +381,7 @@ def test_public_create_reaches_public_result_through_the_new_plane(
     assert result.status_code == 200, result.text
     document = result.json()
     assert document["backend"] == "synthetic"
-    assert document["schema_version"] == "1"
+    assert document["schema_version"] == "2"
     assert document["model"] == "synthetic-v1"
 
     row = local_db.get_job(job_id)

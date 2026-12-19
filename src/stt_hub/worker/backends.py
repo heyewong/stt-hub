@@ -6,7 +6,7 @@ no-GPU backend both implement:
 * :meth:`Backend.transcribe` receives a :class:`BackendRequest` and returns a
   **canonical result document** - ``text``/``language``/``segments`` plus
   ``alignment_precision``/``backend``/``model``/``schema_version`` - which the
-  Server validates against the frozen ``result-v1`` schema before it accepts it.
+  Server validates against the frozen canonical v2 schema before it accepts it.
 * :attr:`Backend.capabilities` are the capabilities the backend *actually* has.
   They are reported to the Server at begin and used for negotiation; claiming a
   capability the backend cannot honour is a lie the protocol has no way to
@@ -262,6 +262,7 @@ class SyntheticBackend:
                     "start": None,
                     "end": None,
                     "speaker": f"SYNTHETIC_SPEAKER_{index % 2:02d}" if self._diarization else None,
+                    "words": [],
                 }
             )
             progress(min(1.0, (index + 1) / self._segments))

@@ -155,8 +155,8 @@ _JOB_ID_RE = re.compile(r"^tr_[0-9a-f]{32}$")
 _ARTIFACT_ID_RE = re.compile(r"^art_[0-9a-f]{32}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
-#: Canonical result v1 is closed on both levels (``tests/contracts/fixtures/
-#: program/result-v1.schema.json``): unknown top-level or segment keys are a
+#: Canonical result v2 is closed on both levels (``tests/contracts/fixtures/
+#: program/result-v2.schema.json``): unknown top-level or segment keys are a
 #: caller bug, not a forward-compatibility hint. The key sets themselves live in
 #: :mod:`stt_hub.server.execution_store` (``RESULT_WIRE_KEYS``/``SEGMENT_WIRE_KEYS``)
 #: so the inline route and the ``result-artifact`` route share ONE gate
