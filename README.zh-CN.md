@@ -9,7 +9,7 @@
 ![status](https://img.shields.io/badge/status-internal%20alpha-f59e0b)
 ![control plane](https://img.shields.io/badge/control%20plane-Rust-0f172a)
 ![workers](https://img.shields.io/badge/workers-Windows%20%7C%20macOS-2d3339)
-![license](https://img.shields.io/badge/license-GPL--3.0--only-blue)
+![license](https://img.shields.io/badge/license-MIT-blue)
 
 ![stt-hub — 轻量、可恢复的团队共享语音转写基础设施](assets/readme/hero-zh.svg)
 
@@ -170,4 +170,4 @@ curl -sS -X POST http://<nas-ip>:8188/v1/transcriptions \
 
 ## 许可证
 
-本项目基于 [GPL-3.0-only](LICENSE) 开源。底层推理引擎与模型权重遵循各自原始许可证，详见 [licensing.md](docs/licensing.md)。
+本项目基于 [MIT 许可证](LICENSE) 开源。贡献按 MIT 许可证接受，采用 Developer Certificate of Origin (DCO) sign-off，不要求 CLA；见 [CONTRIBUTING.md](CONTRIBUTING.md)。底层推理引擎与模型权重遵循各自原始许可证，详见 [licensing.md](docs/licensing.md)。

@@ -9,7 +9,7 @@
 ![status](https://img.shields.io/badge/status-internal%20alpha-f59e0b)
 ![control plane](https://img.shields.io/badge/control%20plane-Rust-0f172a)
 ![workers](https://img.shields.io/badge/workers-Windows%20%7C%20macOS-2d3339)
-![license](https://img.shields.io/badge/license-GPL--3.0--only-blue)
+![license](https://img.shields.io/badge/license-MIT-blue)
 
 ![stt-hub — lightweight, recoverable shared speech transcription infrastructure for teams](assets/readme/hero-en.svg)
 
@@ -170,4 +170,4 @@ curl -sS -X POST http://<nas-ip>:8188/v1/transcriptions \
 
 ## License
 
-This project is open source under [GPL-3.0-only](LICENSE). The underlying inference engines and model weights follow their own original licenses; see [licensing.md](docs/licensing.md) for details.
+This project is open source under the [MIT License](LICENSE). Contributions are accepted under the MIT License with Developer Certificate of Origin (DCO) sign-off, without a CLA; see [CONTRIBUTING.md](CONTRIBUTING.md). The underlying inference engines and model weights follow their own original licenses; see [licensing.md](docs/licensing.md) for details.

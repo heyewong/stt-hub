@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "stt-hub"
 version = "0.1.0a1"
 description = "NAS Server and GPU Worker for asynchronous speech transcription"
-license = "GPL-3.0-only"
+license = "MIT"
 requires-python = ">=3.11"
 # Runtime dependencies cover the NAS Server's public API, durable outbox and
 # JetStream transport. WhisperX/pyannote/ffmpeg remain Worker-side integration
