@@ -1,10 +1,27 @@
-"""Documentation transition QA; not JS Alpha runtime acceptance."""
+"""Documentation transition QA; not JS Alpha runtime acceptance.
+
+Every document this module validates (execution plans, acceptance matrices,
+agent prompts, archive pointers, the root AGENTS guardrails) is internal
+governance material that the public repository does not publish. When that
+internal doc tree is absent, the whole module skips; the check still runs in
+the private repository where the documents live.
+"""
 
 from pathlib import Path
 import re
 
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+_INTERNAL_DOC_TREE_PRESENT = (
+    (ROOT / "AGENTS.md").is_file()
+    and (ROOT / "docs" / "agents" / "README.md").is_file()
+    and (ROOT / "docs" / "program" / "status.md").is_file()
+)
+pytestmark = pytest.mark.skipif(
+    not _INTERNAL_DOC_TREE_PRESENT,
+    reason="internal governance doc tree is not published in the public repository",
+)
 LIVE_DOCS = (
     "AGENTS.md", "README.md", "docs/architecture.md", "docs/api.md",
     "docs/operations.md", "docs/roadmap.md", "docs/legacy-prototype.md",
