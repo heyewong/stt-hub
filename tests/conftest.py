@@ -35,6 +35,7 @@ every test, including the tests in files that predate this fixture.
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
 import threading
 
@@ -442,6 +443,44 @@ def _no_network_egress():
         classes = [item for item in saved if not isinstance(item[0], type)]
         for owner, attribute, original in reversed(methods + classes):
             setattr(owner, attribute, original)
+
+
+#: Environment variables that HTTP clients with ``trust_env`` consume from the
+#: host. A proxy-configured developer machine (e.g. ``NO_PROXY`` containing a
+#: bracketed IPv6 entry such as ``[::1]``) makes such clients raise
+#: ``InvalidURL`` on perfectly valid loopback URLs — a machine- and
+#: tester-dependent failure mode (seen 2026-12-20 with httpx and
+#: ``tests/nyralei``'s fake-upstream control tests). Stripping them for the
+#: session makes every test's HTTP behaviour identical on every machine.
+_PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _neutralize_proxy_environment():
+    """Keep the host's proxy configuration out of the test session.
+
+    The suite is hermetic by design (see :func:`_no_network_egress`), but
+    HTTP clients that read environment proxies consume the host's proxy
+    variables *before* any socket-level guard applies. The session fixture
+    removes every proxy variable for the duration of the run and restores
+    the originals afterwards, so nothing outside the test process is
+    affected and no test can observe the host's proxy setup.
+    """
+    saved = {name: os.environ.pop(name) for name in _PROXY_ENV_VARS if name in os.environ}
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            os.environ[name] = value
 
 
 @pytest.fixture()
