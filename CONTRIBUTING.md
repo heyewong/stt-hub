@@ -101,6 +101,10 @@ class Backend(Protocol):
     def transcribe(request, *, cancel, progress) -> Mapping[str, Any]
 ```
 
+(`capabilities` and `requires_source` are read-only properties in the code;
+the snippet shows them as attributes for brevity — attribute access is
+identical.)
+
 `BackendRequest` carries `job_id`, `command_id`, `attempt_id`, `model`,
 `language`, `source` (the short-lived authorization document the Server
 issued), `media` (bytes when the Worker fetched them; `None` means "no
@@ -138,10 +142,13 @@ python -m compileall -q conformance
 git diff --check
 ```
 
+`pyproject.toml` already sets `addopts = "-q"`; add `-o addopts=""` when you
+want the full pass/fail summary line.
+
 The unit suite replaces the broker and the internal HTTP surface with fakes
-(`tests/worker/fakes.py`); WhisperX-dependent tests skip when their
-dependencies are absent, so a plain `pip install -e '.[test]'` environment
-runs the full unit slice.
+(`tests/worker/fakes.py`); WhisperX-dependent tests run against stub
+pipelines when their heavy dependencies are absent (they do not skip), so a
+plain `pip install -e '.[test]'` environment runs the full unit slice.
 
 Needs real infrastructure (the integration slice — run only when you are
 changing transport or storage behavior):
