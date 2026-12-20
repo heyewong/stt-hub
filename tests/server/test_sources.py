@@ -1254,7 +1254,7 @@ def test_the_garage_relay_fetches_only_the_configured_endpoint_host(
         "http://169.254.169.254/latest/meta-data/",
         "http://127.0.0.1:3900/audio-bucket/private-corpus/clip.wav",
         "http://10.0.0.5/audio-bucket/private-corpus/clip.wav",
-        "http://<tailnet-ip-a>/audio-bucket/private-corpus/clip.wav",
+        "http://100.100.100.1/audio-bucket/private-corpus/clip.wav",
         "http://[::1]/audio-bucket/private-corpus/clip.wav",
         "http://evil-host.invalid/audio-bucket/private-corpus/clip.wav",
         "http://garage-object.invalid.evil.invalid/x",

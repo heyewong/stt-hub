@@ -103,12 +103,12 @@ NON_PUBLIC_ADDRESSES = [
     "127.1.2.3",  # loopback range
     "10.0.0.1",  # private
     "172.16.5.4",  # private
-    "<lan-gateway>",  # private
+    "192.168.100.1",  # private
     "169.254.169.254",  # link-local (cloud metadata)
     "0.0.0.0",  # unspecified
     "224.0.0.1",  # multicast
     "240.0.0.1",  # reserved
-    "<tailnet-ip-a>",  # carrier-grade NAT
+    "100.100.100.1",  # carrier-grade NAT
     "192.0.2.5",  # documentation
     "::1",  # IPv6 loopback
     "fc00::1",  # IPv6 unique-local
@@ -1506,11 +1506,11 @@ GARAGE_KEY = "private-corpus/clip.wav"
 #: channel must nevertheless keep refusing for client-supplied URLs. The
 #: Tailscale CGNAT range is the one this project actually uses.
 PRIVATE_ENDPOINT_ADDRESSES = [
-    "<tailnet-ip-a>",  # CGNAT / Tailscale
-    "<tailnet-ip-c>",  # CGNAT / Tailscale
+    "100.100.100.1",  # CGNAT / Tailscale
+    "100.127.255.254",  # CGNAT / Tailscale
     "10.0.0.5",  # RFC 1918
     "172.16.9.9",  # RFC 1918
-    "<lan-ip-d2>",  # RFC 1918
+    "10.10.10.10",  # RFC 1918
     "fd7a:115c:a1e0::1",  # Tailscale IPv6 unique-local
 ]
 
@@ -1738,7 +1738,7 @@ def test_a_case_or_whitespace_variant_of_the_garage_type_is_accepted(
     "hostile_url",
     [
         "http://169.254.169.254/latest/meta-data/",
-        "http://<tailnet-ip-a>/audio-bucket/private-corpus/clip.wav",
+        "http://100.100.100.1/audio-bucket/private-corpus/clip.wav",
         "http://[fd7a:115c:a1e0::1]/audio-bucket/private-corpus/clip.wav",
         "http://evil-host.invalid/x",
         "file:///etc/passwd",
