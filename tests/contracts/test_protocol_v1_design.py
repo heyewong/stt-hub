@@ -314,7 +314,13 @@ def test_evidence_records_the_j5_cutover_and_no_j3_consumer_swap():
     The reworked handoff has to be visible in the package evidence as well: the
     J5 atomic cutover is the recorded decision, and the superseded "J3 removes
     the legacy dispatcher" instruction must not reappear in the H1 row.
+
+    The evidence document is internal material; the public repository does not
+    publish it, so this check skips where it is absent.
     """
+    evidence_path = PROGRAM / "../evidence/program/j1-2026-09-13.md"
+    if not evidence_path.is_file():
+        pytest.skip("internal program evidence is not published in the public repository")
     evidence = _program_doc("../evidence/program/j1-2026-09-13.md")
     handoff = evidence.split("## 5.", 1)[1].split("## 6.", 1)[0]
     h1 = next(line for line in handoff.splitlines() if line.strip().startswith("| H1 |"))
