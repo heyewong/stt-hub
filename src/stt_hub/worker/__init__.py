@@ -23,6 +23,18 @@ from stt_hub.worker.backends import (
     SyntheticBackend,
     new_synthetic_backend,
 )
+from stt_hub.worker.example_backend import (
+    AsrOnlyExampleBackend,
+    EXAMPLE_BACKEND_NAME,
+    EXAMPLE_MODEL_NAME,
+    new_example_backend,
+)
+from stt_hub.worker.reference_stages import (
+    align_reference,
+    diarize_reference,
+    fuse_asr_only,
+    optional_dependency,
+)
 from stt_hub.worker.client import (
     HttpInternalClient,
     InternalClient,
@@ -48,6 +60,14 @@ __all__ = [
     "BackendRequest",
     "SyntheticBackend",
     "new_synthetic_backend",
+    "AsrOnlyExampleBackend",
+    "EXAMPLE_BACKEND_NAME",
+    "EXAMPLE_MODEL_NAME",
+    "new_example_backend",
+    "align_reference",
+    "diarize_reference",
+    "fuse_asr_only",
+    "optional_dependency",
     "HttpInternalClient",
     "InternalClient",
     "InternalResponse",
