@@ -169,6 +169,16 @@ curl -sS -X POST http://<nas-ip>:8188/v1/transcriptions \
 
 ---
 
+## 社区、安全与数据边界
+
+- **贡献**：见 [CONTRIBUTING.md](CONTRIBUTING.md)——MIT 许可证 + DCO 1.1 签署（无 CLA）；缺陷与功能模板在 `.github/ISSUE_TEMPLATE/`。
+- **安全**：漏洞请通过[安全策略](SECURITY.md)私密报告——不要在公开 issue 中发布细节。支持为单维护者尽力而为，无 SLA。
+- **行为准则**：[Contributor Covenant 3.0](CODE_OF_CONDUCT.md)。
+- **数据与隐私**：存了什么、保留窗（默认输入 7 天 / 结果 30 天）、什么会离开你的网络、为什么说话人标签是匿名的——见 [docs/data-privacy.md](docs/data-privacy.md)。
+- **支持配置**：[docs/support.md](docs/support.md)。
+
+---
+
 ## 许可证
 
 本项目基于 [MIT 许可证](LICENSE) 开源。贡献按 MIT 许可证接受，采用 Developer Certificate of Origin (DCO) sign-off，不要求 CLA；见 [CONTRIBUTING.md](CONTRIBUTING.md)。底层推理引擎与模型权重遵循各自原始许可证，详见 [licensing.md](docs/licensing.md)。

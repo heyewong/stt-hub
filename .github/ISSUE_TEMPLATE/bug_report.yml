@@ -1,0 +1,74 @@
+name: Bug report
+description: Report a reproducible problem in stt-hub
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Security note:** do not report vulnerabilities here — use the
+        [private reporting flow](https://github.com/heyewong/stt-hub/blob/main/SECURITY.md)
+        instead, and never paste credentials, tokens, private audio, or
+        presigned URLs into a public issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the problem. Include sanitized logs if you have them.
+      placeholder: "Example: job stuck in 'processing' after worker idle-exit..."
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce it? Include the request you sent if relevant.
+      placeholder: |
+        1. Start the server with ...
+        2. Submit a job via ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of stt-hub is involved?
+      options:
+        - Server / control plane (NAS)
+        - Worker (Windows, NVIDIA GPU)
+        - Worker (macOS, Apple Silicon)
+        - Source adapters (upload / URL / garage)
+        - API client integration (OpenAI-compatible endpoint)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: stt-hub version / commit
+      description: The commit you ran (`git rev-parse HEAD`) or release tag.
+      placeholder: "e.g. a64a96c or v0.1.0-alpha.1"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Hardware and runtime details (no hostnames, private IPs, or paths).
+      value: |
+        - OS (NAS / worker):
+        - GPU / model:
+        - Python version:
+        - Rust version (if control plane involved):
+        - NATS version:
+    validations:
+      required: false

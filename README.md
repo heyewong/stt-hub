@@ -169,6 +169,22 @@ curl -sS -X POST http://<nas-ip>:8188/v1/transcriptions \
 
 ---
 
+## Community, security, and data boundaries
+
+- **Contributing**: see [CONTRIBUTING.md](CONTRIBUTING.md) — MIT License with
+  DCO 1.1 sign-off, no CLA. Bug and feature templates live in
+  `.github/ISSUE_TEMPLATE/`.
+- **Security**: report vulnerabilities privately via the
+  [Security policy](SECURITY.md) — never in a public issue. Support is
+  best-effort by a single maintainer; there is no SLA.
+- **Code of conduct**: [Contributor Covenant 3.0](CODE_OF_CONDUCT.md).
+- **Data and privacy**: what is stored, retention windows (7 days input /
+  30 days results by default), what leaves your network, and why speaker
+  labels are anonymous — see [docs/data-privacy.md](docs/data-privacy.md).
+- **Supported configurations**: [docs/support.md](docs/support.md).
+
+---
+
 ## License
 
 This project is open source under the [MIT License](LICENSE). Contributions are accepted under the MIT License with Developer Certificate of Origin (DCO) sign-off, without a CLA; see [CONTRIBUTING.md](CONTRIBUTING.md). The underlying inference engines and model weights follow their own original licenses; see [licensing.md](docs/licensing.md) for details.

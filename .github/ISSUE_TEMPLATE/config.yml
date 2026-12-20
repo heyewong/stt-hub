@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security policy
+    url: https://github.com/heyewong/stt-hub/blob/main/SECURITY.md
+    about: Read before reporting anything security-related — vulnerabilities go through private reporting, never public issues.
+  - name: Contributing guide
+    url: https://github.com/heyewong/stt-hub/blob/main/CONTRIBUTING.md
+    about: How to set up, test, and sign off contributions (MIT + DCO 1.1).

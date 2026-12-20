@@ -1,0 +1,30 @@
+name: Feature request
+description: Suggest an improvement or new integration
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement.
+
+        stt-hub optimizes for **asynchronous batch transcription on a trusted
+        LAN** and deliberately stays small. Please describe the use case first;
+        see the README "Scope and design trade-offs" section for what the
+        project intentionally does not do.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to do? Why is the current behavior insufficient?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What would you like stt-hub to do? Which component would change (server / worker / API / docs)?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing workarounds, other tools, or "none".
