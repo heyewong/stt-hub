@@ -28,11 +28,11 @@ The measurement therefore includes that reference error.
 
 ## Results
 
-| Sample | Audio (s) | CER content-only | CER with punctuation | Speaker global consistency | Boundary MAE (s) | RTF | Peak RSS (GB) |
+| Sample | Audio (s) | CER content-only | CER with punctuation | Speaker global consistency | Boundary MAE (s) | RTF | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A | 947.0 | 0.1438 | 0.2005 | 0.9681 | 0.867 | 1.893 | 6.73 |
-| B | 1907.9 | 0.1470 | 0.1945 | 0.9806 | 0.702 | 1.738 | 6.36 |
-| C | 2404.0 | 0.1461 | 0.1935 | 0.9724 | 1.058 | 1.738 | 6.77 |
+| A | 947.0 | 0.1438 | 0.2005 | 0.9681 | 0.867 | 1.893 | 6725 |
+| B | 1907.9 | 0.1470 | 0.1945 | 0.9806 | 0.702 | 1.738 | 6356 |
+| C | 2404.0 | 0.1461 | 0.1935 | 0.9724 | 1.058 | 1.738 | 6766 |
 | Pooled | 5259.0 | **0.1460** | **0.1952** | **0.9745** | — | **1.766** | — |
 
 The pooled CER is character-weighted (pooled edit distance / pooled reference

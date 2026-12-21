@@ -77,11 +77,11 @@ through the canonical API on one Apple M1 Pro (16 GB) **CPU lane** with
 `diarize=true`, `min_speakers=2`). The reference is the Feishu Minutes
 (飞书妙记) SRT output — a machine transcript, not a human-gold reference.
 
-| Sample | Audio | CER content-only | CER with punctuation | Speaker global consistency | RTF | Peak RSS |
+| Sample | Audio | CER content-only | CER with punctuation | Speaker global consistency | RTF | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| A | 15.8 min | 14.38% | 20.05% | 96.81% | 1.89 | 6.73 GB |
-| B | 31.8 min | 14.70% | 19.45% | 98.06% | 1.74 | 6.36 GB |
-| C | 40.1 min | 14.61% | 19.35% | 97.24% | 1.74 | 6.77 GB |
+| A | 15.8 min | 14.38% | 20.05% | 96.81% | 1.89 | 6725 |
+| B | 31.8 min | 14.70% | 19.45% | 98.06% | 1.74 | 6356 |
+| C | 40.1 min | 14.61% | 19.35% | 97.24% | 1.74 | 6766 |
 | Pooled | 87.7 min | **14.60%** | **19.52%** | **97.45%** | **1.77** | — |
 
 Pooled CER is character-weighted; speaker consistency is overlap-weighted.
