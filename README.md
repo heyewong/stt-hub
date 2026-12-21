@@ -68,6 +68,32 @@ To keep the system simple and reliable, stt-hub deliberately focuses on **asynch
 
 ---
 
+## Quality and performance status (2026-12-21, small-sample baseline)
+
+This is a dated small-sample baseline, **not a production-quality claim**. Three
+Chinese two-speaker meeting samples (15.8, 31.8 and 40.1 min) were transcribed
+through the canonical API on one Apple M1 Pro (16 GB) **CPU lane** with
+`whisperx-large-v3`, Chinese alignment and pyannote diarization (`lane=cpu`,
+`diarize=true`, `min_speakers=2`). The reference is the Feishu Minutes
+(飞书妙记) SRT output — a machine transcript, not a human-gold reference.
+
+| Sample | Audio | CER content-only | CER with punctuation | Speaker global consistency | RTF | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 15.8 min | 14.38% | 20.05% | 96.81% | 1.89 | 6.73 GB |
+| B | 31.8 min | 14.70% | 19.45% | 98.06% | 1.74 | 6.36 GB |
+| C | 40.1 min | 14.61% | 19.35% | 97.24% | 1.74 | 6.77 GB |
+| Pooled | 87.7 min | **14.60%** | **19.52%** | **97.45%** | **1.77** | — |
+
+Pooled CER is character-weighted; speaker consistency is overlap-weighted.
+"Speaker global consistency" is a globally mapped overlap agreement, **not DER**
+(DER was not measured). Peak RSS is the worker process tree sampled every 5 s
+on the CPU lane, where no VRAM metric exists. These are one run on one build
+with three samples; they do not establish production quality or generalization.
+See [docs/benchmark.md](docs/benchmark.md) for definitions, caveats and
+reproduction notes.
+
+---
+
 ## System architecture
 
 ```mermaid
