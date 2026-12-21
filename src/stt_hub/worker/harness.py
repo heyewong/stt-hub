@@ -125,8 +125,13 @@ _JOB_ID_RE = re.compile(r"^tr_[0-9a-f]{32}$")
 
 #: Mirrors the frozen inline-result budget of protocol-v1 section 3. It is a
 #: *local* hint only - the Server is the gate. If the estimate is wrong the
-#: harness falls back to the artifact path on the Server's 413.
-_INLINE_RESULT_MAX_BYTES = 1048576
+#: harness is supposed to fall back to the artifact path on the Server's 413.
+#: 2026-12-21: the Rust Server's complete handler rejects any body over its
+#: hard-coded INTERNAL_JSON_MAX_BYTES (65_536) with **400 invalid_payload**
+#: (before the 413 inline_result_max_bytes gate), so the old 1 MiB hint sent
+#: 80 KB canonical results inline and the Worker permanently failed the job.
+#: Keep this below the 65_536 body cap; the upload stays within 8 MiB.
+_INLINE_RESULT_MAX_BYTES = 32768
 _MAX_QUIET_POLL_SLEEP_SECONDS = 0.25
 
 #: Internal refusal code -> the local ``error_class`` the Server's ``fail`` route
