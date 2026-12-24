@@ -30,8 +30,8 @@ Extract the zip, open PowerShell in the extracted folder, and run:
 ```powershell
 .\install.ps1 `
   -WorkerId w1 `
-  -ServerUrl http://<tailnet-ip-b>:8188 `
-  -NatsUrl nats://<tailnet-ip-b>:4222
+  -ServerUrl http://<nas-tailnet-ip>:8188 `
+  -NatsUrl nats://<nas-tailnet-ip>:4222
 ```
 
 The installer prompts for the Worker token. Desktop mode creates:
@@ -75,7 +75,7 @@ Service mode is headless and requires an elevated shell plus a pinned WinSW.exe:
 
 ```powershell
 .\install.ps1 -Mode Service -WinswPath C:\tools\WinSW.exe `
-  -WorkerId w1 -ServerUrl http://<tailnet-ip-b>:8188 -NatsUrl nats://<tailnet-ip-b>:4222
+  -WorkerId w1 -ServerUrl http://<nas-tailnet-ip>:8188 -NatsUrl nats://<nas-tailnet-ip>:4222
 ```
 
 It does not create a Tray shortcut.

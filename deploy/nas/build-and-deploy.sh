@@ -33,7 +33,7 @@
 #
 # Environment overrides:
 #
-#   STT_HUB_NAS_HOST      ssh target                  (default huanghe@<forgejo-host>)
+#   STT_HUB_NAS_HOST      ssh target                  (required, e.g. <user>@<nas-host>)
 #   STT_HUB_NAS_ROOT      deployment root on the NAS   (default /volume1/docker/stt-hub)
 #   STT_HUB_NAS_SUDO_PW   file holding the sudo password (default
 #                         ~/.config/stt-hub/nas-sudo.pw). The password is read
@@ -45,7 +45,7 @@
 
 set -euo pipefail
 
-NAS_HOST="${STT_HUB_NAS_HOST:-huanghe@<forgejo-host>}"
+NAS_HOST="${STT_HUB_NAS_HOST:-}"
 NAS_ROOT="${STT_HUB_NAS_ROOT:-/volume1/docker/stt-hub}"
 SUDO_PW_FILE="${STT_HUB_NAS_SUDO_PW:-$HOME/.config/stt-hub/nas-sudo.pw}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -56,13 +56,19 @@ DOCKER=/usr/local/bin/docker
 say() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+require_nas_host() {
+  [[ -n "$NAS_HOST" ]] || die "STT_HUB_NAS_HOST is required; set it to the SSH target for the NAS"
+}
+
 nas() {
+  require_nas_host
   ssh -o BatchMode=yes -o ConnectTimeout=15 "$NAS_HOST" "$@"
 }
 
 # Run a command on the NAS as root. The password comes from a local 0600 file
 # and travels over stdin to `sudo -S`; it is never part of an argument list.
 nas_sudo() {
+  require_nas_host
   [[ -r "$SUDO_PW_FILE" ]] || die "missing sudo password file: $SUDO_PW_FILE"
   local pw
   pw="$(cat "$SUDO_PW_FILE")"
@@ -361,15 +367,19 @@ cmd_restart() {
 }
 
 cmd_status() {
+  local nas_lan_ip="${STT_HUB_NAS_LAN_IP:-}"
+  local nas_tailnet_ip="${STT_HUB_NAS_TAILSCALE_IP:-}"
+  [[ -n "$nas_lan_ip" ]] || die "STT_HUB_NAS_LAN_IP is required for the LAN health check"
+  [[ -n "$nas_tailnet_ip" ]] || die "STT_HUB_NAS_TAILSCALE_IP is required for the tailnet health check"
   compose "ps"
   local script
   script="$(mktemp)"
   cat >"$script" <<REMOTE
 echo "--- server /healthz (LAN address)"
-wget -q -O - http://<lan-ip-a>:8188/healthz 2>/dev/null || echo "(LAN address unreachable)"
+wget -q -O - http://$nas_lan_ip:8188/healthz 2>/dev/null || echo "(LAN address unreachable)"
 echo
 echo "--- server /healthz (Tailscale address)"
-wget -q -O - http://<forgejo-host>:8188/healthz 2>/dev/null || echo "(tailnet address unreachable)"
+wget -q -O - http://$nas_tailnet_ip:8188/healthz 2>/dev/null || echo "(tailnet address unreachable)"
 echo
 echo "--- nats /healthz (loopback monitoring)"
 wget -q -O - http://127.0.0.1:8222/healthz 2>/dev/null || echo "(monitor endpoint unreachable)"
@@ -584,6 +594,10 @@ REMOTE
 # result. Neither prints a credential.
 # --------------------------------------------------------------------------- #
 cmd_verify_endpoints() {
+  local nas_lan_ip="${STT_HUB_NAS_LAN_IP:-}"
+  local nas_tailnet_ip="${STT_HUB_NAS_TAILSCALE_IP:-}"
+  [[ -n "$nas_lan_ip" ]] || die "STT_HUB_NAS_LAN_IP is required for endpoint verification"
+  [[ -n "$nas_tailnet_ip" ]] || die "STT_HUB_NAS_TAILSCALE_IP is required for endpoint verification"
   local script
   script="$(mktemp)"
   cat >"$script" <<REMOTE
@@ -593,8 +607,8 @@ $DOCKER run --rm --network stt-hub_default -u 10001:10001 \\
   -v $NAS_ROOT/app/deploy/nas:/smoke:ro \\
   stt-hub-server:j8 python /smoke/verify_endpoints.py \\
     --server http://server:8080 \\
-    --public http://<lan-ip-a>:8188 \\
-    --public http://<forgejo-host>:8188
+    --public http://$nas_lan_ip:8188 \\
+    --public http://$nas_tailnet_ip:8188
 REMOTE
   say "verifying endpoints (liveness, readiness breakdown, panel auth, metrics)"
   run_remote_script "$script"

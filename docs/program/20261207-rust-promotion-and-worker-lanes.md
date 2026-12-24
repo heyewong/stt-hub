@@ -76,7 +76,7 @@ pending。证据见
 
 ### NAS 生产切流（2026-12-07）
 
-目标机：`HHPORT`（Synology DS216，Tailscale `hhport` / `<forgejo-host>`），部署目录
+目标机：`<nas-host>`（Synology DS216，Tailscale `<nas-host>` / `<nas-tailnet-ip>`），部署目录
 `/volume1/docker/stt-hub-rs`，数据为 `data-prod/jobs.db` 与 `data-prod/storage`。
 切流前已备份数据库与 `server.env`，备份时间由 `.last-cutover-backup` 记录。
 

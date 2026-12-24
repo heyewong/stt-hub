@@ -6,14 +6,14 @@
 
 [**English**](README.md) | **简体中文**
 
-![status](https://img.shields.io/badge/status-internal%20alpha-f59e0b)
+![status](https://img.shields.io/badge/status-early%20preview-f59e0b)
 ![control plane](https://img.shields.io/badge/control%20plane-Rust-0f172a)
 ![workers](https://img.shields.io/badge/workers-Windows%20%7C%20macOS-2d3339)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 
 ![stt-hub — 轻量、可恢复的团队共享语音转写基础设施](assets/readme/hero-zh.svg)
 
-> **当前状态：早期预演（Internal Alpha）。** 尚未发布一键公开安装包；核心调度与双平台 Worker 已在真实 NAS、NVIDIA GPU（Windows）与 Apple Silicon（macOS）环境中稳定运行。
+> **当前状态：早期预览。** 源码快照已经公开；尚未发布一键安装包。核心调度与双平台 Worker 已在真实 NAS、NVIDIA GPU（Windows）与 Apple Silicon（macOS）环境中运行。
 
 ---
 

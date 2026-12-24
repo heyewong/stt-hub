@@ -23,10 +23,10 @@ cache layout). Re-running `install.sh` is idempotent and restarts both agents.
 ```bash
 cd /Users/<user>/code/stt-hub
 
-STT_HUB_WORKER_TOKEN="$(rbw get <entry>)" \
+STT_HUB_WORKER_TOKEN="<worker-token>" \
   ./deploy/macos/install.sh \
-  --server-url http://<forgejo-host>:8188 \
-  --nats-url nats://<forgejo-host>:4222
+  --server-url http://<nas-tailnet-ip>:8188 \
+  --nats-url nats://<nas-tailnet-ip>:4222
 ```
 
 The token is written only to `worker.env` (mode 600). The plists reference the

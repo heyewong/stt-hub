@@ -10,7 +10,7 @@ host; the measured results are in
 [`docs/evidence/program/j8-2026-09-13.md`](../evidence/program/j8-2026-09-13.md).
 
 This runbook is written for **one** deployment: the alpha deployment on
-`hhport`. It is not a general installer, and it deliberately does not automate
+`<nas-host>`. It is not a general installer, and it deliberately does not automate
 anything that deletes data.
 
 ## 1. What is deployed, and what is not
@@ -37,7 +37,7 @@ outbox design exists to prevent.
 | Swap | 6 791 MiB, ~3.5–3.7 GiB in use **before** this deployment (other workloads) |
 | `/volume1` | 576 GB, 266 GB free at install time |
 | Docker | Docker Engine 24.0.2 (Container Manager), `btrfs`, compose v2.20.1 |
-| Addresses | LAN `<lan-ip-a>` (eth0), Tailscale `<forgejo-host>` (tailscale0) — **two different interfaces** |
+| Addresses | LAN `<nas-lan-ip>` (eth0), Tailscale `<nas-tailnet-ip>` (tailscale0) — **two different interfaces** |
 | Docker path | `/usr/local/bin/docker` — not on `sudo`'s `PATH` |
 
 Two host facts drive most of the design:
@@ -51,8 +51,8 @@ Two host facts drive most of the design:
 
 | Service | Container | Published on | Why |
 | --- | --- | --- | --- |
-| Server | 8080 | `<lan-ip-a>:8188`, `<forgejo-host>:8188` | LAN **and** tailnet, explicitly, instead of `0.0.0.0` (which would also publish on every docker bridge) |
-| NATS client | 4222 | `127.0.0.1:4222`, `<forgejo-host>:4222` | loopback for local operations, tailnet for the future cross-host Worker. **Never** the LAN address. |
+| Server | 8080 | `<nas-lan-ip>:8188`, `<nas-tailnet-ip>:8188` | LAN **and** tailnet, explicitly, instead of `0.0.0.0` (which would also publish on every docker bridge) |
+| NATS client | 4222 | `127.0.0.1:4222`, `<nas-tailnet-ip>:4222` | loopback for local operations, tailnet for the future cross-host Worker. **Never** the LAN address. |
 | NATS monitoring | 8222 | `127.0.0.1:8222` | carries stream/consumer names and counts, no auth of its own |
 
 The Server reaches the broker over the compose network as `nats:4222`, not
@@ -336,10 +336,10 @@ maximum-size jobs/day sustained.
 ```sh
 # what the container actually has
 deploy/nas/build-and-deploy.sh status
-ssh huanghe@<forgejo-host> 'sudo /usr/local/bin/docker inspect stt-hub-server \
+ssh <user>@<nas-tailnet-ip> 'sudo /usr/local/bin/docker inspect stt-hub-server \
   --format "{{range .Config.Env}}{{println .}}{{end}}" | grep STORAGE_HIGH_WATER'
 # the live verdict, from the panel document
-ssh huanghe@<forgejo-host> 'wget -q -O - --header "Authorization: Bearer $(cat …)" http://127.0.0.1:8188/operator.json'
+ssh <user>@<nas-tailnet-ip> 'wget -q -O - --header "Authorization: Bearer $(cat …)" http://127.0.0.1:8188/operator.json'
 ```
 
 Changing it is a compose-environment change plus a restart of **only** the
@@ -476,11 +476,11 @@ Other checks:
 
 ```sh
 # container logs (never contains a token: start-up errors name variables, not values)
-ssh huanghe@<forgejo-host> 'sudo /usr/local/bin/docker logs --tail 50 stt-hub-server'
+ssh <user>@<nas-tailnet-ip> 'sudo /usr/local/bin/docker logs --tail 50 stt-hub-server'
 # broker state
-ssh huanghe@<forgejo-host> 'wget -q -O - http://127.0.0.1:8222/jsz?streams=1&consumers=1'
+ssh <user>@<nas-tailnet-ip> 'wget -q -O - http://127.0.0.1:8222/jsz?streams=1&consumers=1'
 # is the deployment still isolated to its own ports?
-ssh huanghe@<forgejo-host> 'netstat -ltn | grep -E ":(8188|4222|8222)"'
+ssh <user>@<nas-tailnet-ip> 'netstat -ltn | grep -E ":(8188|4222|8222)"'
 ```
 
 ## 13. Upgrade
@@ -529,11 +529,11 @@ Two independent rollbacks, in increasing severity:
 
 ```sh
 # container inventory: compare against the pre-deployment baseline
-ssh huanghe@<forgejo-host> 'sudo /usr/local/bin/docker ps -a --format "{{.Names}}|{{.Image}}|{{.Status}}" | sort'
+ssh <user>@<nas-tailnet-ip> 'sudo /usr/local/bin/docker ps -a --format "{{.Names}}|{{.Image}}|{{.Status}}" | sort'
 
 # Garage: bucket list, key list and per-bucket object counts, before and after
-ssh huanghe@<forgejo-host> 'sudo /usr/local/bin/docker exec garage /garage bucket list'
-ssh huanghe@<forgejo-host> 'sudo /usr/local/bin/docker exec garage /garage bucket info asset'
+ssh <user>@<nas-tailnet-ip> 'sudo /usr/local/bin/docker exec garage /garage bucket list'
+ssh <user>@<nas-tailnet-ip> 'sudo /usr/local/bin/docker exec garage /garage bucket info asset'
 ```
 
 ## 17. Removing the deployment

@@ -421,7 +421,7 @@ MLX backend 是单独调查，不在本手册的已验收范围。
 
 ```bash
 cd /path/to/stt-hub
-STT_HUB_WORKER_TOKEN="$(rbw get <entry>)" \
+STT_HUB_WORKER_TOKEN="<worker-token>" \
   ./deploy/macos/install.sh \
   --server-url http://<nas>:8188 \
   --nats-url nats://<nas>:4222

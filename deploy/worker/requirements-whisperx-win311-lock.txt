@@ -1,7 +1,7 @@
 # Windows / Python 3.11 Worker lock captured from the verified <dev-pc> venv.
 #
 # PROVENANCE (2026-12-05)
-#   host       : HH-<dev-pc>, Windows 10 build 19045, RTX 4070
+#   host       : <dev-pc>, Windows 10 build 19045, RTX 4070
 #   interpreter: <dev-user-windows>\stt-win\Scripts\python.exe (Python 3.11.9)
 #   command    : <interpreter> -m pip freeze
 #   sanitizing : removed the editable stt-hub checkout and local wheel paths;

@@ -219,13 +219,16 @@ def test_server_is_published_on_the_lan_address_and_the_tailscale_address():
     ports = _published("server")
     assert len(ports) == 2, f"expected exactly two bindings, got {ports}"
     prefixes = [entry.split(":")[0].strip('"') for entry in ports]
-    # Both are named addresses (an interpolation with a default), never a
-    # wildcard: the host has the LAN address on eth0 and the Tailscale address
-    # on tailscale0, and publishing each explicitly is what keeps every other
-    # interface - including the docker bridges - unpublished.
+    # Both are required named addresses, never a wildcard: the host has the LAN
+    # address on eth0 and the Tailscale address on tailscale0, and publishing
+    # each explicitly is what keeps every other interface - including the
+    # docker bridges - unpublished.
     assert all(prefix.startswith("${STT_HUB_NAS_") for prefix in prefixes), prefixes
     assert any("LAN_IP" in prefix for prefix in prefixes), "no LAN binding"
     assert any("TAILSCALE_IP" in prefix for prefix in prefixes), "no Tailscale binding"
+    assert all(":?" in entry for entry in ports), (
+        "LAN and tailnet bindings must fail closed when their address is unset"
+    )
     assert not any("0.0.0.0" in entry for entry in ports), (
         "a wildcard binding would also expose the Server on every docker bridge"
     )
@@ -239,10 +242,15 @@ def test_nats_is_never_published_on_the_lan_address():
     lan = [entry for entry in ports if "LAN_IP" in entry]
     assert not lan, f"NATS must not be published on the LAN address: {lan}"
     prefixes = {entry.split(":")[0].strip('"') for entry in ports}
-    assert prefixes == {"127.0.0.1", "${STT_HUB_NAS_TAILSCALE_IP"}, (
+    assert "127.0.0.1" in prefixes, prefixes
+    tailnet_ports = [
+        entry for entry in ports if entry.startswith("${STT_HUB_NAS_TAILSCALE_IP")
+    ]
+    assert len(tailnet_ports) == 1, (
         "NATS may be published on loopback (local operations) and on the "
-        f"tailnet (the future cross-host Worker) only; got {sorted(prefixes)}"
+        f"tailnet (the future cross-host Worker) only; got {ports}"
     )
+    assert ":?" in tailnet_ports[0], "the tailnet binding must fail closed when unset"
     # The monitoring endpoint is loopback-only: it carries stream/consumer
     # names and counts and has no authentication of its own.
     monitor = [entry for entry in ports if entry.endswith(":8222")]
@@ -456,7 +464,7 @@ def test_compose_never_reconfigures_garage_or_other_deployments():
     # never defined here, never mounted, and its ports are never re-declared.
     assert "garage:" not in text.split("services:")[1].split("server:")[0]
     for port in ("3900", "3905"):
-        assert f":{port}:" not in text.replace("http://<forgejo-host>:3900", ""), (
+        assert f":{port}:" not in text.replace("http://<nas-tailnet-ip>:3900", ""), (
             f"the NAS unit publishes port {port}, which belongs to Garage"
         )
     # And no other existing service's port is claimed.

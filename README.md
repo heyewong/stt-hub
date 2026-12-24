@@ -6,14 +6,14 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-![status](https://img.shields.io/badge/status-internal%20alpha-f59e0b)
+![status](https://img.shields.io/badge/status-early%20preview-f59e0b)
 ![control plane](https://img.shields.io/badge/control%20plane-Rust-0f172a)
 ![workers](https://img.shields.io/badge/workers-Windows%20%7C%20macOS-2d3339)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 
 ![stt-hub — lightweight, recoverable shared speech transcription infrastructure for teams](assets/readme/hero-en.svg)
 
-> **Current status: Internal Alpha (early preview).** No one-click public installer has been released yet; the core scheduler and Workers on both platforms are running stably on a real NAS, an NVIDIA GPU (Windows), and Apple Silicon (macOS).
+> **Current status: early preview.** The source snapshot is public; no one-click installer has been released yet. The core scheduler and Workers on both platforms are running on a real NAS, an NVIDIA GPU (Windows), and Apple Silicon (macOS).
 
 ---
 

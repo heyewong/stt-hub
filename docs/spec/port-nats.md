@@ -1,6 +1,6 @@
 # NATS JetStream 派发 + outbox 移植规格（源：stt-hub @ 只读）
 
-> 只读提取，不含改动建议；行号对应 `D:\Users\huang\Repos\stt-hub` 当前工作树。
+> 只读提取，不含改动建议；行号对应 `D:\Users\<user>\Repos\stt-hub` 当前工作树。
 
 ## 1. Stream 定义
 

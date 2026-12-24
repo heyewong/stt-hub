@@ -10,7 +10,7 @@ secret directory mounted read-only:
       -v /volume1/docker/stt-hub/secrets:/run/secrets:ro \
       -v /volume1/docker/stt-hub/app/deploy/nas:/smoke:ro \
       stt-hub-server:j8 python /smoke/verify_endpoints.py \
-        --server http://server:8080 --public http://<lan-ip-a>:8188
+        --server http://server:8080 --public http://<nas-lan-ip>:8188
 
 It answers, with status codes and counts rather than prose:
 

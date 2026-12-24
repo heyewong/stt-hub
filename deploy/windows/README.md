@@ -61,7 +61,7 @@ If a verified wheel is already available locally, pass its directory:
 
 ```powershell
 .\install.ps1 -Wheelhouse D:\wheels `
-  -WorkerId w1 -ServerUrl http://<tailnet-ip-b>:8188 -NatsUrl nats://<tailnet-ip-b>:4222
+  -WorkerId w1 -ServerUrl http://<nas-tailnet-ip>:8188 -NatsUrl nats://<nas-tailnet-ip>:4222
 ```
 
 The installer preinstalls every `*.whl` in that directory with `--no-deps`,
@@ -76,8 +76,8 @@ Desktop mode, from a source checkout:
 ```powershell
 .\deploy\windows\install.ps1 `
   -WorkerId w1 `
-  -ServerUrl http://<tailnet-ip-b>:8188 `
-  -NatsUrl nats://<tailnet-ip-b>:4222
+  -ServerUrl http://<nas-tailnet-ip>:8188 `
+  -NatsUrl nats://<nas-tailnet-ip>:4222
 ```
 
 The installer prompts for the Worker token. It creates:
@@ -179,7 +179,7 @@ Service mode (headless, requires an elevated shell and a pinned `WinSW.exe`):
 
 ```powershell
 .\deploy\windows\install.ps1 -Mode Service -WinswPath C:\tools\WinSW.exe `
-  -WorkerId w1 -ServerUrl http://<tailnet-ip-b>:8188 -NatsUrl nats://<tailnet-ip-b>:4222
+  -WorkerId w1 -ServerUrl http://<nas-tailnet-ip>:8188 -NatsUrl nats://<nas-tailnet-ip>:4222
 ```
 
 Service mode launches the venv `python.exe` directly (`-m stt_hub.worker.boot`)
@@ -200,7 +200,7 @@ variables can use `-ServiceEnv`:
 
 ```powershell
 .\deploy\windows\install.ps1 -Mode Service -WinswPath C:\tools\WinSW.exe `
-  -WorkerId w1 -ServerUrl http://<tailnet-ip-b>:8188 -NatsUrl nats://<tailnet-ip-b>:4222 `
+  -WorkerId w1 -ServerUrl http://<nas-tailnet-ip>:8188 -NatsUrl nats://<nas-tailnet-ip>:4222 `
   -ServiceEnv @{ CUDA_VISIBLE_DEVICES = '0' }
 ```
 
@@ -216,7 +216,7 @@ tree and deletes the registration before installing the new one:
 ```powershell
 .\deploy\windows\install.ps1 -Mode Service -WinswPath C:\tools\WinSW.exe `
   -InstallDir C:\Users\me\stt-hub -ReuseRuntime -Force `
-  -WorkerId w1 -ServerUrl http://<tailnet-ip-b>:8188 -NatsUrl nats://<tailnet-ip-b>:4222
+  -WorkerId w1 -ServerUrl http://<nas-tailnet-ip>:8188 -NatsUrl nats://<nas-tailnet-ip>:4222
 ```
 
 Desktop reinstall also requires `-Force` when a previous install exists. The

@@ -14,7 +14,7 @@ DOCKER=${DOCKER:-/usr/local/bin/docker}
 SRC=${SRC:-/volume1/docker/stt-hub/src}
 DATA=${DATA:-/volume1/docker/stt-hub/data-prod}
 ENV_FILE=${ENV_FILE:-/volume1/docker/stt-hub/server.env}
-IMAGE=${IMAGE:-stt-hub-server:0.2.1}
+IMAGE=${IMAGE:-stt-hub-server:0.2.2}
 NAME=${NAME:-stt-hub-server}
 PORT=${PORT:-8188}
 

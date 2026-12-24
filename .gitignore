@@ -67,3 +67,6 @@ rust-server/target/
 
 # Local agent access index: paths and credential pointers, never commit it.
 docs/agents/private-context.local.md
+
+# Local release-hygiene gate rules. Never commit personal or internal terms.
+.release-denylist

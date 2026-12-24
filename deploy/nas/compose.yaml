@@ -82,7 +82,7 @@ services:
       # Loopback: local operations and the on-host smoke checks.
       - "127.0.0.1:${STT_HUB_NATS_PORT:-4222}:4222"
       # Tailscale: the future cross-host Worker. NOT the LAN address.
-      - "${STT_HUB_NAS_TAILSCALE_IP:-<forgejo-host>}:${STT_HUB_NATS_PORT:-4222}:4222"
+      - "${STT_HUB_NAS_TAILSCALE_IP:?set STT_HUB_NAS_TAILSCALE_IP in compose.env}:${STT_HUB_NATS_PORT:-4222}:4222"
       # Monitoring, loopback only.
       - "127.0.0.1:${STT_HUB_NATS_MONITOR_PORT:-8222}:8222"
 
@@ -232,7 +232,7 @@ services:
       # 127.0.0.1 and, by the host's own tailscaled proxy, to the tailnet).
       # Nothing here changes that binding; pointing at it is the whole
       # interaction.
-      STT_HUB_GARAGE_ENDPOINT: ${STT_HUB_GARAGE_ENDPOINT:-http://<forgejo-host>:3900}
+      STT_HUB_GARAGE_ENDPOINT: ${STT_HUB_GARAGE_ENDPOINT:?set STT_HUB_GARAGE_ENDPOINT in compose.env}
       STT_HUB_GARAGE_BUCKET: ${STT_HUB_GARAGE_BUCKET:-stt-hub-alpha}
       STT_HUB_GARAGE_ACCESS_KEY_FILE: "/run/secrets/stt_hub_garage_credentials"
       STT_HUB_GARAGE_SECRET_KEY_FILE: "/run/secrets/stt_hub_garage_credentials"
@@ -255,8 +255,8 @@ services:
       # tailscale0 (two different interfaces), so publishing to each named
       # address keeps the Server reachable from both while leaving every other
       # host interface (and every docker bridge) unpublished.
-      - "${STT_HUB_NAS_LAN_IP:-<lan-ip-a>}:${STT_HUB_SERVER_PORT:-8188}:8080"
-      - "${STT_HUB_NAS_TAILSCALE_IP:-<forgejo-host>}:${STT_HUB_SERVER_PORT:-8188}:8080"
+      - "${STT_HUB_NAS_LAN_IP:?set STT_HUB_NAS_LAN_IP in compose.env}:${STT_HUB_SERVER_PORT:-8188}:8080"
+      - "${STT_HUB_NAS_TAILSCALE_IP:?set STT_HUB_NAS_TAILSCALE_IP in compose.env}:${STT_HUB_SERVER_PORT:-8188}:8080"
 
     read_only: true
     tmpfs:

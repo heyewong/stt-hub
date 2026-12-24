@@ -10,7 +10,7 @@
 set -euo pipefail
 
 LANE="${1:-}"
-ENV_FILE="${ENV_FILE:-/home/<user>/stt-hub-worker/worker.env}"
+ENV_FILE="${ENV_FILE:-}"
 
 case "$LANE" in
   gpu)
@@ -27,6 +27,7 @@ case "$LANE" in
     ;;
 esac
 
+[[ -n "$ENV_FILE" ]] || { echo "ENV_FILE is required" >&2; exit 2; }
 [[ -f "$ENV_FILE" ]] || { echo "找不到 $ENV_FILE" >&2; exit 1; }
 cp -a "$ENV_FILE" "$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
 
